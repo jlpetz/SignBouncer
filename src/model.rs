@@ -1,0 +1,251 @@
+use chrono::{DateTime, Duration, Local, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::{env, fs, io};
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    pub worker_checkout: String,
+    pub worker_name: String,
+}
+
+impl Config {
+    pub fn initial() -> Self {
+        Self {
+            worker_name: env::var("COMPUTERNAME").unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    pub fn folder() -> io::Result<PathBuf> {
+        env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("SigningApp"))
+            .ok_or_else(|| io::Error::other("Windows did not supply LocalAppData."))
+    }
+
+    pub fn load() -> io::Result<Self> {
+        match fs::read(Self::folder()?.join("settings.json")) {
+            Ok(value) => Ok(serde_json::from_slice(&value)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::initial()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !Path::new(&self.worker_checkout).is_absolute() {
+            return Err("Enter the absolute path of the private worker checkout.".into());
+        }
+        let name = self.worker_name.as_bytes();
+        if name.len() > 64
+            || !name.first().is_some_and(u8::is_ascii_alphanumeric)
+            || !name
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+        {
+            return Err("Use up to 64 letters, digits, dots, hyphens or underscores for the worker name. Start with a letter or digit.".into());
+        }
+        Ok(())
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let folder = Self::folder()?;
+        fs::create_dir_all(&folder)?;
+        let temporary = folder.join(format!("settings-{}.tmp", std::process::id()));
+        fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(temporary, folder.join("settings.json"))
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Identity(pub String, pub u64, pub u32);
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Release {
+    pub repository: String,
+    pub run_id: u64,
+    pub attempt: u32,
+    pub title: String,
+    pub waiting_since: Option<DateTime<Utc>>,
+    pub submitted_at: Option<DateTime<Utc>>,
+    pub url: String,
+    #[serde(default)]
+    pub changes_url: Option<String>,
+    pub files: Vec<String>,
+}
+
+impl Release {
+    pub fn identity(&self) -> Identity {
+        Identity(self.repository.clone(), self.run_id, self.attempt)
+    }
+
+    pub fn valid(&self) -> bool {
+        let parts = self.repository.split('/').collect::<Vec<_>>();
+        parts.len() == 2
+            && parts.iter().all(|p| {
+                !p.is_empty()
+                    && *p != "."
+                    && *p != ".."
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            && self.run_id > 0
+            && self.attempt > 0
+            && self.url
+                == format!(
+                    "https://github.com/{}/actions/runs/{}",
+                    self.repository, self.run_id
+                )
+    }
+
+    pub fn changes_link(&self) -> Option<&str> {
+        let url = self.changes_url.as_deref()?;
+        let target = url.strip_prefix(&format!("https://github.com/{}/", self.repository))?;
+        let allowed = ["compare/", "commit/", "pull/"]
+            .iter()
+            .any(|kind| target.starts_with(kind));
+        (allowed
+            && !target.contains("..//")
+            && !target.split('/').any(|p| p == ".." || p == ".")
+            && url
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b":/.-_~%".contains(&c)))
+        .then_some(url)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Event {
+    Status {
+        connected: bool,
+        account: Option<String>,
+        worker: Option<String>,
+        message: String,
+    },
+    Item(Release),
+    Trace {
+        message: String,
+        at: Option<DateTime<Utc>>,
+        #[serde(rename = "githubAt")]
+        github_at: Option<DateTime<Utc>>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub at: DateTime<Utc>,
+    pub text: String,
+}
+
+pub fn age(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    let Some(at) = at else {
+        return "Unknown".into();
+    };
+    let mins = (now - at).num_minutes().max(0);
+    match mins {
+        0 => "<1m".into(),
+        1..60 => format!("{mins}m"),
+        60..1440 => format!("{}h {}m", mins / 60, mins % 60),
+        _ => format!("{}d {}h", mins / 1440, (mins % 1440) / 60),
+    }
+}
+
+pub fn stamp(at: DateTime<Utc>) -> String {
+    at.with_timezone(&Local).format("%H:%M:%S").to_string()
+}
+
+pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
+    let releases = [
+        (
+            "northstar-labs/orbit",
+            "Orbit Desktop 2.4.0",
+            7826,
+            18,
+            31,
+            vec!["orbit.exe", "orbit-setup.exe"],
+        ),
+        (
+            "northstar-labs/relay",
+            "Relay Agent 1.8.2",
+            7903,
+            6,
+            19,
+            vec!["relay-agent.exe"],
+        ),
+        (
+            "northstar-labs/orbit",
+            "Orbit CLI 2.4.0",
+            7981,
+            2,
+            11,
+            vec!["orbit-cli.exe"],
+        ),
+    ]
+    .into_iter()
+    .map(|(repo, title, id, waiting, submitted, files)| Release {
+        repository: repo.to_string(),
+        run_id: id,
+        attempt: 1,
+        title: title.to_string(),
+        waiting_since: Some(now - Duration::minutes(waiting)),
+        submitted_at: Some(now - Duration::minutes(submitted)),
+        url: format!("https://github.com/{repo}/actions/runs/{id}"),
+        changes_url: Some(format!("https://github.com/{repo}/compare/v1.0.0...v1.1.0")),
+        files: files.into_iter().map(str::to_owned).collect(),
+    })
+    .collect();
+    let events = [
+        (34, "Connected to GitHub as release-operator."),
+        (
+            32,
+            "Approved Relay Agent 1.8.1. Waiting for hosted request validation.",
+        ),
+        (31, "The private runner picked up Relay Agent 1.8.1."),
+        (
+            30,
+            "SignTool is signing. Windows may now request the smart-card PIN.",
+        ),
+        (
+            29,
+            "GitHub verified the signed EXE and resumed installer packaging.",
+        ),
+        (
+            27,
+            "GitHub verified the signed installer. Relay Agent 1.8.1 completed.",
+        ),
+        (18, "Orbit Desktop 2.4.0 entered the signing queue."),
+        (6, "Relay Agent 1.8.2 entered the signing queue."),
+        (2, "Orbit CLI 2.4.0 entered the signing queue."),
+        (0, "Listening for signing requests."),
+    ]
+    .into_iter()
+    .map(|(mins, text)| Line {
+        at: now - Duration::minutes(mins),
+        text: text.into(),
+    })
+    .collect();
+    (releases, events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_queue_time_and_build_age() {
+        let now = Utc::now();
+        assert_eq!(age(None, now), "Unknown");
+        assert_eq!(age(Some(now - Duration::minutes(97)), now), "1h 37m");
+    }
+    #[test]
+    fn validate_links_and_run_identity() {
+        let mut r = sample(Utc::now()).0.remove(0);
+        assert!(r.valid());
+        assert!(r.changes_link().is_some());
+        r.changes_url = Some("https://example.org/commit/main".into());
+        assert!(r.changes_link().is_none());
+        r.run_id += 1;
+        assert!(!r.valid());
+    }
+}

@@ -1,0 +1,5 @@
+{
+  "coordinator": "example-owner/private-signer",
+  "storageDirectory": "Signing Worker",
+  "runnerLabel": "windows-ev-signing"
+}

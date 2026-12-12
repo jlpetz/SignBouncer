@@ -1,0 +1,7 @@
+{
+  "certificateSha256": "Replace with the SHA-256 fingerprint of the public code-signing certificate",
+  "renewalReminder": {
+    "afterMonths": 12,
+    "beforeExpiryDays": 75
+  }
+}

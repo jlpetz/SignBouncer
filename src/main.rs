@@ -1,0 +1,539 @@
+#![windows_subsystem = "windows"]
+
+mod backend;
+mod journal;
+mod model;
+mod views;
+
+use backend::{Job, Mode};
+use chrono::{DateTime, Utc};
+use model::{Config, Event, Identity, Line, Release};
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+use windows_reactor::*;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Page {
+    Waiting,
+    Trace,
+    Setup,
+}
+#[derive(Clone, PartialEq)]
+struct Options {
+    demo: bool,
+    page: Option<Page>,
+}
+#[derive(Clone)]
+enum Msg {
+    Refresh,
+    Tick,
+    Page(Page),
+    Listening,
+    Checkout(String),
+    Name(String),
+    Setup,
+    Choose(Identity, bool),
+    Review(Mode),
+    Confirm,
+    Back,
+    Stop,
+    Link(Identity, bool),
+    Event(Event),
+    Finished(Result<(), String>),
+}
+
+struct Console {
+    demo: bool,
+    page: Page,
+    config: Config,
+    draft: Config,
+    connected: bool,
+    account: String,
+    status: String,
+    notice: String,
+    listening: bool,
+    timer: Option<ComponentTimer>,
+    releases: Vec<Release>,
+    incoming: Vec<Release>,
+    selected: HashSet<Identity>,
+    review: Option<(Mode, Vec<Release>)>,
+    batch: VecDeque<Release>,
+    active: Option<(Mode, Option<Release>)>,
+    job: Option<Arc<Job>>,
+    stopped: bool,
+    lines: VecDeque<Line>,
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        if let Some(job) = &self.job {
+            job.stop();
+        }
+    }
+}
+
+impl Console {
+    fn trace(&mut self, at: DateTime<Utc>, text: impl Into<String>) {
+        let text = text.into();
+        if !self.demo {
+            log::info!(target: "signingapp::worker", "event={} {text}", at.to_rfc3339());
+        }
+        if self.lines.len() >= 500 {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(Line { at, text });
+    }
+
+    fn issue(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.trace(Utc::now(), &text);
+        self.notice = text;
+    }
+
+    fn schedule(&mut self, cx: &ComponentContext<Self>) {
+        self.timer = None;
+        if !self.demo
+            && self.listening
+            && self.active.is_none()
+            && self.review.is_none()
+            && self.config.validate().is_ok()
+        {
+            self.timer = Some(cx.set_timeout(Duration::from_secs(30), Msg::Tick));
+        }
+    }
+
+    fn start(&mut self, mode: Mode, item: Option<Release>, cx: &ComponentContext<Self>) {
+        if self.active.is_some() {
+            return;
+        }
+        self.timer = None;
+        self.active = Some((mode, item.clone()));
+        self.stopped = false;
+        let previous = self.status.clone();
+        self.status = match mode {
+            Mode::Status => "Checking GitHub connection".into(),
+            Mode::Queue => "Refreshing waiting requests".into(),
+            Mode::Setup => "Checking worker tools and registration".into(),
+            Mode::Sign => "Requesting signing approval".into(),
+            Mode::Reject => "Rejecting the selected request".into(),
+        };
+        match &item {
+            Some(r) => self.trace(
+                Utc::now(),
+                format!(
+                    "{} requested for {} · run {} · attempt {}.",
+                    mode.name(),
+                    r.repository,
+                    r.run_id,
+                    r.attempt
+                ),
+            ),
+            None if mode == Mode::Setup => self.trace(Utc::now(), self.status.clone()),
+            None if previous.is_empty() => self.trace(Utc::now(), self.status.clone()),
+            _ => {}
+        }
+        if self.demo {
+            match mode {
+                Mode::Status | Mode::Setup => {
+                    self.connected = true;
+                    self.account = "release-operator".into();
+                }
+                Mode::Sign | Mode::Reject => {
+                    if let Some(r) = &item {
+                        self.trace(
+                            Utc::now(),
+                            format!(
+                                "Demo simulated {} for {}.",
+                                mode.name().to_lowercase(),
+                                r.title
+                            ),
+                        );
+                        self.releases
+                            .retain(|release| release.identity() != r.identity());
+                    }
+                }
+                Mode::Queue => {
+                    self.incoming = self.releases.clone();
+                }
+            }
+            _ = cx.sender().send(Msg::Finished(Ok(())));
+            return;
+        }
+        let job = match Job::new() {
+            Ok(v) => v,
+            Err(e) => {
+                _ = cx.sender().send(Msg::Finished(Err(e)));
+                return;
+            }
+        };
+        self.job = Some(Arc::clone(&job));
+        let config = self.config.clone();
+        let sender = cx.completion();
+        cx.spawn_background(move |_| {
+            Msg::Finished(backend::run(mode, &config, item.as_ref(), &job, |e| {
+                let _ = sender.clone().complete(Msg::Event(e));
+            }))
+        });
+    }
+
+    fn refresh(&mut self, cx: &ComponentContext<Self>) {
+        if self.active.is_some() || self.review.is_some() {
+            return;
+        }
+        if !self.demo
+            && let Err(e) = self.config.validate()
+        {
+            self.page = Page::Setup;
+            self.issue(e);
+            return;
+        }
+        self.notice.clear();
+        self.start(Mode::Status, None, cx);
+    }
+
+    fn finish(&mut self, result: Result<(), String>, cx: &ComponentContext<Self>) {
+        self.job = None;
+        let Some((mode, item)) = self.active.take() else {
+            return;
+        };
+        if self.stopped {
+            self.batch.clear();
+            self.incoming.clear();
+            self.status = "Stopped".into();
+            self.issue("Local work stopped. Check the GitHub run for any approval already sent.");
+        } else if let Err(err) = result {
+            self.batch.clear();
+            self.incoming.clear();
+            if matches!(mode, Mode::Status | Mode::Queue | Mode::Setup) {
+                self.connected = false;
+            }
+            self.status = "Needs attention".into();
+            self.issue(format!("{} failed. {err}", mode.name()));
+        } else {
+            match mode {
+                Mode::Status => {
+                    if self.connected {
+                        self.incoming.clear();
+                        self.start(Mode::Queue, None, cx);
+                        return;
+                    }
+                    self.status = "Disconnected".into();
+                }
+                Mode::Queue => {
+                    self.releases = std::mem::take(&mut self.incoming);
+                    self.selected
+                        .retain(|id| self.releases.iter().any(|r| r.identity() == *id));
+                    self.status = if self.listening {
+                        "Listening"
+                    } else {
+                        "Paused"
+                    }
+                    .into();
+                }
+                Mode::Setup => {
+                    self.trace(Utc::now(), "Worker checks finished.");
+                    self.page = Page::Waiting;
+                    self.refresh(cx);
+                    return;
+                }
+                Mode::Sign | Mode::Reject => {
+                    if let Some(r) = item {
+                        self.trace(
+                            Utc::now(),
+                            format!(
+                                "{} completed for {} · run {}.",
+                                mode.name(),
+                                r.title,
+                                r.run_id
+                            ),
+                        );
+                        self.selected.remove(&r.identity());
+                    }
+                    if let Some(next) = self.batch.pop_front() {
+                        self.start(mode, Some(next), cx);
+                        return;
+                    }
+                    self.refresh(cx);
+                    return;
+                }
+            }
+        }
+        self.schedule(cx);
+    }
+}
+
+impl Component for Console {
+    type Input = Options;
+    type Message = Msg;
+    fn create(input: &Options, cx: &ComponentContext<Self>) -> Self {
+        let loaded = if input.demo {
+            Ok(Config {
+                worker_checkout: r"C:\Signing\worker".into(),
+                worker_name: "WORKSTATION-01".into(),
+            })
+        } else {
+            Config::load()
+        };
+        let error = loaded
+            .as_ref()
+            .err()
+            .map(|e| format!("Cannot read worker settings. {e}"));
+        let config = loaded.unwrap_or_else(|_| Config::initial());
+        let default_page = if config.worker_checkout.is_empty() {
+            Page::Setup
+        } else {
+            Page::Waiting
+        };
+        let (releases, lines) = if input.demo {
+            model::sample(Utc::now())
+        } else {
+            (vec![], vec![])
+        };
+        let mut console = Self {
+            demo: input.demo,
+            page: input.page.unwrap_or(default_page),
+            draft: config.clone(),
+            config,
+            connected: input.demo,
+            account: if input.demo {
+                "release-operator".into()
+            } else {
+                String::new()
+            },
+            status: if input.demo {
+                "Listening".into()
+            } else {
+                "Setup required".into()
+            },
+            notice: String::new(),
+            listening: true,
+            timer: None,
+            releases,
+            incoming: Vec::new(),
+            selected: HashSet::new(),
+            review: None,
+            batch: VecDeque::new(),
+            active: None,
+            job: None,
+            stopped: false,
+            lines: lines.into(),
+        };
+        if let Some(e) = error {
+            console.issue(e);
+        }
+        if !input.demo && !console.config.worker_checkout.is_empty() {
+            let _ = cx.sender().send(Msg::Refresh);
+        }
+        console
+    }
+
+    fn update(&mut self, msg: Msg, cx: &ComponentContext<Self>) {
+        match msg {
+            Msg::Page(page) => self.page = page,
+            Msg::Refresh | Msg::Tick => self.refresh(cx),
+            Msg::Listening => {
+                self.listening = !self.listening;
+                self.trace(
+                    Utc::now(),
+                    if self.listening {
+                        "Started listening for requests."
+                    } else {
+                        "Paused automatic refresh."
+                    },
+                );
+                if self.listening {
+                    self.refresh(cx);
+                } else {
+                    self.timer = None;
+                    if self.active.is_none() {
+                        self.status = "Paused".into();
+                    }
+                }
+            }
+            Msg::Checkout(value) => self.draft.worker_checkout = value,
+            Msg::Name(value) => self.draft.worker_name = value,
+            Msg::Setup => {
+                if self.active.is_some() || self.review.is_some() {
+                    return;
+                }
+                if let Err(e) = self.draft.validate() {
+                    self.issue(e);
+                    return;
+                }
+                if !self.demo
+                    && let Err(e) = self.draft.save()
+                {
+                    self.issue(format!("Cannot save worker settings. {e}"));
+                    return;
+                }
+                self.config = self.draft.clone();
+                self.selected.clear();
+                self.releases.clear();
+                if self.demo {
+                    self.releases = model::sample(Utc::now()).0;
+                }
+                self.connected = false;
+                self.account.clear();
+                self.notice.clear();
+                self.start(Mode::Setup, None, cx);
+            }
+            Msg::Choose(id, on) => {
+                if self.active.is_none() && self.review.is_none() {
+                    if on {
+                        self.selected.insert(id);
+                    } else {
+                        self.selected.remove(&id);
+                    }
+                }
+            }
+            Msg::Review(mode) => {
+                if !self.connected || self.active.is_some() || self.review.is_some() {
+                    return;
+                }
+                let items: Vec<_> = self
+                    .releases
+                    .iter()
+                    .filter(|r| self.selected.contains(&r.identity()))
+                    .cloned()
+                    .collect();
+                if !items.is_empty() {
+                    self.timer = None;
+                    self.review = Some((mode, items));
+                }
+            }
+            Msg::Back => {
+                self.review = None;
+                self.schedule(cx);
+            }
+            Msg::Confirm => {
+                if let Some((mode, items)) = self.review.take() {
+                    self.batch = items.into();
+                    if let Some(r) = self.batch.pop_front() {
+                        self.notice.clear();
+                        self.start(mode, Some(r), cx);
+                    }
+                }
+            }
+            Msg::Stop => {
+                self.batch.clear();
+                if let Some(job) = &self.job {
+                    self.stopped = true;
+                    job.stop();
+                    self.trace(
+                        Utc::now(),
+                        "Stopping the local operation and clearing the remaining batch.",
+                    );
+                }
+            }
+            Msg::Link(id, changes) => {
+                if let Some(r) = self
+                    .releases
+                    .iter()
+                    .find(|r| r.identity() == id && r.valid())
+                {
+                    let url = if changes {
+                        r.changes_link()
+                    } else {
+                        Some(r.url.as_str())
+                    };
+                    if let Some(url) = url {
+                        if self.demo {
+                            self.issue(format!("Demo link: {url}"));
+                        } else if let Err(e) = backend::open_url(url) {
+                            self.issue(e);
+                        }
+                    }
+                }
+            }
+            Msg::Event(Event::Trace {
+                message,
+                at,
+                github_at,
+            }) => {
+                let at = at.unwrap_or_else(Utc::now);
+                let message = match github_at {
+                    Some(github) => format!(
+                        "{message} · GitHub {}",
+                        github
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S %:z")
+                    ),
+                    None => message,
+                };
+                self.trace(at, message)
+            }
+            Msg::Event(Event::Status {
+                connected,
+                account,
+                worker,
+                message,
+            }) => {
+                let account = account.unwrap_or_default();
+                if self.connected != connected
+                    || self.account != account
+                    || self.active.as_ref().is_some_and(|(m, _)| *m == Mode::Setup)
+                {
+                    self.trace(
+                        Utc::now(),
+                        if let Some(w) = worker {
+                            format!("{w} · {message}")
+                        } else {
+                            message.clone()
+                        },
+                    );
+                }
+                self.connected = connected;
+                self.account = account;
+                if !connected {
+                    self.notice = message;
+                }
+            }
+            Msg::Event(Event::Item(item)) => {
+                if !self
+                    .incoming
+                    .iter()
+                    .any(|r| r.identity() == item.identity())
+                {
+                    self.incoming.push(item);
+                }
+            }
+            Msg::Finished(result) => self.finish(result, cx),
+        }
+    }
+    fn view(&self, _: &Options, cx: &mut ViewContext<Self>) -> View {
+        views::console(self, cx)
+    }
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let options = Options {
+        demo: args.iter().any(|a| a == "--demo"),
+        page: args
+            .windows(2)
+            .find(|p| p[0] == "--page")
+            .and_then(|p| match p[1].as_str() {
+                "waiting" => Some(Page::Waiting),
+                "trace" => Some(Page::Trace),
+                "setup" => Some(Page::Setup),
+                _ => None,
+            }),
+    };
+    if !options.demo {
+        journal::start();
+    }
+    if let Err(e) = App::run_component::<Console>(options) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+        let msg:Vec<_>=format!("Unable to open SigningApp. Install Windows App Runtime 2 (x64), version 2.6.4 or later.\n\n{e}").encode_utf16().chain([0]).collect();
+        let title: Vec<_> = "SigningApp".encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                msg.as_ptr(),
+                title.as_ptr(),
+                MB_ICONERROR,
+            );
+        }
+    }
+}

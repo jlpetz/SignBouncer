@@ -1,0 +1,12 @@
+[
+  {
+    "repository": "example-owner/example-app",
+    "displayName": "Example app",
+    "workflow": "release.yml",
+    "environment": "signing",
+    "batches": {
+      "app": ["example.exe"],
+      "setup": ["setup.exe"]
+    }
+  }
+]

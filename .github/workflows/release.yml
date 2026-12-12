@@ -1,0 +1,225 @@
+name: Release Build
+
+on:
+  workflow_dispatch: # Unpublished rehearsal from main
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      state: ${{ steps.state.outputs.artifact-id }}
+      input: ${{ steps.input.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Confirm release commit belongs to main
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'The release commit must be on main.' }
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --all-targets --locked
+      - run: cargo build --release --locked
+      - name: Validate the source setup script
+        run: |
+          $issues = $null
+          $null = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./tools/Configure-Source.ps1).Path, [ref]$null, [ref]$issues)
+          if ($issues.Count) { throw ($issues -join [Environment]::NewLine) }
+      - name: Test the worker protocol and project setup
+        run: ./tests/Test-WorkerBackend.ps1
+      - name: Exercise the detached signing protocol with disposable keys
+        run: ./packaging/Test-Signing.ps1
+      - name: Read the Cargo package version
+        id: version
+        run: |
+          $metadata = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to read Cargo metadata.' }
+          $version = ($metadata.packages | Where-Object name -ceq 'signingapp').version
+          if (!$version) { throw 'Missing signingapp package version.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Validate tag and generate the app and uninstaller signing requests
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGNING_CERTIFICATE_BASE64: ${{ secrets.SIGNING_CERTIFICATE_BASE64 }}
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and "v$env:VERSION" -cne $env:GITHUB_REF_NAME) { throw 'Tag must match the Cargo version.' }
+          ./packaging/Release.ps1 -Mode Prepare -Version $env:VERSION
+      - id: state
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/distribution/state/
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: true
+      - id: input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-app-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/distribution/state/request-app/*.p7u
+          if-no-files-found: error
+          retention-days: 30
+      - name: Record signing input ${{ steps.input.outputs.artifact-id }}
+        run: Write-Output 'Ready for signing.'
+
+  sign-app:
+    needs: build
+    uses: ./.github/workflows/request-signatures.yml
+    secrets:
+      SIGNING_REPOSITORY: ${{ secrets.SIGNING_REPOSITORY }}
+      SIGNING_APP_PRIVATE_KEY: ${{ secrets.SIGNING_APP_PRIVATE_KEY }}
+    with:
+      batch: app
+      artifact-id: ${{ needs.build.outputs.input }}
+
+  package:
+    needs: [build, sign-app]
+    runs-on: windows-latest
+    outputs:
+      state: ${{ steps.state.outputs.artifact-id }}
+      input: ${{ steps.input.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.state }}
+          path: target/distribution/state
+          merge-multiple: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-app.outputs.signed-id }}
+          path: target/distribution/signatures-app
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Attach and timestamp the app and uninstaller, then compile the installer
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_LEAF: ${{ needs.sign-app.outputs.certificate-sha256 }}
+          SIGNING_CERTIFICATE_BASE64: ${{ secrets.SIGNING_CERTIFICATE_BASE64 }}
+          SIGNING_TIMESTAMP_URL: ${{ vars.SIGNING_TIMESTAMP_URL }}
+        run: ./packaging/Release.ps1 -Mode Package -Version $env:VERSION -CertificateSha256 $env:EXPECTED_LEAF
+      - id: state
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/distribution/state/
+          if-no-files-found: error
+          retention-days: 30
+          include-hidden-files: true
+      - id: input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-setup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/distribution/state/request-setup/*.p7u
+          if-no-files-found: error
+          retention-days: 30
+      - name: Record signing input ${{ steps.input.outputs.artifact-id }}
+        run: Write-Output 'Ready for signing.'
+
+  sign-setup:
+    needs: package
+    uses: ./.github/workflows/request-signatures.yml
+    secrets:
+      SIGNING_REPOSITORY: ${{ secrets.SIGNING_REPOSITORY }}
+      SIGNING_APP_PRIVATE_KEY: ${{ secrets.SIGNING_APP_PRIVATE_KEY }}
+    with:
+      batch: setup
+      artifact-id: ${{ needs.package.outputs.input }}
+
+  verify:
+    needs: [build, sign-app, package, sign-setup]
+    runs-on: windows-latest
+    outputs:
+      assets: ${{ steps.assets.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.state }}
+          path: target/distribution/state
+          merge-multiple: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-setup.outputs.signed-id }}
+          path: target/distribution/signatures-setup
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Attach the installer signature, verify all signed downloads and test installation
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          APP_LEAF: ${{ needs.sign-app.outputs.certificate-sha256 }}
+          SETUP_LEAF: ${{ needs.sign-setup.outputs.certificate-sha256 }}
+          SIGNING_CERTIFICATE_BASE64: ${{ secrets.SIGNING_CERTIFICATE_BASE64 }}
+          SIGNING_TIMESTAMP_URL: ${{ vars.SIGNING_TIMESTAMP_URL }}
+        run: |
+          if ($env:APP_LEAF -cne $env:SETUP_LEAF) { throw 'The signing certificate changed between stages.' }
+          ./packaging/Release.ps1 -Mode Verify -Version $env:VERSION -CertificateSha256 $env:APP_LEAF
+      - id: assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/distribution/assets/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build, verify]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.assets }}
+          path: verified
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Publish verified downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $tag = "v$env:VERSION"
+          if ($tag -cne $env:GITHUB_REF_NAME) { throw 'Unexpected release ref.' }
+          $files = @("verified/SigningApp-$env:VERSION-setup.exe","verified/SigningApp-$env:VERSION-windows-x64.zip","verified/SHA256SUMS.txt")
+          foreach ($file in $files) { if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file." } }
+          $options = @('--verify-tag','--generate-notes','--title',"SigningApp $env:VERSION")
+          if ($env:VERSION.Contains('-')) { $options += '--prerelease' }
+          # --verify-tag checks existence. The tag must still resolve to the commit whose assets passed verification.
+          $ref = gh api "repos/$env:GH_REPO/git/ref/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $ref.ref -cne "refs/tags/$tag") { throw 'The release tag no longer exists.' }
+          $target = $ref.object
+          for ($depth = 0; $target.type -ceq 'tag' -and $depth -lt 8; $depth++) {
+            if ($target.sha -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid annotated release tag.' }
+            $annotation = gh api "repos/$env:GH_REPO/git/tags/$($target.sha)" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the annotated release tag.' }
+            $target = $annotation.object
+          }
+          if ($target.type -cne 'commit' -or $target.sha -cne $env:GITHUB_SHA) { throw 'The release tag moved after the build.' }
+          gh release create $tag @files @options
+          if ($LASTEXITCODE -ne 0) { throw 'Publishing failed. Inspect any existing release and its assets before retrying.' }

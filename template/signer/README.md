@@ -1,0 +1,82 @@
+# Private release signer
+
+Keep this repository private, set its default branch to `main`, and limit write access to trusted signing maintainers. Anyone who can change a workflow in this repository can schedule code on its Windows runner while it is connected. Protect `main` and review workflow and policy changes before merging them. A valid signature identifies the publisher of the bytes produced by the approved workflow. Review the source commit and build before approving those bytes.
+
+## First setup
+
+1. Create a private repository with an empty `main` branch or clone a new empty repository. From the public SigningApp checkout, generate the private repository files. Set the executable names to the exact names your release produces. Omit `-InstallerFile` for an application without an installer.
+
+   ```powershell
+   .\tools\Initialize-Signer.ps1 -Destination ..\private-signer -Coordinator "example-owner/private-signer" -SourceRepository "example-owner/example-app" -AppFiles "example-app.exe" -InstallerFile "setup.exe" -CertificatePath .\public.cer
+   ```
+
+   You can pass `-CertificateSha256` with the 64-digit SHA-256 fingerprint of the public RSA code-signing leaf instead of `-CertificatePath`. Review the generated settings, commit them and push to private `main`. Your repository should now contain this README, the PowerShell worker, three JSON files and `.github/workflows/sign.yml` at its root.
+
+2. On GitHub, create a GitHub App with repository **Actions — Read and write** and **Contents — Read-only**. Leave webhooks disabled. Install the App only on the private coordinator. The source release job uses its short-lived installation token to dispatch a signing request, follow it and download the result. Each source owner should use an App dedicated to their trust relationship with the coordinator. The private signer owner authorizes its installation. [GitHub App settings](https://github.com/settings/apps)
+
+3. Put a source reader in the private coordinator's Actions secrets. For the example, the secret name is `SIGNING_SOURCE_READ_TOKEN`. The token needs **Actions — Read-only** on the selected public application repository to download its signing templates. GitHub's mandatory metadata read is sufficient for repository metadata. A source owner or collaborator who can get this access can supply the value. Use the GitHub CLI's hidden input.
+
+   ```powershell
+   gh secret set SIGNING_SOURCE_READ_TOKEN --repo example-owner/private-signer
+   ```
+
+4. In the application repository, integrate the public project's `template/source` workflow. Its owner runs the public project's `tools/Configure-Source.ps1` with the coordinator repository, App client ID, public certificate and App PEM. This configures the protected `signing` environment and reviewer. Keep the environment accessible only to reviewed `main` and release tags. For split ownership, the private owner may perform the secret-writing step using authorized access to that environment, or securely hand the dedicated App key to the source owner. Every holder of the App key can exercise its installed repository permissions.
+
+## Connect a Windows worker
+
+Use Windows x64, PowerShell 7.6+, Git and GitHub CLI. Windows Terminal provides a convenient CLI. Insert the provisioned YubiKey with the RSA code-signing certificate. Its certificate and private-key association must be visible under the current account's `Cert:\CurrentUser\My`. The Microsoft-signed Windows SDK SignTool and the YubiKey Smart Card Minidriver are required. YubiKey Manager CLI and Authenticator are optional.
+
+```powershell
+winget install --id Microsoft.PowerShell --exact
+winget install --id Git.Git --exact
+winget install --id GitHub.cli --exact
+```
+
+From a normal PowerShell 7.6+ desktop window, authenticate once and clone the private coordinator.
+
+```powershell
+gh auth login --hostname github.com --git-protocol https --web
+gh repo clone example-owner/private-signer
+cd private-signer
+.\SigningWorker.ps1 -Mode Check
+```
+
+If SignTool or the minidriver is missing, run the following from that checkout in an **elevated** PowerShell 7.6+ window. Install checks the existing SDK first and downloads only the missing prerequisite, then verifies its publisher and pinned installer hash. Return to the normal desktop window afterward.
+
+```powershell
+.\SigningWorker.ps1 -Mode Install
+```
+
+In SigningApp, open **Setup**, select the **private** local checkout and enter a runner name. The default is the Windows computer name. Save and check the worker. With a GitHub CLI login that can administer repository runners, the worker obtains its own short-lived registration token. Setup reuses a matching registration. For registration by an administrator other than the operator, the administrator can provide one registration token for the following interactive CLI command. The registration prompt masks the token. [Repository runner registration](https://docs.github.com/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners)
+
+```powershell
+.\SigningWorker.ps1 -Mode Register -WorkerName $env:COMPUTERNAME
+```
+
+The `storageDirectory` setting is the per-user folder name below `%LOCALAPPDATA%`. It contains the runner registration. Choose a distinct folder for each coordinator. Use the configured runner label in both `signing-host.json` and `.github/workflows/sign.yml`. Run one attended listener for a selected release at a time. SigningApp launches it on demand after you select **Sign**. Open the app in the Windows account that owns the registration and token's certificate. A CLI session can also select requests with `.\SigningWorker.ps1`. Keep the worker's checkout, registration and desktop account under the operator's control.
+
+For a replacement PC, repeat the worker steps, select its new name or deregister the former PC before reusing a name, and insert the YubiKey. Runner credentials stay on the PC that registered them. To refresh the scripts from the private checkout, use `git pull --ff-only` before starting the app.
+
+## Review and sign
+
+The Waiting list shows matching live approval gates and recoverable signing failures for retained source builds from the preceding 30 days. It shows separate submission and waiting times, the expected file names and links to the release run and changes. A signing decision authorizes the selected attempt's application batch and its configured follow-up installer. A recoverable failed signing job reopens its approval on the next attempt. Reject fails the source release and closes the review. Stop ends local processing. To cancel a running release on GitHub, open its run link and select **Cancel workflow**.
+
+The source's GitHub-hosted runner retains its original executables and unsigned Authenticode templates. Private hosted intake checks the source project, producer job, immutable artifact ID, checksum, exact file names, commit and attempt. It validates the certificate and signed attributes in each template, then supplies only the validated digests to the selected worker. The YubiKey signs those digests and the worker verifies the RSA signatures. The source receives only detached signatures, applies them to its own binaries, timestamps and verifies before publishing. During installer builds the listener waits while the source packages the signed application. Windows and the token determine PIN and touch behavior for each batch.
+
+## Add another project
+
+Add an entry in `signing-projects.json` on private `main` using the same structure as the first. Set `repository` to its exact GitHub slug, `workflow` to its release workflow filename, and `batches.app` and optional `batches.setup` to flat executable names. Each project needs the compatible source workflow and protected environment. List public source repositories only. The hardware step reads public source state without a GitHub reader credential.
+
+For a source under another resource owner, create a separate least-privilege source-reader token. Set that project's `sourceTokenSecret` to a distinct name such as `SIGNING_SOURCE_READ_TOKEN_PARTNER` and save the value under the same name on this coordinator. The permission is scoped to selected repositories of that owner. Only hosted intake receives the selected secret.
+
+```powershell
+gh secret set SIGNING_SOURCE_READ_TOKEN_PARTNER --repo example-owner/private-signer
+```
+
+## Renew the source reader
+
+Private intake reports the source reader's expiry when GitHub includes it in the response. It warns below 30 days; a missing expiration header reports an unknown date. If **Validate the public release and unpack allowlisted data** reports **GitHub rejected SIGNING_SOURCE_READ_TOKEN (HTTP 401 Bad credentials)**, the token's owner should regenerate it, replace the project's configured private repository secret and reopen the signing job from Waiting when eligible. The CLI's stored login and GitHub App key have separate lifecycles. [Fine-grained token settings](https://github.com/settings/personal-access-tokens)
+
+## Renew the certificate
+
+Set `certificateSha256` in `signing-policy.json` to the verified fingerprint of the new RSA leaf and update the public certificate used by each source build. Refresh the local checkout. The worker checks validity at use, reports calendar age and time remaining, and requests a native acknowledgement after the configured age or expiry thresholds. An expired certificate blocks signing. The source's RFC 3161 timestamp records the signing time for later verification.
