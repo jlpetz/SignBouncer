@@ -49,6 +49,24 @@ try {
     foreach ($identity in @(@('other-owner/app',777,1), @('other-owner/app',778,2), @('unknown/app',777,2))) {
         try { $null = Get-SelectedQueueItem $project @identity; throw 'accepted' } catch { if ($_.Exception.Message -eq 'accepted') { throw } }
     }
+    & {
+        $sha = 'a' * 40
+        $run = @{ id=777; run_attempt=2; run_number=12; head_sha=$sha; head_branch='main'; updated_at=[DateTimeOffset]::UtcNow
+            created_at=[DateTimeOffset]::UtcNow.AddHours(-1); repository=@{id=99} }
+        $meta = @{ id=777; head_sha=$sha; repository_id=99; head_repository_id=99 }
+        $artifacts = @(foreach ($entry in @(@(101,'input-app-777-1'),@(102,'build-777-1'))) {
+            @{id=$entry[0];name=$entry[1];workflow_run=$meta;digest="sha256:$sha$('b'*24)";expired=$false;expires_at=[DateTimeOffset]::UtcNow.AddDays(20)}
+        })
+        function Get-QueuePages { $artifacts }
+        $failed = @{id=81;name='sign-app / request';conclusion='failure';completed_at=$run.updated_at
+            steps=@(@{name='Authorize the private signing request';conclusion='failure'},@{name='Request signing';conclusion='skipped'})}
+        $jobs = @(@{name='build';conclusion='success';steps=@(@{name='Record signing input 101';conclusion='success'})},$failed)
+        $row = Find-RetrySigningJob $project[0] $run $jobs -IncludeSetupFailures
+        Assert-Result ($row.Kind -ceq 'SetupFailure' -and $row.FailedStep -ceq $failed.steps[0].name -and $row.JobId -eq 81) 'Unrecognized authorization failure.'
+        Assert-Result (!(Find-RetrySigningJob $project[0] $run $jobs)) 'Earlier clients could confuse setup failure with signing approval.'
+        $artifacts[1].expired = $true
+        Assert-Result (!(Find-RetrySigningJob $project[0] $run $jobs -IncludeSetupFailures)) 'A setup failure with expired build state appeared in Waiting.'
+    }
     # Exercise the wire protocol through a child PowerShell. Fake Git and GH transport functions never make a network request.
     # The dedicated checkout holds synthetic queue/runner functions; the actual review guards above run against the real library.
     @'
@@ -78,10 +96,18 @@ function gh {
 if (!$?) { exit 1 }
 '@ | Set-Content -LiteralPath (Join-Path $temp.FullName 'mock.ps1')
     @'
-function Get-SigningWaiting($Projects) {
+function Get-SigningWaiting($Projects, [switch]$IncludeSetupFailures) {
     [pscustomobject]@{ Project=$Projects[0]; Repository='other-owner/app'; RunId=777; Attempt=2; Number=12; Ref='main'; Sha='a'*40
         CreatedAt=[DateTimeOffset]'2026-01-01T19:00:00Z'; WaitingSince=[DateTimeOffset]'2026-01-01T19:10:00Z'
-        Url='https://github.com/other-owner/app/actions/runs/777'; Batch='app' }
+        Url='https://github.com/other-owner/app/actions/runs/777'; Batch='app'
+        FailedStep=if ($IncludeSetupFailures) { 'Authorize the private signing request' } }
+}
+function Get-SelectedQueueItem($Projects,$Repo,$Run,$Attempt,[switch]$IncludeSetupFailures) {
+    if (!$IncludeSetupFailures -or $Repo -cne $Projects[0].repository -or $Run -ne 777 -or $Attempt -ne 2) { throw 'Stale setup failure.' }
+    @{ Kind='SetupFailure'; JobId=123 }
+}
+function Restart-SigningQueueItem($Item,[switch]$SetupFailure) {
+    if (!$SetupFailure -or $Item.JobId -ne 123) { throw 'Unexpected retry.' }
 }
 '@ | Set-Content -LiteralPath (Join-Path $checkout 'SigningQueue.ps1')
     @'
@@ -98,6 +124,11 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
     $status = Invoke-AdapterFixture Status
     Assert-Result ($status.type -ceq 'status' -and $status.connected -and $status.worker -ceq 'Custom-Worker') 'Invalid Status protocol.'
     $item = Invoke-AdapterFixture Queue
+    Assert-Result ($item.failedStep -ceq 'Authorize the private signing request') 'Setup failure did not reach the GUI.'
+    $retry = Invoke-AdapterFixture Retry
+    Assert-Result ($retry.type -ceq 'trace' -and $retry.message -match 'accepted the retry') 'Setup recovery did not stop at a new approval.'
+    $oldRetry = @(Invoke-AdapterFixture Retry 1 1)
+    Assert-Result ($oldRetry[-1].message -match 'Stale setup failure') 'Stale setup failure was retried.'
     Assert-Result ($item.type -ceq 'item' -and $item.runId -eq 777 -and $item.attempt -eq 2 -and $item.files.Count -eq 3 -and
         $item.waitingSince -cne $item.submittedAt -and $item.changesUrl -match '/compare/v1.0.0\.\.\.') 'Invalid Waiting row.'
     foreach ($action in 'Sign','Reject') {
@@ -108,7 +139,7 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
     Assert-Result ($stale[-1].message -match 'Attempt changed') 'Stale selection failed silently.'
     $setup = @(Invoke-AdapterFixture Setup)
     Assert-Result (($setup.message -contains 'Registration checked') -and ($setup[-1].message -match 'complete')) 'Setup trace lost preflight output.'
-    Write-Host 'Private signer scaffold, selection checks and five GUI backend modes passed.'
+    Write-Host 'Private signer scaffold, GUI worker modes and signing selection checks passed.'
 } finally {
     if ($temp.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
         $temp.Name.StartsWith('worker-contract-')) { Remove-Item -LiteralPath $temp.FullName -Recurse -Force }

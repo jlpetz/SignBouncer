@@ -34,7 +34,7 @@ function New-ProductStage {
     $files = @(git -C $root -c core.quotepath=false ls-files -- 'README.md' 'LICENSE*' 'docs' 'tools/*.ps1' 'template' '.github/workflows/request-signatures.yml')
     if ($LASTEXITCODE -ne 0) { throw 'Unable to list tracked support files.' }
     foreach ($required in 'README.md','LICENSE-APACHE','LICENSE-MIT','docs/setup.md','tools/GuiWorker.ps1','tools/Configure-Source.ps1',
-        'tools/Initialize-Signer.ps1','template/signer/.github/workflows/sign.yml',
+        'tools/Initialize-Signer.ps1','tools/ProjectSetup.ps1','tools/SetupGitHub.ps1','tools/SigningArchive.ps1','template/signer/.github/workflows/sign.yml',
         'template/source/SigningRequest.ps1','.github/workflows/request-signatures.yml') {
         if ($required -cnotin $files) { throw "Missing tracked distribution input $required." }
     }

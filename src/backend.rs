@@ -1,10 +1,12 @@
+use crate::archive::{Entry, Retention};
 use crate::model::{Config, Event, Release};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::*;
@@ -17,6 +19,7 @@ pub enum Mode {
     Setup,
     Sign,
     Reject,
+    Retry,
 }
 
 impl Mode {
@@ -27,6 +30,7 @@ impl Mode {
             Self::Setup => "Setup",
             Self::Sign => "Sign",
             Self::Reject => "Reject",
+            Self::Retry => "Retry",
         }
     }
 }
@@ -41,7 +45,10 @@ $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion -lt [version]'7.6') { throw 'Install PowerShell 7.6 or later.' }
 $line = [Console]::ReadLine()
 if (!$line) { exit 1 }
-$p = ConvertFrom-Json -InputObject $line -AsHashtable
+$p = ConvertFrom-Json -InputObject $line -AsHashtable -DateKind String
+"#,
+    include_str!("../tools/SigningArchive.ps1"),
+    r#"
 & {
 "#,
     include_str!("../tools/GuiWorker.ps1"),
@@ -51,6 +58,10 @@ if (!$?) { exit 1 }
 exit 0
 "#
 );
+
+// Completed attempts without a signing job are immutable, too. Cache their IDs for this session only.
+// The worker includes the trusted private policy commit in each key so a revised allowlist is rescanned.
+static ARCHIVE_SKIPPED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
 pub struct Job {
     handle: HANDLE,
@@ -114,11 +125,8 @@ pub fn run(
     config: &Config,
     item: Option<&Release>,
     job: &Job,
-    mut emit: impl FnMut(Event),
+    emit: impl FnMut(Event),
 ) -> Result<(), String> {
-    if job.stopped.load(Ordering::SeqCst) {
-        return Err("Stopped before starting the worker.".into());
-    }
     let mut args = json!({"Mode":mode.name(),"WorkerCheckout":config.worker_checkout,"WorkerName":config.worker_name});
     if let Some(r) = item {
         if !r.valid() {
@@ -127,6 +135,44 @@ pub fn run(
         args["Repository"] = Value::from(r.repository.clone());
         args["RunId"] = Value::from(r.run_id);
         args["Attempt"] = Value::from(r.attempt);
+    }
+    run_command(args, mode == Mode::Status, false, job, emit)
+}
+
+pub fn run_archive(
+    config: &Config,
+    retention: Retention,
+    known: &[Entry],
+    job: &Job,
+    emit: impl FnMut(Event),
+) -> Result<(), String> {
+    Retention::new(retention.days, retention.records)?;
+    let cached: Vec<_> = known
+        .iter()
+        .filter(|entry| entry.number.is_some() && entry.valid())
+        .map(|entry| {
+            json!({"repository": entry.repository, "runId": entry.run_id,
+            "attempt": entry.attempt, "updatedAt": entry.updated_at})
+        })
+        .collect();
+    let skipped = ARCHIVE_SKIPPED
+        .lock()
+        .map_err(|_| "Archive cache unavailable.")?
+        .clone();
+    let args = json!({"Mode":"Archive", "WorkerCheckout":config.worker_checkout, "WorkerName":config.worker_name,
+        "ArchiveDays":retention.days, "ArchiveRecords":retention.records, "ArchiveKnown":cached, "ArchiveSkipped":skipped});
+    run_command(args, false, true, job, emit)
+}
+
+fn run_command(
+    args: Value,
+    require_status: bool,
+    archive: bool,
+    job: &Job,
+    mut emit: impl FnMut(Event),
+) -> Result<(), String> {
+    if job.stopped.load(Ordering::SeqCst) {
+        return Err("Stopped before starting the worker.".into());
     }
     let mut child = Command::new("pwsh.exe")
         .args([
@@ -167,30 +213,64 @@ pub fn run(
             last
         });
         let mut status_seen = false;
+        let mut archive_diagnostic = None;
         for line in BufReader::new(out).lines() {
             let line = line.map_err(|e| e.to_string())?;
             if line.trim().is_empty() {
                 continue;
             }
-            let event: Event = serde_json::from_str(&line).map_err(|e| {
+            let record: Value = serde_json::from_str(&line).map_err(|e| {
+                format!("Invalid worker response ({e}). Check the adapter version.")
+            })?;
+            if archive && record["type"] == "archiveSkipped" {
+                let key = record["key"]
+                    .as_str()
+                    .filter(|s| {
+                        s.len() <= 256
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b":#._/-".contains(&b))
+                    })
+                    .ok_or("Invalid archive cache identity.")?;
+                let mut skipped = ARCHIVE_SKIPPED
+                    .lock()
+                    .map_err(|_| "Archive cache unavailable.")?;
+                if !skipped.iter().any(|s| s == key) {
+                    if skipped.len() >= 4096 {
+                        skipped.pop_front();
+                    }
+                    skipped.push_back(key.to_owned());
+                }
+                continue;
+            }
+            let event: Event = serde_json::from_value(record).map_err(|e| {
                 format!("Invalid worker response ({e}). Check the adapter version.")
             })?;
             if matches!(event, Event::Item(ref item) if !item.valid()) {
                 return Err("Worker returned a mismatched run URL or identifier.".into());
             }
+            if matches!(event, Event::Archived(ref entry) if !archive || !entry.valid())
+                || (archive && !matches!(event, Event::Archived(_) | Event::Trace { .. }))
+            {
+                return Err("Invalid signing archive response.".into());
+            }
             status_seen |= matches!(event, Event::Status { .. });
+            if archive && let Event::Trace { message, .. } = &event {
+                archive_diagnostic = Some(message.clone());
+            }
             emit(event);
         }
         let status = child.wait().map_err(|e| e.to_string())?;
         let error = error_reader.join().unwrap_or_default();
         if !status.success() {
-            return Err(if error.is_empty() {
+            return Err(if let Some(message) = archive_diagnostic {
+                message
+            } else if error.is_empty() {
                 format!("Worker exited with {status}. See the trace for the failed stage.")
             } else {
                 error
             });
         }
-        if mode == Mode::Status && !status_seen {
+        if require_status && !status_seen {
             return Err("The worker returned no connection status.".into());
         }
         Ok(())
@@ -203,10 +283,25 @@ pub fn run(
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
+    // The caller supplies a validated HTTPS GitHub run, commit or comparison link.
+    shell_open(std::ffi::OsStr::new(url))
+}
+
+pub fn open_log(path: &std::path::Path) -> Result<(), String> {
+    // The caller supplies only the local log folder or the logger's current file.
+    if !path.is_absolute() || !path.exists() {
+        return Err(format!(
+            "The log location is unavailable: {}",
+            path.display()
+        ));
+    }
+    shell_open(path.as_os_str())
+}
+
+fn shell_open(target: &std::ffi::OsStr) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    // The caller supplies a validated HTTPS GitHub run, commit or comparison link.
-    let value: Vec<u16> = std::ffi::OsStr::new(url).encode_wide().chain([0]).collect();
+    let value: Vec<u16> = target.encode_wide().chain([0]).collect();
     let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
     let result = unsafe {
         ShellExecuteW(
@@ -218,8 +313,12 @@ pub fn open_url(url: &str) -> Result<(), String> {
             SW_SHOWNORMAL,
         )
     };
-    if result as isize <= 32 {
-        Err("Windows could not open this link.".into())
+    let code = result as isize;
+    if code <= 32 {
+        Err(format!(
+            "Windows could not open {} (shell error {code}).",
+            target.to_string_lossy()
+        ))
     } else {
         Ok(())
     }
@@ -228,6 +327,41 @@ pub fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_archive_worker_fits_a_windows_command_line() {
+        // CreateProcessW includes the executable path, switches, quoting and trailing NUL.
+        assert!(START.encode_utf16().count() + START.matches('"').count() + 1024 < 32767);
+    }
+
+    #[test]
+    #[ignore = "Set SIGNBOUNCER_ARCHIVE_TEST_CHECKOUT to a trusted private coordinator for this read-only live check"]
+    fn read_only_archive_from_configured_checkout() {
+        let checkout = std::env::var("SIGNBOUNCER_ARCHIVE_TEST_CHECKOUT")
+            .expect("configure the test checkout");
+        let config = Config {
+            worker_checkout: checkout,
+            worker_name: "ARCHIVE-TEST".to_owned(),
+        };
+        let mut entries = Vec::new();
+        let job = Job::new().unwrap();
+        run_archive(&config, Retention::default(), &[], &job, |event| {
+            if let Event::Archived(entry) = event {
+                entries.push(*entry);
+            }
+        })
+        .unwrap();
+        assert!(entries.iter().all(Entry::valid));
+        let first_count = entries.len();
+        run_archive(&config, Retention::default(), &entries, &job, |event| {
+            assert!(
+                !matches!(event, Event::Archived(_)),
+                "unexpected change during repeat snapshot"
+            );
+        })
+        .unwrap();
+        println!("Read {first_count} archived signing attempts and refreshed the same checkout.");
+    }
 
     #[test]
     fn embedded_worker_treats_the_checkout_as_literal_input() {

@@ -3,11 +3,12 @@ use chrono::Local;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 static JOURNAL: Journal = Journal(Mutex::new(None));
 
-struct Journal(Mutex<Option<(String, File)>>);
+struct Journal(Mutex<Option<(PathBuf, File)>>);
 
 pub fn start() {
     if log::set_logger(&JOURNAL).is_ok() {
@@ -15,8 +16,12 @@ pub fn start() {
     }
 }
 
-pub fn writing() -> bool {
-    JOURNAL.0.lock().is_ok_and(|f| f.is_some())
+pub fn folder() -> std::io::Result<PathBuf> {
+    Ok(Config::folder()?.join("logs"))
+}
+
+pub fn current_file() -> Option<PathBuf> {
+    Some(JOURNAL.0.lock().ok()?.as_ref()?.0.clone())
 }
 
 impl Log for Journal {
@@ -32,17 +37,12 @@ impl Log for Journal {
             return;
         };
         let observed = Local::now();
-        let day = observed.format("%Y-%m-%d").to_string();
-        if guard.as_ref().is_none_or(|(key, _)| *key != day) {
-            let file = Config::folder().and_then(|p| {
-                let logs = p.join("logs");
-                std::fs::create_dir_all(&logs)?;
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(logs.join(format!("{day}.log")))
-            });
-            *guard = file.ok().map(|f| (day, f));
+        let Ok(folder) = folder() else { return };
+        let path = folder.join(format!("{}.log", observed.format("%Y-%m-%d")));
+        if guard.as_ref().is_none_or(|(old, _)| *old != path) {
+            let file = std::fs::create_dir_all(folder)
+                .and_then(|()| OpenOptions::new().create(true).append(true).open(&path));
+            *guard = file.ok().map(|file| (path, file));
         }
         if let Some((_, file)) = guard.as_mut() {
             let text = record.args().to_string().replace(['\r', '\n'], " ");

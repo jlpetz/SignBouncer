@@ -1,12 +1,16 @@
 #requires -Version 7.6
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Status','Queue','Sign','Reject','Setup')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('Status','Queue','Sign','Reject','Retry','Setup','Archive')][string]$Mode,
     [Parameter(Mandatory)][string]$WorkerCheckout,
     [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z')][string]$WorkerName = [Environment]::MachineName,
     [string]$Repository,
     [long]$RunId,
-    [int]$Attempt
+    [int]$Attempt,
+    [ValidateRange(1,3650)][int]$ArchiveDays = 90,
+    [ValidateRange(1,1000)][int]$ArchiveRecords = 120,
+    [object[]]$ArchiveKnown = @(),
+    [string[]]$ArchiveSkipped = @()
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -59,6 +63,7 @@ function Get-TrustedCheckout {
     if ($LASTEXITCODE -or $head -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Could not identify the private worker revision.' }
     $ancestry = Read-GitHub "repos/$coordinator/compare/${head}...main?per_page=1"
     if ($ancestry.status -cnotin 'identical','ahead' -or $ancestry.merge_base_commit.sha -cne $head) { throw 'The private worker revision must be on the coordinator main branch.' }
+    if ($Mode -ceq 'Archive') { $script:archivePolicyRevision = $head }
     return $checkout
 }
 function Get-ReviewLink($Item) {
@@ -92,16 +97,36 @@ try {
         Send-Record @{ type = 'status'; connected = $true; account = $account; worker = $WorkerName; message = $message }
         return
     }
-    if ($Mode -eq 'Queue') {
+    if ($Mode -in 'Queue','Retry','Archive') {
         foreach ($script in 'SigningProjects.ps1','SigningQueue.ps1','WaitingConsole.ps1') { . (Join-Path $checkout $script) }
+        $projects = @(Get-SigningProjects)
+        if ($Mode -eq 'Archive') {
+            # The signed desktop binary embeds this helper. This branch supports invoking the shipped script directly.
+            if (!(Get-Command -Name Write-SigningArchive -CommandType Function -ErrorAction SilentlyContinue)) {
+                . (Join-Path $PSScriptRoot 'SigningArchive.ps1')
+            }
+            Write-SigningArchive $projects $ArchiveDays $ArchiveRecords $ArchiveKnown $archivePolicyRevision $ArchiveSkipped
+            return
+        }
+        # Older coordinator checkouts still support ordinary approvals. Only opted-in clients receive setup failures.
+        $options = @{}
+        if ((Get-Command Get-SigningWaiting).Parameters.ContainsKey('IncludeSetupFailures')) { $options.IncludeSetupFailures = $true }
+        if ($Mode -eq 'Retry') {
+            if (!$options.IncludeSetupFailures) { throw 'Update the private coordinator checkout to retry a setup failure.' }
+            $failed = Get-SelectedQueueItem $projects $Repository $RunId $Attempt -IncludeSetupFailures
+            if ($failed.Kind -cne 'SetupFailure') { throw 'This attempt is no longer waiting for a setup repair. Refresh Waiting.' }
+            Restart-SigningQueueItem $failed -SetupFailure
+            Send-Trace "GitHub accepted the retry for $Repository run $RunId. Refresh Waiting to approve the new attempt."
+            return
+        }
         $history = @{}
-        foreach ($item in (Get-SigningWaiting -Projects @(Get-SigningProjects))) {
+        foreach ($item in (Get-SigningWaiting -Projects $projects @options)) {
             $files = @($item.Project.batches[$item.Batch])
             if ($item.Batch -ceq 'app' -and 'setup' -cin $item.Project.batches.Keys) { $files += $item.Project.batches.setup }
             $since = if ($item.WaitingSince) { $item.WaitingSince.ToUniversalTime().ToString('o') }
             Send-Record @{ type = 'item'; repository = $item.Repository; runId = $item.RunId; attempt = $item.Attempt
                 title = Get-SigningRowLabel $item; waitingSince = $since; submittedAt = $item.CreatedAt.ToUniversalTime().ToString('o')
-                url = $item.Url; changesUrl = Get-ReviewLink $item; files = @($files) }
+                url = $item.Url; changesUrl = Get-ReviewLink $item; files = @($files); failedStep = $item.FailedStep }
         }
         return
     }

@@ -1,8 +1,12 @@
 #![windows_subsystem = "windows"]
 
+mod archive;
+mod archive_page;
 mod backend;
 mod journal;
 mod model;
+mod onboarding;
+mod setup_bundle;
 mod views;
 
 use backend::{Job, Mode};
@@ -16,6 +20,7 @@ use windows_reactor::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
     Waiting,
+    Archive,
     Trace,
     Setup,
 }
@@ -27,6 +32,8 @@ struct Options {
 #[derive(Clone)]
 enum Msg {
     Refresh,
+    Archive(archive_page::Message),
+    Onboarding(onboarding::Message),
     Tick,
     Page(Page),
     Listening,
@@ -35,15 +42,21 @@ enum Msg {
     Setup,
     Choose(Identity, bool),
     Review(Mode),
+    Retry(Identity),
     Confirm,
     Back,
     Stop,
     Link(Identity, bool),
-    Event(Event),
+    TraceFilter(Option<Identity>),
+    OpenLogFolder,
+    OpenLogFile,
+    Event(Option<Identity>, Event),
     Finished(Result<(), String>),
 }
 
 struct Console {
+    history: archive_page::History,
+    onboarding: onboarding::State,
     demo: bool,
     page: Page,
     config: Config,
@@ -63,10 +76,14 @@ struct Console {
     job: Option<Arc<Job>>,
     stopped: bool,
     lines: VecDeque<Line>,
+    first_line: u64,
+    trace_filter: Option<Identity>,
+    trace_scroll: ElementRef<ScrollView>,
 }
 
 impl Drop for Console {
     fn drop(&mut self) {
+        self.history.stop();
         if let Some(job) = &self.job {
             job.stop();
         }
@@ -75,19 +92,32 @@ impl Drop for Console {
 
 impl Console {
     fn trace(&mut self, at: DateTime<Utc>, text: impl Into<String>) {
+        self.trace_for(None, at, text);
+    }
+
+    fn trace_for(&mut self, request: Option<Identity>, at: DateTime<Utc>, text: impl Into<String>) {
         let text = text.into();
         if !self.demo {
-            log::info!(target: "signbouncer::worker", "event={} {text}", at.to_rfc3339());
+            if let Some(id) = &request {
+                log::info!(target: "signbouncer::worker", "event={} repo={} run={} attempt={} {text}", at.to_rfc3339(), id.0, id.1, id.2);
+            } else {
+                log::info!(target: "signbouncer::worker", "event={} {text}", at.to_rfc3339());
+            }
         }
         if self.lines.len() >= 500 {
             self.lines.pop_front();
+            self.first_line += 1;
         }
-        self.lines.push_back(Line { at, text });
+        self.lines.push_back(Line { at, text, request });
     }
 
     fn issue(&mut self, text: impl Into<String>) {
+        self.issue_for(None, text);
+    }
+
+    fn issue_for(&mut self, request: Option<Identity>, text: impl Into<String>) {
         let text = text.into();
-        self.trace(Utc::now(), &text);
+        self.trace_for(request, Utc::now(), &text);
         self.notice = text;
     }
 
@@ -104,7 +134,7 @@ impl Console {
     }
 
     fn start(&mut self, mode: Mode, item: Option<Release>, cx: &ComponentContext<Self>) {
-        if self.active.is_some() {
+        if self.active.is_some() || self.onboarding.busy() {
             return;
         }
         self.timer = None;
@@ -117,9 +147,11 @@ impl Console {
             Mode::Setup => "Checking worker tools and registration".into(),
             Mode::Sign => "Requesting signing approval".into(),
             Mode::Reject => "Rejecting the selected request".into(),
+            Mode::Retry => "Retrying a failed signing request".into(),
         };
         match &item {
-            Some(r) => self.trace(
+            Some(r) => self.trace_for(
+                Some(r.identity()),
                 Utc::now(),
                 format!(
                     "{} requested for {} · run {} · attempt {}.",
@@ -139,9 +171,10 @@ impl Console {
                     self.connected = true;
                     self.account = "release-operator".into();
                 }
-                Mode::Sign | Mode::Reject => {
+                Mode::Sign | Mode::Reject | Mode::Retry => {
                     if let Some(r) = &item {
-                        self.trace(
+                        self.trace_for(
+                            Some(r.identity()),
                             Utc::now(),
                             format!(
                                 "Demo simulated {} for {}.",
@@ -170,9 +203,10 @@ impl Console {
         self.job = Some(Arc::clone(&job));
         let config = self.config.clone();
         let sender = cx.completion();
+        let request = item.as_ref().map(Release::identity);
         cx.spawn_background(move |_| {
             Msg::Finished(backend::run(mode, &config, item.as_ref(), &job, |e| {
-                let _ = sender.clone().complete(Msg::Event(e));
+                let _ = sender.clone().complete(Msg::Event(request.clone(), e));
             }))
         });
     }
@@ -197,11 +231,17 @@ impl Console {
         let Some((mode, item)) = self.active.take() else {
             return;
         };
+        if matches!(mode, Mode::Sign | Mode::Reject | Mode::Retry) {
+            self.history.invalidate();
+        }
         if self.stopped {
             self.batch.clear();
             self.incoming.clear();
             self.status = "Stopped".into();
-            self.issue("Local work stopped. Check the GitHub run for any approval already sent.");
+            self.issue_for(
+                item.as_ref().map(Release::identity),
+                "Local work stopped. Check the GitHub run for any approval already sent.",
+            );
         } else if let Err(err) = result {
             self.batch.clear();
             self.incoming.clear();
@@ -209,7 +249,10 @@ impl Console {
                 self.connected = false;
             }
             self.status = "Needs attention".into();
-            self.issue(format!("{} failed. {err}", mode.name()));
+            self.issue_for(
+                item.as_ref().map(Release::identity),
+                format!("{} failed. {err}", mode.name()),
+            );
         } else {
             match mode {
                 Mode::Status => {
@@ -222,8 +265,13 @@ impl Console {
                 }
                 Mode::Queue => {
                     self.releases = std::mem::take(&mut self.incoming);
-                    self.selected
-                        .retain(|id| self.releases.iter().any(|r| r.identity() == *id));
+                    self.history.observe_failures(&self.releases, self.demo);
+                    self.history.sync(&self.config, self.demo, false, cx);
+                    self.selected.retain(|id| {
+                        self.releases
+                            .iter()
+                            .any(|r| r.identity() == *id && r.failed_step.is_none())
+                    });
                     self.status = if self.listening {
                         "Listening"
                     } else {
@@ -237,9 +285,10 @@ impl Console {
                     self.refresh(cx);
                     return;
                 }
-                Mode::Sign | Mode::Reject => {
+                Mode::Sign | Mode::Reject | Mode::Retry => {
                     if let Some(r) = item {
-                        self.trace(
+                        self.trace_for(
+                            Some(r.identity()),
                             Utc::now(),
                             format!(
                                 "{} completed for {} · run {}.",
@@ -291,6 +340,8 @@ impl Component for Console {
             (vec![], vec![])
         };
         let mut console = Self {
+            history: archive_page::History::new(input.demo),
+            onboarding: onboarding::State::from_checkout(&config.worker_checkout),
             demo: input.demo,
             page: input.page.unwrap_or(default_page),
             draft: config.clone(),
@@ -318,9 +369,15 @@ impl Component for Console {
             job: None,
             stopped: false,
             lines: lines.into(),
+            first_line: 0,
+            trace_filter: None,
+            trace_scroll: ElementRef::new(),
         };
         if let Some(e) = error {
             console.issue(e);
+        }
+        if !input.demo {
+            console.history.schedule_prune(cx);
         }
         if !input.demo && !console.config.worker_checkout.is_empty() {
             let _ = cx.sender().send(Msg::Refresh);
@@ -330,7 +387,31 @@ impl Component for Console {
 
     fn update(&mut self, msg: Msg, cx: &ComponentContext<Self>) {
         match msg {
-            Msg::Page(page) => self.page = page,
+            Msg::Archive(message) => archive_page::update(self, message, cx),
+            Msg::Onboarding(action) => onboarding::update(self, action, cx),
+            Msg::Page(page) => {
+                self.page = page;
+                if page == Page::Archive {
+                    self.history.sync(&self.config, self.demo, false, cx);
+                }
+            }
+            Msg::TraceFilter(request) => self.trace_filter = request,
+            Msg::OpenLogFolder | Msg::OpenLogFile => {
+                if self.demo {
+                    return;
+                }
+                let target = match msg {
+                    Msg::OpenLogFolder => journal::folder().map_err(|e| e.to_string()),
+                    _ => journal::current_file()
+                        .ok_or_else(|| "This session has not written a log file yet.".into()),
+                };
+                if let Err(e) = target.and_then(|path| backend::open_log(&path)) {
+                    self.issue(e);
+                }
+            }
+            Msg::Refresh if self.page == Page::Archive => {
+                self.history.sync(&self.config, self.demo, true, cx);
+            }
             Msg::Refresh | Msg::Tick => self.refresh(cx),
             Msg::Listening => {
                 self.listening = !self.listening;
@@ -354,7 +435,7 @@ impl Component for Console {
             Msg::Checkout(value) => self.draft.worker_checkout = value,
             Msg::Name(value) => self.draft.worker_name = value,
             Msg::Setup => {
-                if self.active.is_some() || self.review.is_some() {
+                if self.active.is_some() || self.review.is_some() || self.onboarding.busy() {
                     return;
                 }
                 if let Err(e) = self.draft.validate() {
@@ -368,6 +449,9 @@ impl Component for Console {
                     return;
                 }
                 self.config = self.draft.clone();
+                self.history.stop();
+                self.history.invalidate();
+                self.onboarding.saved_checkout(&self.config.worker_checkout);
                 self.selected.clear();
                 self.releases.clear();
                 if self.demo {
@@ -388,18 +472,36 @@ impl Component for Console {
                 }
             }
             Msg::Review(mode) => {
-                if !self.connected || self.active.is_some() || self.review.is_some() {
+                if !self.connected
+                    || self.active.is_some()
+                    || self.review.is_some()
+                    || self.onboarding.busy()
+                {
                     return;
                 }
                 let items: Vec<_> = self
                     .releases
                     .iter()
-                    .filter(|r| self.selected.contains(&r.identity()))
+                    .filter(|r| r.failed_step.is_none() && self.selected.contains(&r.identity()))
                     .cloned()
                     .collect();
                 if !items.is_empty() {
                     self.timer = None;
                     self.review = Some((mode, items));
+                }
+            }
+            Msg::Retry(id) => {
+                if self.connected
+                    && self.active.is_none()
+                    && self.review.is_none()
+                    && !self.onboarding.busy()
+                    && let Some(r) = self
+                        .releases
+                        .iter()
+                        .find(|r| r.identity() == id && r.failed_step.is_some())
+                        .cloned()
+                {
+                    self.start(Mode::Retry, Some(r), cx);
                 }
             }
             Msg::Back => {
@@ -420,7 +522,11 @@ impl Component for Console {
                 if let Some(job) = &self.job {
                     self.stopped = true;
                     job.stop();
-                    self.trace(
+                    self.trace_for(
+                        self.active
+                            .as_ref()
+                            .and_then(|(_, r)| r.as_ref())
+                            .map(Release::identity),
                         Utc::now(),
                         "Stopping the local operation and clearing the remaining batch.",
                     );
@@ -446,11 +552,14 @@ impl Component for Console {
                     }
                 }
             }
-            Msg::Event(Event::Trace {
-                message,
-                at,
-                github_at,
-            }) => {
+            Msg::Event(
+                request,
+                Event::Trace {
+                    message,
+                    at,
+                    github_at,
+                },
+            ) => {
                 let at = at.unwrap_or_else(Utc::now);
                 let message = match github_at {
                     Some(github) => format!(
@@ -461,14 +570,17 @@ impl Component for Console {
                     ),
                     None => message,
                 };
-                self.trace(at, message)
+                self.trace_for(request, at, message)
             }
-            Msg::Event(Event::Status {
-                connected,
-                account,
-                worker,
-                message,
-            }) => {
+            Msg::Event(
+                _,
+                Event::Status {
+                    connected,
+                    account,
+                    worker,
+                    message,
+                },
+            ) => {
                 let account = account.unwrap_or_default();
                 if self.connected != connected
                     || self.account != account
@@ -489,7 +601,7 @@ impl Component for Console {
                     self.notice = message;
                 }
             }
-            Msg::Event(Event::Item(item)) => {
+            Msg::Event(_, Event::Item(item)) => {
                 if !self
                     .incoming
                     .iter()
@@ -498,6 +610,8 @@ impl Component for Console {
                     self.incoming.push(item);
                 }
             }
+            // Archive sync receives records on its own read-only channel.
+            Msg::Event(_, Event::Archived(_)) => {}
             Msg::Finished(result) => self.finish(result, cx),
         }
     }
@@ -515,6 +629,7 @@ fn main() {
             .find(|p| p[0] == "--page")
             .and_then(|p| match p[1].as_str() {
                 "waiting" => Some(Page::Waiting),
+                "archive" => Some(Page::Archive),
                 "trace" => Some(Page::Trace),
                 "setup" => Some(Page::Setup),
                 _ => None,

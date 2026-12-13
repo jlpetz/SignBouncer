@@ -91,8 +91,14 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Identity(pub String, pub u64, pub u32);
+
+impl std::fmt::Display for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} · run {} · attempt {}", self.0, self.1, self.2)
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +113,8 @@ pub struct Release {
     #[serde(default)]
     pub changes_url: Option<String>,
     pub files: Vec<String>,
+    #[serde(default)]
+    pub failed_step: Option<String>,
 }
 
 impl Release {
@@ -159,6 +167,7 @@ pub enum Event {
         message: String,
     },
     Item(Release),
+    Archived(Box<crate::archive::Entry>),
     Trace {
         message: String,
         at: Option<DateTime<Utc>>,
@@ -171,6 +180,7 @@ pub enum Event {
 pub struct Line {
     pub at: DateTime<Utc>,
     pub text: String,
+    pub request: Option<Identity>,
 }
 
 pub fn age(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
@@ -191,7 +201,7 @@ pub fn stamp(at: DateTime<Utc>) -> String {
 }
 
 pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
-    let releases = [
+    let releases: Vec<Release> = [
         (
             "northstar-labs/orbit",
             "Orbit Desktop 2.4.0",
@@ -228,35 +238,42 @@ pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
         url: format!("https://github.com/{repo}/actions/runs/{id}"),
         changes_url: Some(format!("https://github.com/{repo}/compare/v1.0.0...v1.1.0")),
         files: files.into_iter().map(str::to_owned).collect(),
+        failed_step: None,
     })
     .collect();
+    let signed = Identity("northstar-labs/relay".into(), 7798, 1);
     let events = [
-        (34, "Connected to GitHub as release-operator."),
+        (34, None, "Connected to GitHub as release-operator."),
         (
             32,
+            Some(signed.clone()),
             "Approved Relay Agent 1.8.1. Waiting for hosted request validation.",
         ),
-        (31, "The private runner picked up Relay Agent 1.8.1."),
+        (31, Some(signed.clone()), "The private runner picked up Relay Agent 1.8.1."),
         (
             30,
+            Some(signed.clone()),
             "Local signing step started. The worker checks the request and shows you the file list before using the key.",
         ),
         (
             29,
+            Some(signed.clone()),
             "GitHub verified the signed EXE and resumed installer packaging.",
         ),
         (
             27,
+            Some(signed),
             "GitHub verified the signed installer. Relay Agent 1.8.1 completed.",
         ),
-        (18, "Orbit Desktop 2.4.0 entered the signing queue."),
-        (6, "Relay Agent 1.8.2 entered the signing queue."),
-        (2, "Orbit CLI 2.4.0 entered the signing queue."),
-        (0, "Listening for signing requests."),
+        (18, Some(releases[0].identity()), "Orbit Desktop 2.4.0 entered the signing queue."),
+        (6, Some(releases[1].identity()), "Relay Agent 1.8.2 entered the signing queue."),
+        (2, Some(releases[2].identity()), "Orbit CLI 2.4.0 entered the signing queue."),
+        (0, None, "Listening for signing requests."),
     ]
     .into_iter()
-    .map(|(mins, text)| Line {
+    .map(|(mins, request, text)| Line {
         at: now - Duration::minutes(mins),
+        request,
         text: text.into(),
     })
     .collect();

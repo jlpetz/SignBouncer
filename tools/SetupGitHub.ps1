@@ -1,0 +1,79 @@
+#Requires -Version 7.6
+# Secret values use stdin. Keep GitHub CLI diagnostics and debug traces out of setup output.
+function Get-SetupGitHubCli {
+    $cli = (Get-Command gh.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $signed = Get-AuthenticodeSignature -LiteralPath $cli
+    if ($signed.Status -ne 'Valid' -or $signed.SignerCertificate.Subject -notmatch 'O="GitHub, Inc\."') {
+        throw 'Install the Windows GitHub CLI from https://cli.github.com/ and reopen PowerShell.'
+    }
+    return $cli
+}
+
+function Invoke-GitHub([string[]]$Arguments, [string]$InputText, [switch]$AllowMissing) {
+    $info = [Diagnostics.ProcessStartInfo]::new($cli)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $info.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+    $info.Environment['GH_HOST'] = 'github.com'
+    $info.Environment['GH_PROMPT_DISABLED'] = '1'
+    foreach ($key in 'GH_DEBUG','GH_TOKEN','GITHUB_TOKEN','GH_ENTERPRISE_TOKEN','GITHUB_ENTERPRISE_TOKEN') { $null = $info.Environment.Remove($key) }
+    foreach ($argValue in $Arguments) { $info.ArgumentList.Add($argValue) }
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $diagnostic = $process.StandardError.ReadToEndAsync()
+        if ($InputText) { $process.StandardInput.Write($InputText) }
+        $process.StandardInput.Close()
+        $process.WaitForExit()
+        $details = $diagnostic.GetAwaiter().GetResult()
+        if ($process.ExitCode) {
+            if ($AllowMissing -and $details -match 'HTTP 404') { return }
+            $reason = if ($details -match 'HTTP \d{3}') { $Matches[0] } else { "exit $($process.ExitCode)" }
+            if ($details -match 'HTTP (409|422)') { throw "GitHub declined this update ($reason). Refresh and review the current policy, permissions and branch rules before retrying." }
+            throw "GitHub CLI $($Arguments[0]) failed ($reason). Check gh auth status and your repository permissions."
+        }
+        $output.GetAwaiter().GetResult().Trim()
+    } finally { $process.Dispose() }
+}
+function Get-Resource([string]$Path, [switch]$AllowMissing) {
+    $json = Invoke-GitHub @('api', $Path) -AllowMissing:$AllowMissing
+    if ($json) { $json | ConvertFrom-Json }
+}
+function Test-DispatchKey([string]$Pem, [string]$ClientId, [string]$CoordinatorRepository) {
+    function ConvertTo-UrlBase64([byte[]]$Bytes) {
+        [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    }
+    $rsa = [Security.Cryptography.RSA]::Create()
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $http = [Net.Http.HttpClient]::new($handler)
+    try {
+        try { $rsa.ImportFromPem($Pem) } catch { throw 'Choose an unencrypted RSA private key PEM from your GitHub App settings.' }
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $claims = @{ iat = $now - 60; exp = $now + 300; iss = $ClientId } | ConvertTo-Json -Compress
+        $header = ConvertTo-UrlBase64 ([Text.Encoding]::UTF8.GetBytes('{"alg":"RS256","typ":"JWT"}'))
+        $body = "$header.$(ConvertTo-UrlBase64 ([Text.Encoding]::UTF8.GetBytes($claims)))"
+        $proof = $rsa.SignData([Text.Encoding]::ASCII.GetBytes($body), 'SHA256', [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $http.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', "$body.$(ConvertTo-UrlBase64 $proof)")
+        $http.DefaultRequestHeaders.UserAgent.ParseAdd('SignBouncer-Setup/1')
+        $http.Timeout = [TimeSpan]::FromSeconds(25)
+        $response = $http.GetAsync("https://api.github.com/repos/$CoordinatorRepository/installation").GetAwaiter().GetResult()
+        try {
+            if (!$response.IsSuccessStatusCode) { throw "GitHub did not confirm the App key, client ID and coordinator installation (HTTP $([int]$response.StatusCode))." }
+            $installation = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($installation.suspended_at -or $installation.permissions.actions -ne 'write' -or $installation.permissions.contents -notin 'read','write') {
+                throw 'The App installation must be active and have Actions write and Contents read on the coordinator.'
+            }
+        } finally { $response.Dispose() }
+    } finally { $http.Dispose(); $rsa.Dispose() }
+}
+
+function Get-SetupBranchRules([string]$Path) {
+    for ($page = 1; ; $page++) {
+        $response = Get-Resource "$Path/deployment-branch-policies?per_page=100&page=$page"
+        $list = @($response.branch_policies | Where-Object { $_ })
+        $list
+        if ($list.Count -lt 100) { break }
+    }
+}
