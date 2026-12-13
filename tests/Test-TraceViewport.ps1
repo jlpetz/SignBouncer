@@ -1,5 +1,5 @@
 #Requires -Version 7.6
-# Run on a Windows desktop with Windows App Runtime installed. The demo generates local events only.
+# Run on a connected Windows desktop with Windows App Runtime installed. The demo generates local events only.
 [CmdletBinding()]
 param([string]$Executable = "$PSScriptRoot/../target/release/signbouncer.exe")
 
@@ -24,12 +24,12 @@ function Await($Condition, [string]$Failure) {
 function By($Property, $Value) { [Windows.Automation.PropertyCondition]::new($Property, $Value) }
 function Find-Id([string]$Id) { $window.FindFirst($descendants, (By $element::AutomationIdProperty $Id)) }
 function Find-Name([string]$Name) { $window.FindFirst($descendants, (By $element::NameProperty $Name)) }
-function Scroll {
+function Get-Viewport {
     $presenter = Find-Id 'PART_ScrollPresenter'
     if ($presenter) { $presenter.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern) }
 }
 function Is-Bottom {
-    $scroll = Scroll
+    $scroll = Get-Viewport
     $scroll -and $scroll.Current.VerticallyScrollable -and $scroll.Current.VerticalScrollPercent -ge 99.9
 }
 function Click([string]$Name) {
@@ -60,8 +60,8 @@ try {
     Click 'Resume listening'
     $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Started listening for requests.' } 'Trace stopped following the next append.'
 
-    (Scroll).SetScrollPercent(-1, 0)
-    $null = Await { (Scroll).Current.VerticalScrollPercent -le 0.1 } 'Could not scroll up.'
+    (Get-Viewport).SetScrollPercent(-1, 0)
+    $null = Await { (Get-Viewport).Current.VerticalScrollPercent -le 0.1 } 'Could not scroll up.'
     $first = Find-Name 'Connected to GitHub as release-operator.'
     $initialTop = $first.Current.BoundingRectangle.Top
     $text = $first.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
@@ -72,7 +72,7 @@ try {
         $text.GetSelection()[0].GetText(-1) -cne 'Connected to GitHub as release-operator.') {
         throw 'Appending while reading moved the viewport or lost the selected text.'
     }
-    (Scroll).SetScrollPercent(-1, 100)
+    (Get-Viewport).SetScrollPercent(-1, 100)
     $null = Await { Is-Bottom } 'Could not return to the bottom.'
     Click 'Resume listening'
     $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Started listening for requests.' } 'Returning to the bottom did not resume following.'

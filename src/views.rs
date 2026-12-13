@@ -361,6 +361,41 @@ fn trace_controls(s: &Console, cx: &ViewContext<Console>) -> View {
     StackPanel::new().spacing(10.).children(children).into()
 }
 
+#[derive(Default)]
+struct FollowTrace {
+    last: Option<ScrollViewMetrics>,
+    following: bool,
+}
+
+impl FollowTrace {
+    fn observe(&mut self, view: ScrollViewMetrics) -> Option<f64> {
+        if view.viewport_height <= 0. || view.extent_height <= 0. {
+            return None;
+        }
+        let previous = self.last.replace(view);
+        let at_end = (view.extent_height - view.viewport_height).max(0.);
+        if view.vertical_offset >= at_end - 1. {
+            self.following = true;
+        } else if previous.is_none() {
+            self.following = true;
+            return Some(at_end);
+        } else if let Some(previous) = previous {
+            if self.following
+                && (previous.extent_height != view.extent_height
+                    || previous.viewport_height != view.viewport_height)
+            {
+                // Layout can report several extents while the repeater measures wrapped rows.
+                // Keep following across those revisions unless a scroll moved away from the end.
+                return Some(at_end);
+            }
+            if view.vertical_offset < previous.vertical_offset {
+                self.following = false;
+            }
+        }
+        None
+    }
+}
+
 fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
     let mut rows = Vec::new();
     for (index, line) in s.lines.iter().enumerate() {
@@ -403,13 +438,10 @@ fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
     };
     let reference = s.trace_scroll.clone();
     cx.use_effect_guard("trace-viewport", s.trace_filter.clone(), move || {
-        let positioned = std::cell::Cell::new(false);
+        let follow = std::cell::RefCell::new(FollowTrace::default());
         let scroll = reference.clone();
         reference.observe_view(move |view| {
-            let bottom = view.extent_height - view.viewport_height;
-            if view.viewport_height > 0. && bottom > 0. && !positioned.replace(true) {
-                // Start a newly opened or filtered trace at its newest event. WinUI keeps the
-                // bottom anchored on appends and the visible rows anchored when reading earlier ones.
+            if let Some(bottom) = follow.borrow_mut().observe(view) {
                 let _ = scroll.request_scroll_to(view.horizontal_offset, bottom, false, |_| {});
             }
         })
@@ -547,4 +579,33 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
         .columns([GridLength::Pixel(194.), GridLength::STAR])
         .children((nav(s, cx), work))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_follows_layout_until_scrolled_up_and_resumes_at_the_bottom() {
+        let mut trace = FollowTrace::default();
+        let mut observe = |offset, extent| {
+            trace.observe(ScrollViewMetrics {
+                vertical_offset: offset,
+                viewport_height: 100.,
+                extent_height: extent,
+                ..Default::default()
+            })
+        };
+        assert_eq!(observe(0., 100.), None);
+        assert_eq!(observe(0., 250.), Some(150.));
+        assert_eq!(observe(0., 220.), Some(120.));
+        assert_eq!(observe(120., 220.), None);
+        assert_eq!(observe(120., 250.), Some(150.));
+        assert_eq!(observe(150., 250.), None);
+        assert_eq!(observe(75., 250.), None);
+        assert_eq!(observe(75., 350.), None);
+        assert_eq!(observe(150., 350.), None);
+        assert_eq!(observe(250., 350.), None);
+        assert_eq!(observe(250., 380.), Some(280.));
+    }
 }
