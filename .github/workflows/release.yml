@@ -44,6 +44,10 @@ jobs:
           if ($issues.Count) { throw ($issues -join [Environment]::NewLine) }
       - name: Test the worker protocol and project setup
         run: ./tests/Test-WorkerBackend.ps1
+      - name: Test project administration with an offline GitHub fixture
+        run: ./tests/Test-ProjectSetup.ps1
+      - name: Test read-only signing archive discovery
+        run: ./tests/Test-SigningArchive.ps1
       - name: Test the local signing confirmation
         run: ./tests/Test-SigningConfirmation.ps1
       - name: Exercise the detached signing protocol with disposable keys

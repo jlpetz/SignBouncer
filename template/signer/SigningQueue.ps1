@@ -171,26 +171,34 @@ function Test-QueueSigningInput($Project, $Run, $Jobs, [string]$Batch) {
     return $originalAttempt -le $Run.run_attempt -and "$producerName-$($Run.id)-$originalAttempt" -cin $artifacts.name
 }
 
-function Find-RetrySigningJob($Project, $Run, $Jobs) {
+function Find-RetrySigningJob($Project, $Run, $Jobs, [switch]$IncludeSetupFailures) {
     $failed = @($Jobs | Where-Object { $_.conclusion -cnotin 'success','skipped','neutral' })
     if ($failed.Count -ne 1 -or $failed[0].conclusion -cne 'failure') { return }
     $job = $failed[0]
     if ($job.name -cnotmatch '^sign-(app|setup) / request$') { return }
     $batch = $Matches[1]
     if ($batch -cnotin $Project.batches.Keys) { return }
-    # A compilation failure, bad App credential or rejected review cannot be repaired by reconnecting the worker.
-    if (!($job.steps | Where-Object { $_.name -ceq 'Request signing' -and $_.conclusion -ceq 'success' })) { return }
+    $kind = 'Retry'
+    if (!($job.steps | Where-Object { $_.name -ceq 'Request signing' -and $_.conclusion -ceq 'success' })) {
+        if (!$IncludeSetupFailures) { return }
+        $setupStep = @($job.steps | Where-Object { $_.conclusion -ceq 'failure' -and $_.name -cin @(
+            'Scope the installation token to the configured repository', 'Authorize the private signing request', 'Request signing') })
+        if ($setupStep.Count -ne 1) { return }
+        $kind = 'SetupFailure'
+    }
     if (!(Test-QueueSigningInput $Project $Run $Jobs $batch)) { return }
     # This build became selectable again when its failed signing job finished.
-    New-QueueItem $Project $Run 'Retry' $batch $job.completed_at $job.id
+    $item = New-QueueItem $Project $Run $kind $batch $job.completed_at $job.id
+    if ($kind -ceq 'SetupFailure') { $item | Add-Member -NotePropertyName FailedStep -NotePropertyValue $setupStep[0].name }
+    return $item
 }
 
-function Find-QueueItem($Project, $Run) {
+function Find-QueueItem($Project, $Run, [switch]$IncludeSetupFailures) {
     if (!(Test-QueueSource $Run $Project)) { return }
     if ([DateTimeOffset]$Run.created_at -le [DateTimeOffset]::UtcNow.AddDays(-30)) { return }
     if ($Run.status -ceq 'completed') {
         if ($Run.conclusion -cne 'failure') { return }
-        $item = Find-RetrySigningJob $Project $Run @(Get-QueueJobs $Project $Run)
+        $item = Find-RetrySigningJob $Project $Run @(Get-QueueJobs $Project $Run) -IncludeSetupFailures:$IncludeSetupFailures
         if ($item -and !(Test-QueueRejection $Project $Run)) { return $item }
     } elseif ($Run.status -cin 'waiting','pending','in_progress','queued','requested') {
         $gate = Find-QueueGate $Project $Run @(Get-QueueJobs $Project $Run)
@@ -198,7 +206,7 @@ function Find-QueueItem($Project, $Run) {
     }
 }
 
-function Get-SigningWaiting($Projects) {
+function Get-SigningWaiting($Projects, [switch]$IncludeSetupFailures) {
     # Original creation order also includes retained runs whose latest attempt was much later.
     $cutoff = [DateTimeOffset]::UtcNow.AddDays(-30)
     $items = foreach ($project in $Projects) {
@@ -206,7 +214,7 @@ function Get-SigningWaiting($Projects) {
         for ($page = 1; ; $page++) {
             $runs = (Invoke-QueueGitHub "${path}?per_page=100&page=$page").workflow_runs
             foreach ($run in $runs) {
-                if ([DateTimeOffset]$run.created_at -gt $cutoff) { Find-QueueItem $project $run }
+                if ([DateTimeOffset]$run.created_at -gt $cutoff) { Find-QueueItem $project $run -IncludeSetupFailures:$IncludeSetupFailures }
             }
             if ($runs.Count -lt 100 -or [DateTimeOffset]$runs[-1].created_at -le $cutoff) { break }
         }
@@ -214,21 +222,22 @@ function Get-SigningWaiting($Projects) {
     $items | Where-Object { $_ } | Sort-Object CreatedAt, Repository, RunId
 }
 
-function Get-SelectedQueueItem($Projects, [string]$Repository, [long]$RunId, [int]$Attempt) {
+function Get-SelectedQueueItem($Projects, [string]$Repository, [long]$RunId, [int]$Attempt, [switch]$IncludeSetupFailures) {
     $project = @($Projects | Where-Object repository -CEQ $Repository)
     if ($project.Count -ne 1 -or $RunId -le 0 -or $Attempt -lt 1) { throw 'Choose an allowlisted release and attempt.' }
     $run = Invoke-QueueGitHub "repos/$Repository/actions/runs/$RunId"
     if ($run.id -ne $RunId -or $run.run_attempt -ne $Attempt) { throw 'That release attempt changed. Refresh Waiting.' }
-    $item = Find-QueueItem $project[0] $run
+    $item = Find-QueueItem $project[0] $run -IncludeSetupFailures:$IncludeSetupFailures
     if (!$item) { throw 'That release is no longer eligible. Refresh Waiting.' }
     return $item
 }
 
-function Restart-SigningQueueItem($Item) {
+function Restart-SigningQueueItem($Item, [switch]$SetupFailure) {
     $run = Get-SigningQueueRun $Item
     if ($run.run_attempt -ne $Item.Attempt) { throw 'The attempt changed. Refresh Waiting.' }
-    $current = Find-QueueItem $Item.Project $run
-    if ($current.Kind -cne 'Retry' -or $current.Batch -cne $Item.Batch -or $current.JobId -ne $Item.JobId) {
+    $kind = if ($SetupFailure) { 'SetupFailure' } else { 'Retry' }
+    $current = Find-QueueItem $Item.Project $run -IncludeSetupFailures:$SetupFailure
+    if ($Item.Kind -cne $kind -or $current.Kind -cne $kind -or $current.Batch -cne $Item.Batch -or $current.JobId -ne $Item.JobId) {
         throw 'That signing job is no longer eligible to retry. Refresh Waiting.'
     }
     # A retained, already failed run must stop at an actual approval gate on its fresh attempt, including for Reject.

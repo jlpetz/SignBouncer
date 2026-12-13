@@ -6,24 +6,24 @@ const WHITE: Color = Color::rgb(245, 249, 248);
 const MUTED: Color = Color::rgb(184, 205, 206);
 const NAV_ACTIVE: Color = Color::rgb(46, 68, 75);
 
-fn txt(label: impl AsRef<str>, size: f64) -> TextBlock {
+pub(crate) fn txt(label: impl AsRef<str>, size: f64) -> TextBlock {
     TextBlock::new()
         .text(label)
         .font_size(size)
         .text_wrapping(TextWrapping::Wrap)
 }
-fn bold(label: impl AsRef<str>, size: f64) -> TextBlock {
+pub(crate) fn bold(label: impl AsRef<str>, size: f64) -> TextBlock {
     txt(label, size).font_weight(FontWeight::SEMI_BOLD)
 }
-fn muted(label: impl AsRef<str>) -> TextBlock {
+pub(crate) fn muted(label: impl AsRef<str>) -> TextBlock {
     txt(label, 13.).opacity(0.78)
 }
-fn horizontal() -> StackPanel {
+pub(crate) fn horizontal() -> StackPanel {
     StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(8.)
 }
-fn card(body: impl Into<View>) -> Border {
+pub(crate) fn card(body: impl Into<View>) -> Border {
     Border::new()
         .corner_radius(8.)
         .border_thickness(1.)
@@ -48,6 +48,7 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
     let mut items: Vec<View> = Vec::new();
     for (page, label, icon) in [
         (Page::Waiting, "Waiting", "\u{e8b5}"),
+        (Page::Archive, "Archive", "\u{e81c}"),
         (Page::Trace, "Trace", "\u{e9d5}"),
         (Page::Setup, "Setup", "\u{e713}"),
     ] {
@@ -124,7 +125,7 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
     let checkbox = CheckBox::new()
         .is_checked(s.selected.contains(&id))
         .automation_name(format!("Select {} · {}", r.title, r.repository))
-        .is_enabled(s.active.is_none() && s.review.is_none())
+        .is_enabled(r.failed_step.is_none() && s.active.is_none() && s.review.is_none())
         .on_is_checked_changed(
             cx.callback(move |v: Option<bool>| Msg::Choose(choose.clone(), v.unwrap_or(false))),
         );
@@ -146,11 +147,35 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
             format!("Submitted {} ago", model::age(r.submitted_at, now))
         }),
     ));
-    let text = StackPanel::new().grid_column(1).spacing(2.).children((
-        muted(format!("{}  /  Attempt {}", r.repository, r.attempt)),
-        bold(&r.title, 18.),
-        txt(r.files.join("   ·   "), 13.),
-    ));
+    let mut details: Vec<View> = vec![
+        muted(format!("{}  /  Attempt {}", r.repository, r.attempt)).into(),
+        bold(&r.title, 18.).into(),
+        txt(r.files.join("   ·   "), 13.).into(),
+    ];
+    if let Some(step) = &r.failed_step {
+        details.push(txt(format!("Failed before signing · {step}"), 14.).into());
+        details.push(
+            horizontal()
+                .children((
+                    button(
+                        "Project setup",
+                        Msg::Onboarding(onboarding::Message::Project(r.repository.clone())),
+                        cx,
+                    ),
+                    button("Retry failed job", Msg::Retry(r.identity()), cx).is_enabled(
+                        s.connected
+                            && s.active.is_none()
+                            && s.review.is_none()
+                            && !s.onboarding.busy(),
+                    ),
+                ))
+                .into(),
+        );
+    }
+    let text = StackPanel::new()
+        .grid_column(1)
+        .spacing(4.)
+        .children(details);
     card(
         Grid::new()
             .columns([GridLength::Auto, GridLength::STAR, GridLength::Pixel(150.)])
@@ -248,7 +273,7 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
 }
 
 fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
-    let edit = s.active.is_none() && s.review.is_none();
+    let edit = s.active.is_none() && s.review.is_none() && !s.onboarding.busy();
     let fields = StackPanel::new().spacing(14.).children((
         bold("Worker registration", 20.),
         muted("Use the checkout that contains your signing policy and worker scripts."),
@@ -270,55 +295,134 @@ fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
             .style(ButtonStyle::Accent)
             .is_enabled(edit),
     ));
-    StackPanel::new().spacing(12.).children((
-        card(fields),
-        card(StackPanel::new().spacing(5.).children((bold("Before connecting",17.),
-            txt("Install PowerShell 7.6 or later, GitHub CLI, Windows SDK SignTool and your smart-card minidriver. Sign in to GitHub CLI and insert the signing key.",14.))))
-    )).into()
+    onboarding::view(s, cx, card(fields).into())
 }
 
-fn trace(s: &Console) -> View {
-    let mut children: Vec<View> = vec![
-        bold("Session events", 19.).into(),
-        muted(if s.demo {
-            "Example events · local time"
-        } else {
-            "Local time · the newest event appears first"
-        })
-        .into(),
-    ];
-    if s.lines.is_empty() {
-        children.push(card(muted("No events in this session.")).into());
-    }
-    for line in s.lines.iter().rev().take(500) {
+fn trace_controls(s: &Console, cx: &ViewContext<Console>) -> View {
+    let mut requests: Vec<_> = s
+        .lines
+        .iter()
+        .filter_map(|line| line.request.as_ref())
+        .chain(s.trace_filter.as_ref())
+        .cloned()
+        .collect();
+    requests.sort_unstable();
+    requests.dedup();
+    let selected = s
+        .trace_filter
+        .as_ref()
+        .and_then(|id| requests.binary_search(id).ok())
+        .map_or(0, |index| index + 1);
+    let labels = std::iter::once("All session events".to_string())
+        .chain(requests.iter().map(ToString::to_string));
+    let change = cx.callback(Msg::TraceFilter);
+    let filter = ComboBox::new()
+        .header("Trace filter")
+        .automation_id("trace-filter")
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .items_source(labels)
+        .selected_index(selected)
+        .on_selection_changed(move |index: Option<usize>| {
+            if let Some(index) = index
+                && index != selected
+            {
+                change.call(index.checked_sub(1).and_then(|i| requests.get(i)).cloned());
+            }
+        });
+    let mut children = vec![View::from(filter)];
+    if !s.demo {
+        let folder = journal::folder().ok();
+        let current = journal::current_file();
+        let location = match (current.as_ref(), folder.as_ref()) {
+            (Some(file), _) => format!("Session log: {}", file.display()),
+            (None, Some(path)) => format!(
+                "Log folder: {}. This session has not written a log file yet.",
+                path.display()
+            ),
+            _ => "The log folder is unavailable.".into(),
+        };
         children.push(
-            Border::new()
-                .border_brush(ThemeBrush::CardStroke)
-                .border_thickness(Thickness::new(0., 0., 0., 1.))
-                .padding(Thickness::xy(0., 9.))
-                .content(
-                    Grid::new()
-                        .columns([GridLength::Pixel(112.), GridLength::STAR])
-                        .column_spacing(12.)
-                        .children((
-                            txt(model::stamp(line.at), 14.).font_family("Consolas"),
-                            txt(&line.text, 14.).grid_column(1),
-                        )),
-                )
+            muted(location)
+                .is_text_selection_enabled(true)
+                .automation_id("trace-path")
+                .into(),
+        );
+        children.push(
+            horizontal()
+                .children((
+                    button("Open log folder", Msg::OpenLogFolder, cx)
+                        .is_enabled(folder.is_some_and(|path| path.is_dir())),
+                    button("Open log file", Msg::OpenLogFile, cx)
+                        .is_enabled(current.is_some_and(|path| path.is_file())),
+                ))
                 .into(),
         );
     }
-    if !s.demo {
-        children.push(
-            muted(if crate::journal::writing() {
-                r"Session logs are saved in %LOCALAPPDATA%\SignBouncer\logs."
-            } else {
-                "A local trace file has not been opened."
-            })
-            .into(),
-        );
+    StackPanel::new().spacing(10.).children(children).into()
+}
+
+fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
+    let mut rows = Vec::new();
+    for (index, line) in s.lines.iter().enumerate() {
+        if s.trace_filter.is_some() && line.request != s.trace_filter {
+            continue;
+        }
+        let stamp = txt(model::stamp(line.at), 14.)
+            .font_family("Consolas")
+            .is_text_selection_enabled(true);
+        let mut details: Vec<View> =
+            vec![txt(&line.text, 14.).is_text_selection_enabled(true).into()];
+        if s.trace_filter.is_none()
+            && let Some(id) = &line.request
+        {
+            details.push(muted(id.to_string()).is_text_selection_enabled(true).into());
+        }
+        let row = Border::new()
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness::new(0., 0., 0., 1.))
+            .padding(Thickness::xy(0., 9.))
+            .content(
+                Grid::new()
+                    .columns([GridLength::Pixel(82.), GridLength::STAR])
+                    .column_spacing(10.)
+                    .children((
+                        stamp,
+                        StackPanel::new()
+                            .spacing(4.)
+                            .grid_column(1)
+                            .children(details),
+                    )),
+            );
+        // Keep native text selection on the same event when newer rows arrive.
+        rows.push(keyed(s.first_line + index as u64, row));
     }
-    StackPanel::new().spacing(6.).children(children).into()
+    let content: View = if rows.is_empty() {
+        card(muted("No events in this view.")).into()
+    } else {
+        ItemsRepeater::new().items(rows).into()
+    };
+    let reference = s.trace_scroll.clone();
+    cx.use_effect_guard("trace-viewport", s.trace_filter.clone(), move || {
+        let positioned = std::cell::Cell::new(false);
+        let scroll = reference.clone();
+        reference.observe_view(move |view| {
+            let bottom = view.extent_height - view.viewport_height;
+            if view.viewport_height > 0. && bottom > 0. && !positioned.replace(true) {
+                // Start a newly opened or filtered trace at its newest event. WinUI keeps the
+                // bottom anchored on appends and the visible rows anchored when reading earlier ones.
+                let _ = scroll.request_scroll_to(view.horizontal_offset, bottom, false, |_| {});
+            }
+        })
+    });
+    ScrollView::new()
+        .element_ref(&s.trace_scroll)
+        .automation_id("trace-events")
+        .content_orientation(ScrollingContentOrientation::Vertical)
+        .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+        .vertical_anchor_ratio(1.)
+        .grid_row(1)
+        .content(content)
+        .into()
 }
 
 pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
@@ -348,10 +452,14 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
     cx.window_visuals(visuals);
     let (title, subtitle) = match s.page {
         Page::Waiting => ("Waiting", "Review releases ready for a signing decision."),
+        Page::Archive => (
+            "Archive",
+            "Review completed signing requests and their outcomes.",
+        ),
         Page::Trace => ("Trace", "Follow the timing of worker and GitHub events."),
         Page::Setup => (
-            "Worker setup",
-            "Connect this machine to your private signing worker.",
+            "Setup",
+            "Connect a worker or configure a release project on GitHub.",
         ),
     };
     let header = StackPanel::new()
@@ -387,9 +495,10 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
         Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .children((
-                StackPanel::new()
-                    .spacing(2.)
-                    .children((bold(&s.status, 16.), muted(account))),
+                StackPanel::new().spacing(2.).children((
+                    bold(&s.status, 16.).is_text_selection_enabled(true),
+                    muted(account).is_text_selection_enabled(true),
+                )),
                 horizontal()
                     .grid_column(1)
                     .vertical_alignment(VerticalAlignment::Center)
@@ -398,7 +507,8 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
     );
     let body = match s.page {
         Page::Waiting => waiting(s, cx),
-        Page::Trace => trace(s),
+        Page::Archive => archive_page::view(s, cx),
+        Page::Trace => trace_controls(s, cx),
         Page::Setup => setup(s, cx),
     };
     let mut parts: Vec<View> = vec![header.into()];
@@ -406,14 +516,33 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
         parts.push(state.into());
     }
     if !s.notice.is_empty() {
-        parts.push(card(txt(&s.notice, 14.)).into());
+        parts.push(card(txt(&s.notice, 14.).is_text_selection_enabled(true)).into());
     }
     parts.push(body);
-    let work = ScrollViewer::new().grid_column(1).content(
+    let work: View = if s.page == Page::Trace {
         Border::new()
+            .grid_column(1)
             .padding(Thickness::xy(32., 24.))
-            .content(StackPanel::new().spacing(20.).children(parts)),
-    );
+            .content(
+                Grid::new()
+                    .rows([GridLength::Auto, GridLength::STAR])
+                    .row_spacing(10.)
+                    .children((
+                        StackPanel::new().spacing(20.).children(parts),
+                        trace_events(s, cx),
+                    )),
+            )
+            .into()
+    } else {
+        ScrollViewer::new()
+            .grid_column(1)
+            .content(
+                Border::new()
+                    .padding(Thickness::xy(32., 24.))
+                    .content(StackPanel::new().spacing(20.).children(parts)),
+            )
+            .into()
+    };
     Grid::new()
         .columns([GridLength::Pixel(194.), GridLength::STAR])
         .children((nav(s, cx), work))

@@ -1,0 +1,88 @@
+#Requires -Version 7.6
+# Run on a Windows desktop with Windows App Runtime installed. The demo generates local events only.
+[CmdletBinding()]
+param([string]$Executable = "$PSScriptRoot/../target/release/signbouncer.exe")
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$element = [Windows.Automation.AutomationElement]
+$children = [Windows.Automation.TreeScope]::Children
+$descendants = [Windows.Automation.TreeScope]::Descendants
+$proc = Start-Process -FilePath (Resolve-Path -LiteralPath $Executable).Path -ArgumentList '--demo','--page','trace' -PassThru -WindowStyle Hidden
+
+function Await($Condition, [string]$Failure) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($proc.HasExited) { throw "Demo exited during the UI test ($($proc.ExitCode))." }
+        try { $value = & $Condition; if ($value) { return $value } }
+        catch [Windows.Automation.ElementNotAvailableException] { }
+        Start-Sleep -Milliseconds 60
+    } while ($timer.Elapsed.TotalSeconds -lt 8)
+    throw $Failure
+}
+
+function By($Property, $Value) { [Windows.Automation.PropertyCondition]::new($Property, $Value) }
+function Find-Id([string]$Id) { $window.FindFirst($descendants, (By $element::AutomationIdProperty $Id)) }
+function Find-Name([string]$Name) { $window.FindFirst($descendants, (By $element::NameProperty $Name)) }
+function Scroll {
+    $presenter = Find-Id 'PART_ScrollPresenter'
+    if ($presenter) { $presenter.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern) }
+}
+function Is-Bottom {
+    $scroll = Scroll
+    $scroll -and $scroll.Current.VerticallyScrollable -and $scroll.Current.VerticalScrollPercent -ge 99.9
+}
+function Click([string]$Name) {
+    $button = Await { Find-Name $Name } "Missing $Name button."
+    $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+function Latest-Message {
+    $rows = (Find-Id 'PART_ScrollPresenter').FindAll($descendants, (By $element::ClassNameProperty 'TextBlock'))
+    $rows[-1].Current.Name
+}
+function Choose-Filter([string]$Name) {
+    $combo = Find-Id 'trace-filter'
+    $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    $choice = Await {
+        $items = $window.FindAll($descendants, (By $element::NameProperty $Name))
+        $items | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::ListItem } | Select-Object -First 1
+    } "Missing $Name filter option."
+    $choice.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+}
+
+try {
+    $window = Await { $element::RootElement.FindFirst($children, (By $element::ProcessIdProperty $proc.Id)) } 'Demo window did not open.'
+    $null = Await { Is-Bottom } 'Opening Trace did not show the newest event.'
+    if ((Latest-Message) -cne 'Listening for signing requests.') { throw 'Trace did not render events oldest first.' }
+
+    Click 'Pause listening'
+    $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Paused automatic refresh.' } 'Trace did not follow an append at the bottom.'
+    Click 'Resume listening'
+    $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Started listening for requests.' } 'Trace stopped following the next append.'
+
+    (Scroll).SetScrollPercent(-1, 0)
+    $null = Await { (Scroll).Current.VerticalScrollPercent -le 0.1 } 'Could not scroll up.'
+    $first = Find-Name 'Connected to GitHub as release-operator.'
+    $initialTop = $first.Current.BoundingRectangle.Top
+    $text = $first.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+    $text.DocumentRange.Select()
+    Click 'Pause listening'
+    $null = Await { Find-Name 'Resume listening' } 'Pause did not append an event.'
+    if ([Math]::Abs($first.Current.BoundingRectangle.Top - $initialTop) -gt 2 -or
+        $text.GetSelection()[0].GetText(-1) -cne 'Connected to GitHub as release-operator.') {
+        throw 'Appending while reading moved the viewport or lost the selected text.'
+    }
+    (Scroll).SetScrollPercent(-1, 100)
+    $null = Await { Is-Bottom } 'Could not return to the bottom.'
+    Click 'Resume listening'
+    $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Started listening for requests.' } 'Returning to the bottom did not resume following.'
+
+    Choose-Filter 'northstar-labs/relay · run 7798 · attempt 1'
+    $null = Await { (Latest-Message) -ceq 'GitHub verified the signed installer. Relay Agent 1.8.1 completed.' } 'Filtering did not show the selected job in order.'
+    Choose-Filter 'All session events'
+    $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Started listening for requests.' } 'Returning to the session trace did not open at the newest event.'
+    Write-Host 'Native Trace opens at the bottom, follows appends, preserves a scrolled selection and follows again after returning to the bottom.'
+} finally {
+    if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+    $proc.Dispose()
+}

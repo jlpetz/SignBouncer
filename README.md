@@ -25,13 +25,17 @@ To explore the real interface with sample data, open PowerShell in the extracted
 
 ## Connect a worker
 
-If your team already has a compatible private coordinator, open **Setup**, select its trusted local checkout, keep the suggested computer name or enter a worker name, and connect. Use the Windows account that has the certificate, runner and GitHub CLI login. To bring a new project or workstation online, follow the [illustrated setup guide](docs/setup.md).
+Open **Setup**. A new signing team starts with **Create or reuse a private coordinator**. If yours is already set up, choose **Register this worker**, select the trusted local checkout and keep the suggested computer name or enter your own. Setup also lets you add a public release project, configure its GitHub environment, supply the GitHub App PEM on the PC where you keep it, and start a rehearsal. [Illustrated setup guide](docs/setup.md#set-up-signing-in-the-app)
 
 ![SignBouncer Setup showing the private checkout path and editable worker name](docs/screenshots/setup.png)
 
-**Waiting** includes new signing requests and failed signing jobs whose original build can still be reused. Open **Build** for the exact GitHub run or **Changes** to inspect its source changes. Review the selected repository, release and attempt before confirming a batch. The worker processes the selected releases in sequence. Rejecting a request records a failed review on GitHub. Leaving it in Waiting lets you decide later.
+**Waiting** reads the release workflows in your coordinator’s project list. Open **Build** for the exact GitHub run or **Changes** to inspect its source changes. The worker processes selected releases in sequence. With an updated coordinator, a retained build whose signing authorization failed also appears here. Choose **Project setup** to repair its credentials, then **Retry failed job**. GitHub opens a fresh approval for that build.
 
-**Trace** shows approval, GitHub dispatch, the hardware step, packaging and the final result. The signing computer writes the trace under `%LOCALAPPDATA%\SignBouncer\logs`. **Setup** stores the worker name and checkout path in `%LOCALAPPDATA%\SignBouncer\settings.json`.
+**Archive** keeps completed signing attempts, including failures and cancellations. A failed attempt and its successful retry each have their own row and GitHub build link. The default is **90 days or 120 attempts**, whichever limit is reached first. Change either value under **Setup → Archive retention**. History is saved on this PC and remains available offline. GitHub supplies the available signing history for the configured projects.
+
+![Archive showing a failed authorization and a successful retry as separate attempts](docs/screenshots/archive.png)
+
+**Trace** shows the most recent 500 events in this session, oldest first. New messages appear at the bottom. Scroll up to read or copy a line in place, then return to the bottom to resume following. Keep **All session events** selected or filter by repository, run and attempt to follow one request during bulk signing. Select text in a message, timestamp or path and use **Ctrl+C** or right-click **Copy**. **Open log file** opens the current daily log. **Open log folder** opens `%LOCALAPPDATA%\SignBouncer\logs`, where you can also find earlier days.
 
 ![SignBouncer Trace with timestamped approval, worker and packaging events](docs/screenshots/trace.png)
 

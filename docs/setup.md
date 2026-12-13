@@ -22,7 +22,30 @@ gh auth login --hostname github.com --git-protocol https --web
 
 Insert the token. Windows needs the YubiKey **Smart Card Minidriver** and a Microsoft-signed x64 **Windows SDK SignTool**. The setup script checks both, including installed SDKs supplied with Visual Studio. YubiKey Manager CLI and Authenticator are optional administration tools. [Yubico minidriver](https://www.yubico.com/support/download/smart-card-drivers-tools/) · [Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
 
-## First coordinator
+## Set up signing in the app
+
+Open **Setup** and choose a **Setup task**. You can do administration on the computer that holds the GitHub App PEM and register the signing worker separately on the computer holding the YubiKey. Each computer uses its own signed-in GitHub CLI account.
+
+| When | In SignBouncer |
+| --- | --- |
+| Starting a signing system | Choose **Create or reuse a private coordinator**. Enter the private repository name and a local checkout path. For a new coordinator, enter the first public source repository, select the exported **public** code-signing certificate, and list the application executables and optional installer. Confirm to create and populate the coordinator. |
+| Giving the signer access to build inputs | Choose **Set the artifact reader**. Follow **Create fine-grained token on GitHub**, select the public source repositories and grant **Actions → Read-only**. Paste the token into the masked field and save it to the private coordinator. |
+| Connecting a source repository | Choose **Configure the source environment**. The coordinator owner registers the dispatch App on GitHub, installs it on the private coordinator and generates the PEM. The source administrator enters the client ID, reviewer and public certificate. They can select the PEM here or supply it later. |
+| Supplying a missing PEM | On the computer holding the PEM, choose **Check a project or set its App key**. Enter the source and coordinator names, choose **Check project**, browse to the PEM, then choose **Save verified App key** and confirm. This task requires source administration access. You can leave the YubiKey on the signing PC. |
+| Connecting the signing PC | Insert the YubiKey, choose **Register this worker**, select the private checkout and choose **Save and check worker**. The default worker name is the computer name. On a replacement PC, first use **Create or reuse a private coordinator** to clone your existing coordinator. |
+| Testing the integration | Choose **Connect a release workflow and rehearse**. Open the workflow template, adapt the project's build and packaging commands, and merge that workflow into the source repository. Choose **Start rehearsal on main**. The signing PC shows the release in **Waiting** when its signing gate opens. |
+
+![Project setup with source and coordinator fields, a project check and a file picker for the GitHub App PEM](screenshots/project-setup.png)
+
+For additional projects in the same signing team, choose **Allow a release project**. Enter the exact public repository, application executable names, optional installer and artifact reader secret name. Update the private checkout on any other signing PCs, grant the reader access to the source, then configure that source environment and workflow. One private coordinator and one worker can serve multiple trusted projects. The current worker verifies the source through GitHub's public repository endpoints, so the source projects must be public.
+
+The GitHub App PEM authorizes the workflow to dispatch a private signing job. The artifact reader token grants download access to a build. Your GitHub CLI login identifies the person configuring or approving the release. The code-signing private key stays on the YubiKey. A successful rehearsal checks the saved GitHub credentials and the signing pipeline together.
+
+**Save the PEM as soon as GitHub downloads it.** Move it out of Downloads to a restricted, encrypted location, such as your team's password manager with secure file storage, and keep a protected backup. GitHub offers the private key download once. You will need a PEM when you authorize another source repository or replace a source's stored credential. Keep the file out of repository checkouts, issues, logs and chat. If it is lost, an App administrator can generate a replacement, update each source environment through **Save verified App key**, verify a rehearsal, then revoke the old key. Revoke a suspected exposed key immediately in the App's settings.
+
+The remaining account actions take place on GitHub. Register/install the GitHub App, download its PEM, issue the artifact reader token, and complete any organisation approvals using the appropriate owner's login. The GUI provides links and instructions. The source owner reviews the project's release workflow and tag rules. [GitHub setup details](#connect-github) · [Separate owners](#when-the-two-owners-differ) · [Release workflow example](../template/source/README.md)
+
+## First coordinator from PowerShell
 
 Start PowerShell in the extracted SignBouncer folder or at the root of a SignBouncer source checkout. Replace the example values below. `$publicCert` is an exported **public** code-signing certificate in DER or PEM format. A Windows certificate export should use *No, do not export the private key*.
 
@@ -65,7 +88,7 @@ Omit `-InstallerFile` when signing just one executable and pass that filename to
    .\tools\Configure-Source.ps1 -SourceRepository $source -CoordinatorRepository $coordinator -ClientId 'YOUR_APP_CLIENT_ID' -CertificatePath $publicCert -AppKeyPath 'C:\Keys\dispatch-app.pem'
    ```
 
-   To inspect the result, open the source repository's **Settings → Environments → signing**. It should show the required reviewer, a `main` branch rule and a `v*.*.*` tag rule. The environment has the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. The source repository's **Settings → Secrets and variables → Actions** has the `SIGNING_CERTIFICATE_BASE64` secret. GitHub shows secret names after saving. Re-run setup with `-VerifyOnly` to check presence, and rehearse to exercise the actual credentials.
+   To inspect the result, open the source repository's **Settings → Environments → signing**. It should show the required reviewer, a `main` branch rule and a `v*.*.*` tag rule. The environment has the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. The source repository's **Settings → Secrets and variables → Actions** has the `SIGNING_CERTIFICATE_BASE64` secret. GitHub shows secret names after saving. Re-run setup with `-VerifyOnly` to check presence, and rehearse to exercise the actual credentials. Save the original App PEM in restricted, encrypted storage for future projects.
 
 ### When the two owners differ
 
@@ -75,7 +98,7 @@ Fine-grained reader tokens belong to one resource owner. On a shared trusted coo
 
 ## Connect the desktop
 
-When upgrading from SigningApp, close the old copy first. SignBouncer carries your worker settings and log history into `%LOCALAPPDATA%\SignBouncer`. Existing SignBouncer settings take precedence. If both copies already have logs, the earlier history goes under `logs\SigningApp`. An existing Inno installation uses its previous install directory. For a portable installation, extract the new ZIP into a fresh folder and open `signbouncer.exe`.
+For a portable installation, extract the ZIP into a fresh folder and open `signbouncer.exe`. SignBouncer saves your worker settings and log history under `%LOCALAPPDATA%\SignBouncer`.
 
 On the signing PC, clone the prepared private coordinator. In SignBouncer **Setup**, enter the absolute checkout path and the worker name. Leave the computer-name default on a new PC. The registration uses your existing GitHub login. If SDK or minidriver installation is required, use a separate elevated PowerShell window just for machine setup, then return to the ordinary desktop.
 
@@ -104,6 +127,12 @@ In the source repository's **Settings → Rules → Rulesets**, protect `v*.*.*`
 
 To add another project, configure its source workflow and environment, add its exact repository and allowed executable names in the coordinator's `signing-projects.json`, give its reader token access, commit the private policy, and update the worker checkout. Its releases now appear in the same queue.
 
+## Find an earlier signing attempt
+
+Open **Archive**. Select **Build** for the exact GitHub attempt, including a failed first attempt whose retry later passed. A row also offers **Trace** when this session has events for that attempt. **Waiting** contains requests on which you can take action. An entry in Archive can still be inspected after its build artifacts expire.
+
+The app keeps the history for this Windows account under `%LOCALAPPDATA%\SignBouncer`. **Setup → Archive retention** lets you set both maximum age and maximum record count. The defaults keep the latest 120 completed attempts from the last 90 days, across all projects combined. The age is measured from the attempt's result, so looking at a row or refreshing the app does not reset it. Saving smaller limits immediately prunes older entries. These settings apply to the local archive.
+
 ## PIN prompts
 
 After approval, GitHub dispatches the request and validates the signing inputs. When the digests are ready on your PC, the worker opens a dialog showing the repository, branch or tag, run, attempt and each executable in the batch. Choose **OK** or press **Enter**. The worker checks that the release is still active and starts SignTool. Choose **Cancel** or press **Esc** to stop before the key is used. SignBouncer then stops processing any later releases in your selection. You can revisit eligible requests in **Waiting**.
@@ -119,6 +148,7 @@ One SignTool process handles the files in a batch. After GitHub packages the ins
 | GitHub disconnected | Run `gh auth status --hostname github.com` in the same Windows account and check access to the private checkout's origin. |
 | Smart card or certificate missing | Insert the token, allow Windows to initialise it, check the minidriver and compare the current user's code-signing certificate with the private policy. |
 | Artifact reader returns HTTP 401 or 403 | Check the reader's expiry, selected source repository, Actions permission and any organisation approval. Replace the saved secret if needed. |
+| The signing job failed at **Authorize the private signing request** | From **Waiting**, open **Project setup** on a PC holding the GitHub App PEM. Check the source project's signing environment, save the App key and select **Retry failed job**. The retry reuses the retained build and waits for a new approval. With an older private coordinator, open the original GitHub run and use **Re-run jobs → Re-run failed jobs**. |
 | I approved a release and nothing has appeared yet | Open **Trace** to see whether GitHub is dispatching, validating or packaging. The worker shows the release and file list on your desktop before starting SignTool for each batch. |
 | A timestamp fails | Check the source workflow's timestamp service and retry the failed job while the retained inputs are available. |
 
