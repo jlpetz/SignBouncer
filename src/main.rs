@@ -77,7 +77,7 @@ impl Console {
     fn trace(&mut self, at: DateTime<Utc>, text: impl Into<String>) {
         let text = text.into();
         if !self.demo {
-            log::info!(target: "signingapp::worker", "event={} {text}", at.to_rfc3339());
+            log::info!(target: "signbouncer::worker", "event={} {text}", at.to_rfc3339());
         }
         if self.lines.len() >= 500 {
             self.lines.pop_front();
@@ -525,8 +525,8 @@ fn main() {
     }
     if let Err(e) = App::run_component::<Console>(options) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-        let msg:Vec<_>=format!("Unable to open SigningApp. Install Windows App Runtime 2 (x64), version 2.6.4 or later.\n\n{e}").encode_utf16().chain([0]).collect();
-        let title: Vec<_> = "SigningApp".encode_utf16().chain([0]).collect();
+        let msg:Vec<_>=format!("Unable to open SignBouncer. Install Windows App Runtime 2 (x64), version 2.6.4 or later.\n\n{e}").encode_utf16().chain([0]).collect();
+        let title: Vec<_> = "SignBouncer".encode_utf16().chain([0]).collect();
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),

@@ -61,7 +61,7 @@ function Test-DispatchKey([string]$Pem) {
         $body = "$header.$(ConvertTo-UrlBase64 ([Text.Encoding]::UTF8.GetBytes($claims)))"
         $proof = $rsa.SignData([Text.Encoding]::ASCII.GetBytes($body), 'SHA256', [Security.Cryptography.RSASignaturePadding]::Pkcs1)
         $http.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', "$body.$(ConvertTo-UrlBase64 $proof)")
-        $http.DefaultRequestHeaders.UserAgent.ParseAdd('SigningApp-Setup/1')
+        $http.DefaultRequestHeaders.UserAgent.ParseAdd('SignBouncer-Setup/1')
         $http.Timeout = [TimeSpan]::FromSeconds(25)
         $response = $http.GetAsync("https://api.github.com/repos/$CoordinatorRepository/installation").GetAwaiter().GetResult()
         try {

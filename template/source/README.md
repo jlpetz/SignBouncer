@@ -5,7 +5,7 @@ A source repository builds and retains the original x64 Windows executables. Its
 ## Add the source workflow
 
 1. Copy `Authenticode.ps1`, `SigningEnvironment.ps1` and `SigningRequest.ps1` into `template/source/` in the application repository. Keep this path so the sample bridge can find its script.
-2. Copy `request-signatures.yml` to `.github/workflows/request-signatures.yml`. In a SigningApp source checkout the original already lives in `.github/workflows/`. It ships beside this guide in a packaged download.
+2. Copy `request-signatures.yml` to `.github/workflows/request-signatures.yml`. In a SignBouncer source checkout the original already lives in `.github/workflows/`. It ships beside this guide in a packaged download.
 3. Copy `release.example.yml` to `.github/workflows/release.yml`. It is a working single-binary example for a Rust package with an x64 binary named `example-app`. Substitute your build commands and executable name in the build and verify jobs. A successful signing rehearsal leaves a verified executable in the workflow artifacts. Add your own publication job behind `needs: verify` and restrict publication to version tags.
 4. In the coordinator's private `signing-projects.json`, add the canonical source repository name, workflow filename, environment, display name and batch names. The example uses the following entry in the top-level JSON array. The filename and capitalization must match the upload exactly.
 
@@ -19,10 +19,10 @@ A source repository builds and retains the original x64 Windows executables. Its
 }
 ```
 
-5. Follow SigningApp's setup guide to protect the source environment and provision the GitHub App. The source repository secret `SIGNING_CERTIFICATE_BASE64` contains only the public DER leaf in Base64. The `signing` environment holds the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. Configure the coordinator's read credential for the new source repository. The source owner can be different from the signing owner.
+5. Follow SignBouncer's setup guide to protect the source environment and provision the GitHub App. The source repository secret `SIGNING_CERTIFICATE_BASE64` contains only the public DER leaf in Base64. The `signing` environment holds the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. Configure the coordinator's read credential for the new source repository. The source owner can be different from the signing owner.
 6. Start the worker, then dispatch **Release Build** from `main`. Approve the selected request on the worker. Check the verified artifact before tagging a production release.
 
-From the SigningApp installation, extracted ZIP or source checkout, this PowerShell block copies the sample into a new application checkout. Set the destination first. Existing workflow files cause the copy to stop so you can merge them by hand.
+From the SignBouncer installation, extracted ZIP or source checkout, this PowerShell block copies the sample into a new application checkout. Set the destination first. Existing workflow files cause the copy to stop so you can merge them by hand.
 
 ```powershell
 $application = (Resolve-Path 'C:\src\example-app').Path
@@ -44,7 +44,7 @@ foreach ($copy in $copies) { [IO.File]::Copy($copy.From, $copy.To) }
 
 ## Application and installer signing
 
-SigningApp's own `.github/workflows/release.yml` and `packaging/Release.ps1` implement both batches. The `build` job prepares app and uninstaller requests. After `sign-app / request`, `package` assembles the installer using those timestamped binaries. After `sign-setup / request`, `verify` checks the final installer, performs a silent installation and compares the installed payload with the staged files. A tag may publish after verification. The optional repository variable `SIGNING_TIMESTAMP_URL` selects the RFC 3161 service for SigningApp releases. The default is DigiCert's public time-stamping service.
+SignBouncer's own `.github/workflows/release.yml` and `packaging/Release.ps1` implement both batches. The `build` job prepares app and uninstaller requests. After `sign-app / request`, `package` assembles the installer using those timestamped binaries. After `sign-setup / request`, `verify` checks the final installer, performs a silent installation and compares the installed payload with the staged files. A tag may publish after verification. The optional repository variable `SIGNING_TIMESTAMP_URL` selects the RFC 3161 service for SignBouncer releases. The default is DigiCert's public time-stamping service.
 
 The coordinator checks the producer job, immutable artifact ID, exact filenames, source repository, commit, workflow path and run attempt. Preserve the job IDs `build` or `package`, the step named `Record signing input <artifact-id>`, the state and input artifact names, and the called job name `request`. The state includes both the original executable and its `.dig` and `.p7u` files for verification and retries. Only the allowlisted `.p7u` templates cross to the coordinator. Only `.dig.signed` signatures come back. The certificate pin in the private policy and the public certificate provisioned on the source must identify the same leaf.
 

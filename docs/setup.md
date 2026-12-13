@@ -14,7 +14,7 @@ winget install --id Microsoft.WindowsAppRuntime.2 --exact --architecture x64 --s
 winget install --id Microsoft.VCRedist.2015+.x64 --exact --source winget
 ```
 
-Open a new PowerShell 7 terminal. Sign in as the person who will approve releases. SigningApp uses this saved GitHub CLI session.
+Open a new PowerShell 7 terminal. Sign in as the person who will approve releases. SignBouncer uses this saved GitHub CLI session.
 
 ```powershell
 gh auth login --hostname github.com --git-protocol https --web
@@ -24,7 +24,7 @@ Insert the token. Windows needs the YubiKey **Smart Card Minidriver** and a Micr
 
 ## First coordinator
 
-Start PowerShell in the extracted SigningApp folder or at the root of a SigningApp source checkout. Replace the example values below. `$publicCert` is an exported **public** code-signing certificate in DER or PEM format. A Windows certificate export should use *No, do not export the private key*.
+Start PowerShell in the extracted SignBouncer folder or at the root of a SignBouncer source checkout. Replace the example values below. `$publicCert` is an exported **public** code-signing certificate in DER or PEM format. A Windows certificate export should use *No, do not export the private key*.
 
 ```powershell
 $coordinator = 'signing-team/private-signing'
@@ -45,7 +45,7 @@ git -C $checkout branch -M main
 git -C $checkout push -u origin main
 ```
 
-Omit `-InstallerFile` when signing just one executable and pass that filename to `-AppFiles`. For SigningApp itself, use `-AppFiles 'signingapp.exe','uninstaller.exe' -InstallerFile 'setup.exe'`. Check `signing-policy.json` against the certificate's SHA-256 fingerprint through a trusted channel. The private repository's writers control code executed on the signing host.
+Omit `-InstallerFile` when signing just one executable and pass that filename to `-AppFiles`. For SignBouncer itself, use `-AppFiles 'signbouncer.exe','uninstaller.exe' -InstallerFile 'setup.exe'`. Check `signing-policy.json` against the certificate's SHA-256 fingerprint through a trusted channel. The private repository's writers control code executed on the signing host.
 
 ## Connect GitHub
 
@@ -59,7 +59,7 @@ Omit `-InstallerFile` when signing just one executable and pass that filename to
    gh secret set SIGNING_SOURCE_READ_TOKEN --repo $coordinator
    ```
 
-3. **Source administrator — connect the release workflow.** Adapt the [source workflow example](../template/source/README.md) or use SigningApp's release workflow directly for SigningApp. From the computer with the App key, run the command below. It protects the `signing` environment with a human reviewer, restricts it to `main` and version tags, verifies the App key against the coordinator installation, and stores the source certificate and dispatch settings. The reviewer can approve their own releases with this configuration. Pass `-Reviewer other-login` to choose another reviewer.
+3. **Source administrator — connect the release workflow.** Adapt the [source workflow example](../template/source/README.md) or use SignBouncer's release workflow directly for SignBouncer. From the computer with the App key, run the command below. It protects the `signing` environment with a human reviewer, restricts it to `main` and version tags, verifies the App key against the coordinator installation, and stores the source certificate and dispatch settings. The reviewer can approve their own releases with this configuration. Pass `-Reviewer other-login` to choose another reviewer.
 
    ```powershell
    .\tools\Configure-Source.ps1 -SourceRepository $source -CoordinatorRepository $coordinator -ClientId 'YOUR_APP_CLIENT_ID' -CertificatePath $publicCert -AppKeyPath 'C:\Keys\dispatch-app.pem'
@@ -75,20 +75,22 @@ Fine-grained reader tokens belong to one resource owner. On a shared trusted coo
 
 ## Connect the desktop
 
-On the signing PC, clone the prepared private coordinator. In SigningApp **Setup**, enter the absolute checkout path and the worker name. Leave the computer-name default on a new PC. The registration uses your existing GitHub login. If SDK or minidriver installation is required, use a separate elevated PowerShell window just for machine setup, then return to the ordinary desktop.
+When upgrading from SigningApp, close the old copy first. SignBouncer carries your worker settings and log history into `%LOCALAPPDATA%\SignBouncer`. Existing SignBouncer settings take precedence. If both copies already have logs, the earlier history goes under `logs\SigningApp`. An existing Inno installation uses its previous install directory. For a portable installation, extract the new ZIP into a fresh folder and open `signbouncer.exe`.
+
+On the signing PC, clone the prepared private coordinator. In SignBouncer **Setup**, enter the absolute checkout path and the worker name. Leave the computer-name default on a new PC. The registration uses your existing GitHub login. If SDK or minidriver installation is required, use a separate elevated PowerShell window just for machine setup, then return to the ordinary desktop.
 
 ```powershell
 gh repo clone $coordinator $checkout
 & (Join-Path $checkout 'SigningWorker.ps1') -Mode Install
 ```
 
-On a workstation where the checkout already exists, run `git -C $checkout pull --ff-only`. Setup reuses a matching runner registration. You can check it in the **private coordinator's Settings → Actions → Runners**. If opening GitHub's manual registration page, select **Windows** and **x64**. SigningApp expects an interactive desktop that can display the Windows smart-card prompt. Private coordinator workflows run as that Windows user and can access that user's GitHub CLI credential store. Choose a dedicated Windows login with the needed GitHub access if this account should be separate from your everyday desktop.
+On a workstation where the checkout already exists, run `git -C $checkout pull --ff-only`. Setup reuses a matching runner registration. You can check it in the **private coordinator's Settings → Actions → Runners**. If opening GitHub's manual registration page, select **Windows** and **x64**. SignBouncer expects an interactive desktop that can display the Windows smart-card prompt. Private coordinator workflows run as that Windows user and can access that user's GitHub CLI credential store. Choose a dedicated Windows login with the needed GitHub access if this account should be separate from your everyday desktop.
 
 ![GitHub runner registration operating system and architecture selectors](screenshots/github-runner.png)
 
 ## Rehearse and release
 
-Start SigningApp, open **Waiting**, then start your source repository's **Actions → Release Build → Run workflow** on `main`. A manual run builds and verifies the signed files. A version tag triggers publication after signing, timestamping and verification.
+Start SignBouncer, open **Waiting**, then start your source repository's **Actions → Release Build → Run workflow** on `main`. A manual run builds and verifies the signed files. A version tag triggers publication after signing, timestamping and verification.
 
 ![GitHub Actions showing the Run workflow dropdown on a manually dispatchable workflow](screenshots/github-run-workflow.png)
 
@@ -96,7 +98,7 @@ Start SigningApp, open **Waiting**, then start your source repository's **Action
 gh workflow run release.yml --repo $source --ref main
 ```
 
-Review each selected release. Follow **Trace** through hosted intake, hardware signing, hosted packaging and final verification. An eligible failed request reappears in **Waiting** while its producer artifacts remain available. SigningApp's own workflow keeps the source state for 30 days. A retry needs a usable producer artifact and a valid certificate. The release repository owns the final verification and publication.
+Review each selected release. Follow **Trace** through hosted intake, hardware signing, hosted packaging and final verification. An eligible failed request reappears in **Waiting** while its producer artifacts remain available. SignBouncer's own workflow keeps the source state for 30 days. A retry needs a usable producer artifact and a valid certificate. The release repository owns the final verification and publication.
 
 In the source repository's **Settings → Rules → Rulesets**, protect `v*.*.*` tags against updates and deletions. Review changes to the workflows on `main`. The pipeline checks the commit behind the tag again just before publication. For distributions that include scripts, the signed installer covers its entire packaged payload. Check a portable ZIP against the published checksum before extracting it, and keep its bundled scripts with the executable.
 
@@ -104,16 +106,22 @@ To add another project, configure its source workflow and environment, add its e
 
 ## PIN prompts
 
-The minidriver and token enforce the issuer-provisioned PIN and touch policies. One SignTool process handles the files within a batch. The installer becomes signable after GitHub packages it, in a second signing process. Windows' normal Base CSP PIN cache is per process and logon ID. A provider may also insist on a PIN for every operation. SigningApp does not offer a 24-hour unlock. A Windows prompt is expected even if the GUI has remained open across both batches. [Microsoft PIN cache modes](https://learn.microsoft.com/en-us/windows-hardware/drivers/smartcard/card-pin-operations) · [Yubico PIN and touch policies](https://docs.yubico.com/yesdk/users-manual/application-piv/pin-touch-policies.html)
+After approval, GitHub dispatches the request and validates the signing inputs. When the digests are ready on your PC, the worker opens a dialog showing the repository, branch or tag, run, attempt and each executable in the batch. Choose **OK** or press **Enter**. The worker checks that the release is still active and starts SignTool. Choose **Cancel** or press **Esc** to stop before the key is used. SignBouncer then stops processing any later releases in your selection. You can revisit eligible requests in **Waiting**.
+
+![SignBouncer shows the approved release and filenames in a Windows dialog before using the key](screenshots/ready-to-sign.png)
+
+*The example shows a rehearsal with fixture data.*
+
+One SignTool process handles the files in a batch. After GitHub packages the installer, the worker shows its file name in a new dialog and starts a second SignTool process when you confirm. Windows may reuse a cached PIN, prompt for each batch or ask again within a batch. Enter the PIN in the Windows prompt and touch the key only if requested. The minidriver and token control reuse. The default Windows Base CSP cache is scoped to a process and logon session. [Microsoft PIN cache modes](https://learn.microsoft.com/en-us/windows-hardware/drivers/smartcard/card-pin-operations) · [Yubico PIN and touch policies](https://docs.yubico.com/yesdk/users-manual/application-piv/pin-touch-policies.html)
 
 | Symptom | Next action |
 | --- | --- |
 | GitHub disconnected | Run `gh auth status --hostname github.com` in the same Windows account and check access to the private checkout's origin. |
 | Smart card or certificate missing | Insert the token, allow Windows to initialise it, check the minidriver and compare the current user's code-signing certificate with the private policy. |
 | Artifact reader returns HTTP 401 or 403 | Check the reader's expiry, selected source repository, Actions permission and any organisation approval. Replace the saved secret if needed. |
-| A PIN prompt seems late | Open Trace. Hosted job startup and artifact validation occur before the worker reaches SignTool. Cancel an uncertain PIN entry to preserve the token's remaining attempts. |
+| I approved a release and nothing has appeared yet | Open **Trace** to see whether GitHub is dispatching, validating or packaging. The worker shows the release and file list on your desktop before starting SignTool for each batch. |
 | A timestamp fails | Check the source workflow's timestamp service and retry the failed job while the retained inputs are available. |
 
 ## Screenshot credits
 
-The GitHub settings and workflow screenshots above are unmodified images from GitHub Docs, © GitHub and its contributors, used under CC BY 4.0. SigningApp screenshots in the README show the app's local demo. [Original images](https://github.com/github/docs/tree/9fb65586695730468eb620cc391d312f00094793/assets/images/help/actions) · [License](https://creativecommons.org/licenses/by/4.0/)
+The GitHub settings and workflow screenshots above are unmodified images from GitHub Docs, © GitHub and its contributors, used under CC BY 4.0. SignBouncer screenshots in the README show the app's local demo. [Original images](https://github.com/github/docs/tree/9fb65586695730468eb620cc391d312f00094793/assets/images/help/actions) · [License](https://creativecommons.org/licenses/by/4.0/)

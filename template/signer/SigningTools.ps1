@@ -128,6 +128,13 @@ function Assert-CurrentCertificate($Status) {
     if ($Status.Validity -ne 'Valid') { throw "The configured certificate is $($Status.Validity.ToLowerInvariant()). Signing is blocked." }
 }
 
+function Show-SigningReadyDialog([string]$Message, [int]$Seconds) {
+    # OK/Cancel, information icon, foreground and topmost. Only IDOK (including Enter) continues.
+    $shell = New-Object -ComObject WScript.Shell
+    try { return $shell.Popup($Message, $Seconds, 'SignBouncer · Ready to sign', 0x50041) -eq 1 }
+    finally { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
+}
+
 function Show-RenewalDialog([string]$Message, [int]$Seconds) {
     # MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST. Closing the dialog or timing out cannot acknowledge the reminder.
     $shell = New-Object -ComObject WScript.Shell

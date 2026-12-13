@@ -92,5 +92,7 @@ foreach ($name in (Get-HardwareInputNames $Batch)) {
 Assert-RequestTime $deadline
 "deadline=$deadline" >> $env:GITHUB_OUTPUT
 "source_sha=$($run.head_sha)" >> $env:GITHUB_OUTPUT
+"source_run_number=$($run.run_number)" >> $env:GITHUB_OUTPUT
+"source_ref=$($run.head_branch)" >> $env:GITHUB_OUTPUT
 "hashes=$($hashes | ConvertTo-Json -Compress)" >> $env:GITHUB_OUTPUT
 Write-Host "Validated $sourceRepository $($run.head_branch) at $($run.head_sha), $producer attempt $producerAttempt, artifact $ArtifactId."

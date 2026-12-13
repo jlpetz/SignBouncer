@@ -34,6 +34,8 @@ jobs:
           if ($issues.Count) { throw ($issues -join [Environment]::NewLine) }
       - name: Test the worker protocol and project setup
         run: ./tests/Test-WorkerBackend.ps1
+      - name: Test the local signing confirmation
+        run: ./tests/Test-SigningConfirmation.ps1
       - name: Exercise the detached signing protocol with disposable keys
         run: ./packaging/Test-Signing.ps1
       - name: Read the Cargo package version
@@ -41,8 +43,8 @@ jobs:
         run: |
           $metadata = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0) { throw 'Unable to read Cargo metadata.' }
-          $version = ($metadata.packages | Where-Object name -ceq 'signingapp').version
-          if (!$version) { throw 'Missing signingapp package version.' }
+          $version = ($metadata.packages | Where-Object name -ceq 'signbouncer').version
+          if (!$version) { throw 'Missing signbouncer package version.' }
           "version=$version" >> $env:GITHUB_OUTPUT
       - name: Package unsigned preview
         env:

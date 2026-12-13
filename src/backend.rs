@@ -2,7 +2,6 @@ use crate::model::{Config, Event, Release};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +33,8 @@ impl Mode {
 
 // The child waits for a JSON line until it has joined our Windows job. This also preserves
 // literal Unicode paths and avoids evaluating any repository name, file path or operator input.
-const START: &str = r#"
+const START: &str = concat!(
+    r#"
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -42,12 +42,15 @@ if ($PSVersionTable.PSVersion -lt [version]'7.6') { throw 'Install PowerShell 7.
 $line = [Console]::ReadLine()
 if (!$line) { exit 1 }
 $p = ConvertFrom-Json -InputObject $line -AsHashtable
-$entry = $p.Entry
-$p.Remove('Entry')
-& $entry @p
+& {
+"#,
+    include_str!("../tools/GuiWorker.ps1"),
+    r#"
+} @p
 if (!$?) { exit 1 }
 exit 0
-"#;
+"#
+);
 
 pub struct Job {
     handle: HANDLE,
@@ -106,27 +109,6 @@ impl Job {
     }
 }
 
-fn adapter() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = exe.parent().ok_or("Cannot locate the program folder.")?;
-    let bundled = dir.join("tools/GuiWorker.ps1");
-    if bundled.is_file() {
-        return Ok(bundled);
-    }
-    // Only source builds under the Cargo target folder use the development checkout.
-    if let Some(project) = dir
-        .parent()
-        .filter(|p| p.ends_with("target"))
-        .and_then(|p| p.parent())
-    {
-        let local = project.join("tools/GuiWorker.ps1");
-        if local.is_file() {
-            return Ok(local);
-        }
-    }
-    Err("GuiWorker.ps1 is missing from the installed tools folder. Repair the installation.".into())
-}
-
 pub fn run(
     mode: Mode,
     config: &Config,
@@ -137,7 +119,7 @@ pub fn run(
     if job.stopped.load(Ordering::SeqCst) {
         return Err("Stopped before starting the worker.".into());
     }
-    let mut args = json!({"Entry":adapter()?,"Mode":mode.name(),"WorkerCheckout":config.worker_checkout,"WorkerName":config.worker_name});
+    let mut args = json!({"Mode":mode.name(),"WorkerCheckout":config.worker_checkout,"WorkerName":config.worker_name});
     if let Some(r) = item {
         if !r.valid() {
             return Err("The request contains an invalid GitHub run identity.".into());
@@ -240,5 +222,44 @@ pub fn open_url(url: &str) -> Result<(), String> {
         Err("Windows could not open this link.".into())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_worker_treats_the_checkout_as_literal_input() {
+        let missing = format!(
+            "signbouncer missing path ${{x}} 'quote' λ {}",
+            std::process::id()
+        );
+        let config = Config {
+            worker_checkout: std::env::temp_dir()
+                .join(&missing)
+                .to_string_lossy()
+                .into_owned(),
+            worker_name: "FIXTURE-WORKER".into(),
+        };
+        let mut events = Vec::new();
+        let job = Job::new().unwrap();
+        let result = run(Mode::Status, &config, None, &job, |event| {
+            events.push(event)
+        });
+        assert!(result.is_err());
+        let [
+            Event::Status {
+                connected: false,
+                worker: Some(worker),
+                message,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected the embedded adapter's disconnected status");
+        };
+        assert_eq!(worker, &config.worker_name);
+        assert!(message.contains(&missing), "{message}");
     }
 }

@@ -21,7 +21,7 @@ pub fn writing() -> bool {
 
 impl Log for Journal {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.target() == "signingapp::worker" && metadata.level() <= Level::Info
+        metadata.target() == "signbouncer::worker" && metadata.level() <= Level::Info
     }
 
     fn log(&self, record: &Record<'_>) {

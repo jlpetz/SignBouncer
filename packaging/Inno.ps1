@@ -22,7 +22,7 @@ function Get-Template([string]$Directory) {
 
 function Invoke-Inno([string]$Compiler, [string]$Templates, [string]$Output, [switch]$Prepare) {
     $arguments = @('--no-ide-signtools', "/DAppVersion=$Version", "/DStage=$stage", "/DUninstallerTemplates=$Templates",
-        "/O$Output", (Join-Path $root 'packaging/SigningApp.iss'))
+        "/O$Output", (Join-Path $root 'packaging/SignBouncer.iss'))
     $messages = & $Compiler @arguments 2>&1
     $code = $LASTEXITCODE
     $log = $messages -join [Environment]::NewLine

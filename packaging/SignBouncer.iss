@@ -11,9 +11,9 @@
 #define NumericVersion Copy(WithoutMetadata, 1, Pos("-", WithoutMetadata + "-") - 1)
 [Setup]
 AppId={{C18567D9-5EA0-43BE-9FC1-8B2BD8F1F4F7}
-AppName=SigningApp
+AppName=SignBouncer
 AppVersion={#AppVersion}
-DefaultDirName={autopf}\SigningApp
+DefaultDirName={autopf}\SignBouncer
 PrivilegesRequired=lowest
 DisableProgramGroupPage=yes
 SetupArchitecture=x64
@@ -21,10 +21,11 @@ MinVersion=10.0.22000
 OutputBaseFilename=setup
 SignedUninstaller=yes
 SignedUninstallerDir={#UninstallerTemplates}
-UninstallDisplayIcon={app}\signingapp.exe
+SetupIconFile=..\assets\signbouncer.ico
+UninstallDisplayIcon={app}\signbouncer.exe
 VersionInfoVersion={#NumericVersion}
-VersionInfoProductName=SigningApp
-VersionInfoDescription=SigningApp installer
+VersionInfoProductName=SignBouncer
+VersionInfoDescription=SignBouncer installer
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
@@ -32,8 +33,12 @@ SolidCompression=yes
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
+[InstallDelete]
+Type: files; Name: "{app}\signingapp.exe"
+Type: files; Name: "{autoprograms}\SigningApp.lnk"
+
 [Icons]
-Name: "{autoprograms}\SigningApp"; Filename: "{app}\signingapp.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\SignBouncer"; Filename: "{app}\signbouncer.exe"; WorkingDir: "{app}"
 
 [Messages]
-FinishedLabel=SigningApp is installed. The desktop app requires the x64 Windows App Runtime 2, version 2.6.4 or later in the 2.x series. Open the setup guide in the installation folder to connect a worker.
+FinishedLabel=SignBouncer is installed. The desktop app requires the x64 Windows App Runtime 2, version 2.6.4 or later in the 2.x series. Open the setup guide in the installation folder to connect a worker.

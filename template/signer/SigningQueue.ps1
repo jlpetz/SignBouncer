@@ -73,7 +73,7 @@ function Get-PrivateSigningProgress([ValidatePattern('^[1-9][0-9]{0,18}$')][stri
     } elseif ($sign.status -eq 'in_progress') {
         $operation = $sign.steps | Where-Object name -CEQ 'Recheck the request and sign'
         if ($operation.status -eq 'in_progress') {
-            $message = 'The signing step is running on this PC. Respond if Windows asks for a PIN or the YubiKey requests a touch.'
+            $message = 'Local signing step started. The worker checks the request and shows you the file list before using the key.'
             $at = $operation.started_at
         } elseif ($operation.status -eq 'completed') {
             $message = if ($operation.conclusion -eq 'success') { 'Signing finished. The worker is returning the result to GitHub.' }

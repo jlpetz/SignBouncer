@@ -76,18 +76,14 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
     } else {
         &s.config.worker_name
     };
-    let brand = horizontal().spacing(10.).children((
-        Border::new()
-            .width(36.)
-            .height(36.)
-            .corner_radius(10.)
-            .background(MINT)
-            .content(
-                glyph("\u{e72e}", 20., NAVY)
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .vertical_alignment(VerticalAlignment::Center),
-            ),
-        bold("SigningApp", 21.)
+    let brand = horizontal().spacing(9.).children((
+        Image::new()
+            .source_data(EncodedImage::from_static(include_bytes!(
+                "../assets/signbouncer-64.png"
+            )))
+            .width(34.)
+            .height(34.),
+        bold("SignBouncer", 20.)
             .foreground(WHITE)
             .vertical_alignment(VerticalAlignment::Center),
     ));
@@ -315,7 +311,7 @@ fn trace(s: &Console) -> View {
     if !s.demo {
         children.push(
             muted(if crate::journal::writing() {
-                r"Session logs are saved in %LOCALAPPDATA%\SigningApp\logs."
+                r"Session logs are saved in %LOCALAPPDATA%\SignBouncer\logs."
             } else {
                 "A local trace file has not been opened."
             })
@@ -327,20 +323,29 @@ fn trace(s: &Console) -> View {
 
 pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
     cx.window_title(if s.demo {
-        "SigningApp — Demo"
+        "SignBouncer — Demo"
     } else {
-        "SigningApp"
+        "SignBouncer"
     });
-    cx.window_visuals(
-        WindowVisuals::new()
-            .client_size(1040., 740.)
-            .constraints(WindowConstraints {
-                min_width: Some(830.),
-                min_height: Some(530.),
-                ..Default::default()
-            })
-            .backdrop(SystemBackdrop::Mica),
-    );
+    let mut visuals = WindowVisuals::new()
+        .client_size(1040., 740.)
+        .constraints(WindowConstraints {
+            min_width: Some(830.),
+            min_height: Some(530.),
+            ..Default::default()
+        })
+        .backdrop(SystemBackdrop::Mica);
+    static ICON: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let icon = ICON.get_or_init(|| {
+        let path = std::env::current_exe()
+            .ok()?
+            .with_file_name("signbouncer.ico");
+        path.is_file().then(|| path.to_string_lossy().into_owned())
+    });
+    if let Some(path) = icon {
+        visuals = visuals.icon(path.as_str());
+    }
+    cx.window_visuals(visuals);
     let (title, subtitle) = match s.page {
         Page::Waiting => ("Waiting", "Review releases ready for a signing decision."),
         Page::Trace => ("Trace", "Follow the timing of worker and GitHub events."),

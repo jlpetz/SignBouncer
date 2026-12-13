@@ -1,0 +1,44 @@
+#Requires -Version 7.6
+# Runs in the interactive hardware job after the verified inputs are on this PC. Each invocation starts at most one SignTool process.
+function Start-ConfirmedSigningProcess([Diagnostics.ProcessStartInfo]$StartInfo, $Certificate, $Policy,
+    [long]$Deadline, [string]$Receipts, [string]$Batch) {
+    $files = @(Get-BatchNames $Batch)
+    $fileList = ($files | ForEach-Object { "    $_" }) -join [Environment]::NewLine
+    $stage = if ($Batch -ceq 'setup') { 'installer' } else { 'application' }
+    do {
+        $status = Get-CertificateStatus $Certificate $Policy
+        Write-Host $status.Display
+        Confirm-RenewalReminder $status $Deadline $env:SOURCE_RUN $env:SOURCE_ATTEMPT $Receipts $sourceRepository
+        Assert-OperatorSelection
+        Assert-RequestTime $Deadline
+        # The trusted intake already validated this run and ref. Recheck GitHub immediately after local consent.
+        if ($env:SOURCE_RUN_NUMBER -cnotmatch '\A[1-9][0-9]{0,18}\z' -or !$env:SOURCE_REF -or $env:SOURCE_SHA -cnotmatch '\A[0-9a-f]{40}\z') {
+            throw 'Missing or invalid release identity from hosted intake.'
+        }
+        $ref = if ($env:SOURCE_REF -ceq 'main') { 'main (rehearsal)' } else { $env:SOURCE_REF }
+        $identity = "$sourceRepository · run #$env:SOURCE_RUN_NUMBER (ID $env:SOURCE_RUN) · $ref · attempt $env:SOURCE_ATTEMPT · $($env:SOURCE_SHA.Substring(0, 7))"
+        $message = @(
+            "Your approved $stage signing request is ready on this computer."
+            ''
+            $identity
+            $fileList
+            ''
+            'Choose OK or press Enter for the final release check. Windows may then ask for your token PIN or touch for these files.'
+            'Choose Cancel or press Esc to stop this batch.'
+        ) -join [Environment]::NewLine
+        $limit = [DateTimeOffset]::FromUnixTimeSeconds($Deadline)
+        if ($status.NotAfter -lt $limit) { $limit = $status.NotAfter }
+        $seconds = [int][Math]::Floor(($limit - [DateTimeOffset]::UtcNow).TotalSeconds)
+        if ($seconds -lt 1) { throw 'The signing request or certificate expired before the local confirmation.' }
+        Write-Host "Ready for local confirmation: $identity · $($files -join ', ')."
+        if (!(Show-SigningReadyDialog $message $seconds)) { throw 'Local signing confirmation cancelled or timed out.' }
+        Write-Host "Local signing confirmation received. Rechecking $identity."
+        Assert-RequestTime $Deadline
+        Confirm-LiveRequest
+        # If a new renewal threshold was crossed while the dialog was open, present the reminder and the file list again.
+        $atSigning = Get-CertificateStatus $Certificate $Policy
+        Assert-CurrentCertificate $atSigning
+    } while (($status.Reasons -join '|') -cne ($atSigning.Reasons -join '|'))
+    Assert-RequestTime $Deadline
+    return [Diagnostics.Process]::Start($StartInfo)
+}

@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'SigningTools.ps1')
 . (Join-Path $PSScriptRoot 'SigningHost.ps1')
 . (Join-Path $PSScriptRoot 'Source-Request.ps1')
+. (Join-Path $PSScriptRoot 'SigningConfirmation.ps1')
 Assert-OperatorSelection
 Assert-SigningPlatform
 Assert-SigningSession
@@ -32,7 +33,6 @@ foreach ($item in $items) {
     $null = Read-SignToolBytes $item.FullName 32
 }
 $paths = @($names | ForEach-Object { Join-Path $lot.FullName $_ })
-Write-Host "Signing batch '$Batch' ($($names -join ', ')). Respond to any Windows smart-card PIN or touch request on this desktop."
 # One SignTool process per batch. A failed process may already have signed some inputs; the job discards this staging directory.
 $deadline = [DateTimeOffset]::UtcNow.AddMinutes(45).ToUnixTimeSeconds()
 if ($env:REQUEST_DEADLINE) {
@@ -45,28 +45,19 @@ foreach ($argument in (@('sign', '/s', 'My', '/sha1', $cert.Thumbprint, '/fd', '
     $info.ArgumentList.Add($argument)
 }
 $receipts = Join-Path (Get-SigningHost).Root 'renewal-acknowledgements'
-do {
-    $status = Get-CertificateStatus $cert $policy
-    Write-Host $status.Display
-    Confirm-RenewalReminder $status $deadline $env:SOURCE_RUN $env:SOURCE_ATTEMPT $receipts $sourceRepository
-    Confirm-LiveRequest
-    # A new threshold or expiry may occur while the native reminder is open. Bind consent to the reasons in effect immediately before signing.
-    $atSigning = Get-CertificateStatus $cert $policy
-    Assert-CurrentCertificate $atSigning
-} while (($status.Reasons -join '|') -cne ($atSigning.Reasons -join '|'))
-$now = [DateTimeOffset]::UtcNow
-if ($now.ToUnixTimeSeconds() -ge $deadline -or $now -ge $atSigning.NotAfter) { throw 'The signing request or certificate has expired.' }
-$process = [Diagnostics.Process]::Start($info)
+$expires = $cert.NotAfter.ToUniversalTime()
+$process = Start-ConfirmedSigningProcess $info $cert $policy $deadline $receipts $Batch
 try {
     Write-Host "SignTool PID $($process.Id)"
     while (-not $process.WaitForExit(250)) {
         $now = [DateTimeOffset]::UtcNow
-        if ($now.ToUnixTimeSeconds() -ge $deadline -or $now -ge $atSigning.NotAfter) { throw 'The signing window or certificate expired. Discard this batch.' }
+        if ($now.ToUnixTimeSeconds() -ge $deadline -or $now.UtcDateTime -ge $expires) { throw 'The signing window or certificate expired. Discard this batch.' }
     }
     if ($process.ExitCode -ne 0) { throw "Signing failed (SignTool exit $($process.ExitCode)). No automatic retry." }
 } finally {
     if (-not $process.HasExited) { $process.Kill($true); $process.WaitForExit() }
     $process.Dispose()
 }
-if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $deadline) { throw 'The signing window expired. Discard this batch.' }
+$finished = [DateTimeOffset]::UtcNow
+if ($finished.ToUnixTimeSeconds() -ge $deadline -or $finished.UtcDateTime -ge $expires) { throw 'The signing window or certificate expired. Discard this batch.' }
 foreach ($file in $paths) { Assert-DigestSignature $file $cert }

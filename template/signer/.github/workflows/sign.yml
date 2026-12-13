@@ -55,6 +55,8 @@ jobs:
     outputs:
       sanitized: ${{ steps.upload.outputs.artifact-id }}
       source_sha: ${{ steps.receive.outputs.source_sha }}
+      source_run_number: ${{ steps.receive.outputs.source_run_number }}
+      source_ref: ${{ steps.receive.outputs.source_ref }}
       deadline: ${{ steps.receive.outputs.deadline }}
       hashes: ${{ steps.receive.outputs.hashes }}
     steps:
@@ -109,6 +111,8 @@ jobs:
         env:
           REQUEST_DEADLINE: ${{ needs.intake.outputs.deadline }}
           SOURCE_SHA: ${{ needs.intake.outputs.source_sha }}
+          SOURCE_RUN_NUMBER: ${{ needs.intake.outputs.source_run_number }}
+          SOURCE_REF: ${{ needs.intake.outputs.source_ref }}
           INPUT_HASHES: ${{ needs.intake.outputs.hashes }}
         run: ./Invoke-SigningBatch.ps1 -Directory "$env:RUNNER_TEMP/to-sign-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
       - name: Return this batch's signing result

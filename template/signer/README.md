@@ -4,7 +4,7 @@ Keep this repository private, set its default branch to `main`, and limit write 
 
 ## First setup
 
-1. Create a private repository with an empty `main` branch or clone a new empty repository. From the public SigningApp checkout, generate the private repository files. Set the executable names to the exact names your release produces. Omit `-InstallerFile` for an application without an installer.
+1. Create a private repository with an empty `main` branch or clone a new empty repository. From the public SignBouncer checkout, generate the private repository files. Set the executable names to the exact names your release produces. Omit `-InstallerFile` for an application without an installer.
 
    ```powershell
    .\tools\Initialize-Signer.ps1 -Destination ..\private-signer -Coordinator "example-owner/private-signer" -SourceRepository "example-owner/example-app" -AppFiles "example-app.exe" -InstallerFile "setup.exe" -CertificatePath .\public.cer
@@ -47,13 +47,13 @@ If SignTool or the minidriver is missing, run the following from that checkout i
 .\SigningWorker.ps1 -Mode Install
 ```
 
-In SigningApp, open **Setup**, select the **private** local checkout and enter a runner name. The default is the Windows computer name. Save and check the worker. With a GitHub CLI login that can administer repository runners, the worker obtains its own short-lived registration token. Setup reuses a matching registration. For registration by an administrator other than the operator, the administrator can provide one registration token for the following interactive CLI command. The registration prompt masks the token. [Repository runner registration](https://docs.github.com/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners)
+In SignBouncer, open **Setup**, select the **private** local checkout and enter a runner name. The default is the Windows computer name. Save and check the worker. With a GitHub CLI login that can administer repository runners, the worker obtains its own short-lived registration token. Setup reuses a matching registration. For registration by an administrator other than the operator, the administrator can provide one registration token for the following interactive CLI command. The registration prompt masks the token. [Repository runner registration](https://docs.github.com/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners)
 
 ```powershell
 .\SigningWorker.ps1 -Mode Register -WorkerName $env:COMPUTERNAME
 ```
 
-The `storageDirectory` setting is the per-user folder name below `%LOCALAPPDATA%`. It contains the runner registration. Choose a distinct folder for each coordinator. Use the configured runner label in both `signing-host.json` and `.github/workflows/sign.yml`. Run one attended listener for a selected release at a time. SigningApp launches it on demand after you select **Sign**. Open the app in the Windows account that owns the registration and token's certificate. A CLI session can also select requests with `.\SigningWorker.ps1`. Keep the worker's checkout, registration and desktop account under the operator's control.
+The `storageDirectory` setting is the per-user folder name below `%LOCALAPPDATA%`. It contains the runner registration. Choose a distinct folder for each coordinator. Use the configured runner label in both `signing-host.json` and `.github/workflows/sign.yml`. Run one attended listener for a selected release at a time. SignBouncer launches it on demand after you select **Sign**. Open the app in the Windows account that owns the registration and token's certificate. A CLI session can also select requests with `.\SigningWorker.ps1`. Keep the worker's checkout, registration and desktop account under the operator's control.
 
 For a replacement PC, repeat the worker steps, select its new name or deregister the former PC before reusing a name, and insert the YubiKey. Runner credentials stay on the PC that registered them. To refresh the scripts from the private checkout, use `git pull --ff-only` before starting the app.
 
@@ -61,7 +61,9 @@ For a replacement PC, repeat the worker steps, select its new name or deregister
 
 The Waiting list shows matching live approval gates and recoverable signing failures for retained source builds from the preceding 30 days. It shows separate submission and waiting times, the expected file names and links to the release run and changes. A signing decision authorizes the selected attempt's application batch and its configured follow-up installer. A recoverable failed signing job reopens its approval on the next attempt. Reject fails the source release and closes the review. Stop ends local processing. To cancel a running release on GitHub, open its run link and select **Cancel workflow**.
 
-The source's GitHub-hosted runner retains its original executables and unsigned Authenticode templates. Private hosted intake checks the source project, producer job, immutable artifact ID, checksum, exact file names, commit and attempt. It validates the certificate and signed attributes in each template, then supplies only the validated digests to the selected worker. The YubiKey signs those digests and the worker verifies the RSA signatures. The source receives only detached signatures, applies them to its own binaries, timestamps and verifies before publishing. During installer builds the listener waits while the source packages the signed application. Windows and the token determine PIN and touch behavior for each batch.
+When the signing digests are ready on the worker, a desktop dialog shows the source repository, branch or tag, run, attempt and all executable names in this batch. Choose **OK** or press **Enter** to start SignTool. Choose **Cancel** or press **Esc** to fail this step before key use. SignBouncer stops any further selections in a bulk approval. The packaged installer gets a separate dialog. Windows may reuse a PIN or prompt more than once. Enter the PIN in the Windows prompt and touch the key if requested.
+
+The source's GitHub-hosted runner retains its original executables and unsigned Authenticode templates. Private hosted intake checks the source project, producer job, immutable artifact ID, checksum, exact file names, commit and attempt. It validates the certificate and signed attributes in each template, then supplies only the validated digests to the selected worker. The YubiKey signs those digests and the worker verifies the RSA signatures. The source receives only detached signatures, applies them to its own binaries, timestamps and verifies before publishing. During installer builds the listener waits while the source packages the signed application.
 
 ## Add another project
 

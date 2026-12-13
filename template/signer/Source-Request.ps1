@@ -96,5 +96,6 @@ function Confirm-LiveRequest {
     Assert-RequestTime $env:REQUEST_DEADLINE
     $run = Get-ActiveSourceRun $env:SOURCE_RUN $env:SOURCE_ATTEMPT
     if ($run.head_sha -cne $env:SOURCE_SHA) { throw 'The public release commit changed.' }
+    if ($run.head_branch -cne $env:SOURCE_REF -or [string]$run.run_number -cne $env:SOURCE_RUN_NUMBER) { throw 'The public release identity changed.' }
     Assert-RequestTime $env:REQUEST_DEADLINE
 }

@@ -20,12 +20,46 @@ impl Config {
 
     pub fn folder() -> io::Result<PathBuf> {
         env::var_os("LOCALAPPDATA")
-            .map(|p| PathBuf::from(p).join("SigningApp"))
+            .map(|p| PathBuf::from(p).join("SignBouncer"))
             .ok_or_else(|| io::Error::other("Windows did not supply LocalAppData."))
     }
 
     pub fn load() -> io::Result<Self> {
-        match fs::read(Self::folder()?.join("settings.json")) {
+        Self::load_from(&Self::folder()?)
+    }
+
+    fn load_from(folder: &Path) -> io::Result<Self> {
+        let legacy = folder.with_file_name("SigningApp");
+        // The old root may also contain a launcher's pin file and preview binaries. Migrate only app-owned data.
+        if legacy.is_dir() {
+            fs::create_dir_all(folder)?;
+            let settings = folder.join("settings.json");
+            if !settings.try_exists()? {
+                let old = legacy.join("settings.json");
+                if old.is_file() {
+                    match fs::hard_link(&old, &settings) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            let logs = legacy.join("logs");
+            let new_logs = folder.join("logs");
+            let history = if new_logs.try_exists()? {
+                new_logs.join("SigningApp")
+            } else {
+                new_logs
+            };
+            if logs.is_dir() && !history.try_exists()? {
+                match fs::rename(&logs, &history) {
+                    Ok(()) => {}
+                    Err(_) if history.is_dir() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        match fs::read(folder.join("settings.json")) {
             Ok(value) => Ok(serde_json::from_slice(&value)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::initial()),
             Err(e) => Err(e),
@@ -205,7 +239,7 @@ pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
         (31, "The private runner picked up Relay Agent 1.8.1."),
         (
             30,
-            "SignTool is signing. Windows may now request the smart-card PIN.",
+            "Local signing step started. The worker checks the request and shows you the file list before using the key.",
         ),
         (
             29,
@@ -232,6 +266,61 @@ pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migrates_settings_and_history_without_overwriting_new_preferences() {
+        let base = std::env::temp_dir().join(format!(
+            "signbouncer-migration-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let old = base.join("SigningApp");
+        let new = base.join("SignBouncer");
+        let existing = Config {
+            worker_checkout: r"C:\Work\signer".into(),
+            worker_name: "WORKSTATION".into(),
+        };
+        let updated = Config {
+            worker_name: "NEW-HOST".into(),
+            ..existing.clone()
+        };
+        fs::create_dir_all(old.join("logs")).unwrap();
+        fs::create_dir_all(old.join("previews")).unwrap();
+        fs::write(
+            old.join("settings.json"),
+            serde_json::to_vec(&existing).unwrap(),
+        )
+        .unwrap();
+        fs::write(old.join("logs/2025-05-01.log"), b"previous").unwrap();
+        assert_eq!(Config::load_from(&new).unwrap(), existing);
+        assert!(old.join("previews").is_dir() && !new.join("previews").exists());
+        assert_eq!(
+            fs::read(new.join("logs/2025-05-01.log")).unwrap(),
+            b"previous"
+        );
+        fs::create_dir_all(old.join("logs")).unwrap();
+        fs::write(
+            old.join("settings.json"),
+            serde_json::to_vec(&existing).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            new.join("settings.json"),
+            serde_json::to_vec(&updated).unwrap(),
+        )
+        .unwrap();
+        fs::write(old.join("logs/2025-05-01.log"), b"other copy").unwrap();
+        assert_eq!(Config::load_from(&new).unwrap(), updated);
+        assert_eq!(
+            fs::read(new.join("logs/SigningApp/2025-05-01.log")).unwrap(),
+            b"other copy"
+        );
+        assert_eq!(
+            fs::read(new.join("logs/2025-05-01.log")).unwrap(),
+            b"previous"
+        );
+        assert_eq!(Config::load_from(&new).unwrap(), updated);
+        fs::remove_dir_all(base).unwrap();
+    }
     #[test]
     fn missing_queue_time_and_build_age() {
         let now = Utc::now();
