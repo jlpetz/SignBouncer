@@ -150,10 +150,11 @@ impl Console {
             self.queue_retention = None;
             self.queue_policy_generation = self.history.policy_generation();
         }
-        self.progress = item
-            .as_ref()
-            .filter(|_| mode == Mode::Sign)
-            .map(|r| progress::State::new(r, Utc::now()));
+        self.progress = item.as_ref().filter(|_| mode == Mode::Sign).map(|r| {
+            let mut state = progress::State::new(r, Utc::now());
+            state.approved = self.history.approval_at(&r.identity());
+            state
+        });
         self.progress_timer = self
             .progress
             .as_ref()

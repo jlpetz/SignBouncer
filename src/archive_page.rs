@@ -108,6 +108,10 @@ impl History {
         self.policy_generation
     }
 
+    pub fn approval_at(&self, id: &Identity) -> Option<DateTime<Utc>> {
+        self.data.approval_at(id)
+    }
+
     pub fn set_legacy_coordinator(&mut self, _config: &Config) {
         self.policy = Policy::Legacy;
     }
@@ -224,7 +228,7 @@ impl History {
         }
         let approval = update
             .approved_at
-            .filter(|_| !self.data.observed_approval(&id))
+            .filter(|_| self.approval_at(&id).is_none())
             .map(|at| Approval {
                 repository: update.repository.clone(),
                 run_id: update.run_id,

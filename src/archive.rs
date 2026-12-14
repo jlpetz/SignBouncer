@@ -176,13 +176,19 @@ impl Approval {
 }
 
 impl Archive {
-    pub fn observed_approval(&self, id: &Identity) -> bool {
-        self.approvals.iter().any(|a| {
-            a.repository.eq_ignore_ascii_case(&id.0) && a.run_id == id.1 && a.attempt == id.2
-        }) || self
-            .entries
+    pub fn approval_at(&self, id: &Identity) -> Option<DateTime<Utc>> {
+        self.approvals
             .iter()
-            .any(|e| e.identity() == *id && e.approved_at.is_some())
+            .find(|a| {
+                a.repository.eq_ignore_ascii_case(&id.0) && a.run_id == id.1 && a.attempt == id.2
+            })
+            .map(|a| a.approved_at)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|e| e.identity() == *id)?
+                    .approved_at
+            })
     }
 
     pub fn load() -> io::Result<Self> {
@@ -628,7 +634,15 @@ mod tests {
         let arrived = |observations: &[Entry], approval| {
             Archive::transaction(&tmp.0, observations, None, approval, at(4)).unwrap()
         };
-        assert!(arrived(&[], Some(start.clone())).1.is_empty());
+        let identity = Identity(start.repository.clone(), 5, 2);
+        let (pending, trace) = arrived(&[], Some(start.clone()));
+        assert!(trace.is_empty());
+        assert_eq!(pending.approval_at(&identity), Some(approved));
+        assert!(
+            pending
+                .approval_at(&Identity(start.repository.clone(), 5, 1))
+                .is_none()
+        );
         let mut second_round = start;
         second_round.approved_at += Duration::seconds(180);
         assert!(arrived(&[], Some(second_round)).1.is_empty());
@@ -643,6 +657,7 @@ mod tests {
         assert_eq!(trace[0].approved_at, Some(approved));
         assert_eq!(trace[0].updated_at, success.finished_at.unwrap());
         assert!(saved.approvals.is_empty());
+        assert_eq!(saved.approval_at(&identity), Some(approved));
         assert!(arrived(std::slice::from_ref(&success), None).1.is_empty());
         assert_eq!(arrived(&[], None).0, saved);
     }
