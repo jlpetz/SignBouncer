@@ -4,7 +4,7 @@
 
 A Windows 11 desktop app for signing GitHub releases with a YubiKey. Open **Waiting**, review the build and its changes, select one or more releases, then approve. When a signing request is ready on your PC, the worker shows which files will use the key. The application repository keeps its executables and receives a small signature file for each one.
 
-![SignBouncer Waiting queue with two projects, separate waiting and submission times, and build links](docs/screenshots/waiting.png)
+![Waiting filtered to two Orbit releases, with separate waiting and submission times and links to each build](docs/screenshots/waiting.png)
 
 ## Get the app
 
@@ -15,7 +15,7 @@ winget install --id Microsoft.WindowsAppRuntime.2 --exact --architecture x64 --s
 winget install --id Microsoft.VCRedist.2015+.x64 --exact --source winget
 ```
 
-Versioned releases provide a signed installer, a portable ZIP and SHA-256 checksums. Before the first hardware-signed release, the **Build and test** workflow provides an explicitly unsigned preview. Download its artifact, extract the inner ZIP, and keep the `tools` folder beside `signbouncer.exe`. [Releases](../../releases) · [Windows preview builds](../../actions/workflows/ci.yml)
+Download the signed installer or portable ZIP from the latest release. Each release includes SHA-256 checksums. The **Build and test** workflow also publishes unsigned previews for testing. [Latest signed release](../../releases/latest) · [Windows preview builds](../../actions/workflows/ci.yml)
 
 To explore the real interface with sample data, open PowerShell in the extracted directory.
 
@@ -23,15 +23,23 @@ To explore the real interface with sample data, open PowerShell in the extracted
 .\signbouncer.exe --demo
 ```
 
+The app screenshots use this local demo. Its example update to v0.2.2 illustrates what a newer release looks like.
+
 ## Connect a worker
 
 Open **Setup**. A new signing team starts with **Create or reuse a private coordinator**. If yours is already set up, choose **Register this worker**, select the trusted local checkout and keep the suggested computer name or enter your own. Setup also lets you add a public release project, configure its GitHub environment, supply the GitHub App PEM on the PC where you keep it, and start a rehearsal. [Illustrated setup guide](docs/setup.md#set-up-signing-in-the-app)
 
 ![SignBouncer Setup showing the private checkout path and editable worker name](docs/screenshots/setup.png)
 
+**App updates.** The running version appears at the bottom left, below the worker and connection status. SignBouncer checks GitHub’s latest stable release at startup and every 24 hours. Use **Setup → Register this worker → Check for app updates** to check immediately. If a newer release is available, the title bar shows its version and the sidebar opens its GitHub release page. Download and install the signed update from that page.
+
+**Worker script updates.** When the checkout on this PC is behind private `main`, choose **Review worker updates** on Waiting. In **Setup → Worker script updates**, **Review changes** opens the specific commits and **Update worker scripts** fast-forwards the local checkout. The same screen can propose a draft private pull request for updates to the public template bundled with the app. [Update instructions and team-owned files](docs/setup.md#update-the-app-and-worker-scripts)
+
 **Waiting** reads the release workflows in your coordinator’s project list. Open **Build** for the exact GitHub run or **Changes** to inspect its source changes. The worker processes selected releases in sequence. With an updated coordinator, a retained build whose signing authorization failed also appears here. Choose **Project setup** to repair its credentials, then **Retry failed job**. GitHub opens a fresh approval for that build.
 
 On **Waiting** and **Archive**, type or paste a release title, GitHub run ID, or commit SHA into the filter. Each tab remembers its own filter while the app is open. **Clear filter** restores the full list. Filtering Waiting deselects hidden requests before you approve or reject. Archive searches across every retained page.
+
+![A failed demo request found by its run ID, with Project setup, Retry failed job and Dismiss from Waiting actions](docs/screenshots/failed-request.png)
 
 During signing, the release stays on **Waiting** with its round, filenames, numbered **Current** and **Next** milestones and elapsed time. **Your action needed** appears when the signing PC presents the file confirmation. Other selected releases show **Up next**. Use **Dismiss from Waiting** on a failed attempt to clear it for the signing team. Its original outcome remains in Archive. [Timing and retention](docs/setup.md#find-an-earlier-signing-attempt)
 

@@ -39,16 +39,21 @@ impl Mode {
 
 // The child waits for a JSON line until it has joined our Windows job. This also preserves
 // literal Unicode paths and avoids evaluating any repository name, file path or operator input.
-const START: &str = concat!(
-    r#"
+const START: &str = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 if ($PSVersionTable.PSVersion -lt [version]'7.6') { throw 'Install PowerShell 7.6 or later.' }
-$line = [Console]::ReadLine()
-if (!$line) { exit 1 }
-$p = ConvertFrom-Json -InputObject $line -AsHashtable -DateKind String
-"#,
+$body = [Console]::ReadLine() | ConvertFrom-Json
+$parameters = [Console]::ReadLine() | ConvertFrom-Json -AsHashtable -DateKind String
+& ([scriptblock]::Create($body)) @parameters
+if (!$?) { exit 1 }
+"#;
+// Only the compiled-in worker source goes in the first JSON line. Operator and GitHub data travel as separate parameters.
+const WORKER: &str = concat!(
+    "param($p)\n",
+    include_str!("../tools/WorkerCompatibility.ps1"),
+    "\n",
     include_str!("../tools/SigningArchive.ps1"),
     r#"
 & {
@@ -203,7 +208,7 @@ pub fn run_archive(
 }
 
 fn run_command(
-    args: Value,
+    mut args: Value,
     require_status: bool,
     archive: bool,
     job: &Job,
@@ -236,7 +241,9 @@ fn run_command(
             return Err("Stopped before sending the request.".into());
         }
         let mut stdin = child.stdin.take().ok_or("Missing worker input pipe.")?;
-        writeln!(stdin, "{args}").map_err(|e| e.to_string())?;
+        args["AppVersion"] = env!("CARGO_PKG_VERSION").into();
+        writeln!(stdin, "{}", json!(WORKER)).map_err(|e| e.to_string())?;
+        writeln!(stdin, "{}", json!({"p":args})).map_err(|e| e.to_string())?;
         drop(stdin);
         let out = child.stdout.take().ok_or("Missing worker output pipe.")?;
         let err = child.stderr.take().ok_or("Missing worker error pipe.")?;

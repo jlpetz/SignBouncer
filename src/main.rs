@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod app_update;
 mod archive;
 mod archive_page;
 mod backend;
@@ -33,6 +34,10 @@ struct Options {
 }
 #[derive(Clone)]
 enum Msg {
+    CheckAppUpdate,
+    AppUpdateResult(app_update::Status),
+    OpenAppRelease,
+    OpenCompatibleReleases,
     Refresh,
     Archive(archive_page::Message),
     Onboarding(onboarding::Message),
@@ -60,6 +65,8 @@ enum Msg {
 }
 
 struct Console {
+    app_update: app_update::Status,
+    app_update_timer: Option<ComponentTimer>,
     history: archive_page::History,
     onboarding: onboarding::State,
     demo: bool,
@@ -67,6 +74,8 @@ struct Console {
     config: Config,
     draft: Config,
     connected: bool,
+    compatibility_error: Option<String>,
+    required_app_version: Option<String>,
     account: String,
     status: String,
     notice: String,
@@ -112,6 +121,9 @@ fn selected_for_review<'a>(
 }
 
 impl Console {
+    fn signing_enabled(&self) -> bool {
+        self.connected && self.compatibility_error.is_none()
+    }
     fn retain_visible_selection(&mut self) {
         if !self.selected.is_empty() {
             self.selected =
@@ -165,6 +177,15 @@ impl Console {
 
     fn start(&mut self, mode: Mode, item: Option<Release>, cx: &ComponentContext<Self>) {
         if self.active.is_some() || self.onboarding.busy() {
+            return;
+        }
+        if matches!(
+            mode,
+            Mode::Sign | Mode::Reject | Mode::Retry | Mode::Dismiss
+        ) && !self.signing_enabled()
+        {
+            self.batch.clear();
+            self.schedule(cx);
             return;
         }
         self.timer = None;
@@ -278,6 +299,11 @@ impl Console {
         let Some((mode, item)) = self.active.take() else {
             return;
         };
+        if matches!(mode, Mode::Status | Mode::Queue)
+            && onboarding::updates::after_poll(self, result.is_ok() && !self.stopped, cx)
+        {
+            return;
+        }
         if matches!(
             mode,
             Mode::Sign | Mode::Reject | Mode::Retry | Mode::Dismiss
@@ -306,12 +332,16 @@ impl Console {
         } else {
             match mode {
                 Mode::Status => {
-                    if self.connected {
+                    if self.connected && self.compatibility_error.is_some() {
+                        self.releases.clear();
+                        self.status = "Signing paused for a compatibility update".into();
+                    } else if self.connected {
                         self.incoming.clear();
                         self.start(Mode::Queue, None, cx);
                         return;
+                    } else {
+                        self.status = "Disconnected".into();
                     }
-                    self.status = "Disconnected".into();
                 }
                 Mode::Queue => {
                     if !self.demo
@@ -395,6 +425,8 @@ impl Component for Console {
             (vec![], vec![])
         };
         let mut console = Self {
+            app_update: app_update::Status::Checking,
+            app_update_timer: None,
             history: archive_page::History::new(input.demo),
             onboarding: onboarding::State::from_checkout(&config.worker_checkout),
             demo: input.demo,
@@ -402,6 +434,8 @@ impl Component for Console {
             draft: config.clone(),
             config,
             connected: input.demo,
+            compatibility_error: None,
+            required_app_version: None,
             account: if input.demo {
                 "release-operator".into()
             } else {
@@ -433,8 +467,22 @@ impl Component for Console {
             trace_filter: None,
             trace_scroll: ElementRef::new(),
         };
+        if input.demo {
+            console.app_update = app_update::Status::Available("0.2.2".into());
+        } else {
+            cx.spawn_background(|_| Msg::AppUpdateResult(app_update::check()));
+        }
         if let Some(e) = error {
             console.issue(e);
+        }
+        if input.demo {
+            let revision = onboarding::updates::Revisions::new(
+                &console.config.worker_checkout,
+                "northstar-labs/signing".into(),
+                "a".repeat(40),
+                "b".repeat(40),
+            );
+            onboarding::updates::set_revisions(&mut console, revision, cx);
         }
         if !input.demo {
             console.history.schedule_prune(cx);
@@ -447,11 +495,40 @@ impl Component for Console {
 
     fn update(&mut self, msg: Msg, cx: &ComponentContext<Self>) {
         match msg {
+            Msg::CheckAppUpdate => {
+                if !self.demo && self.app_update != app_update::Status::Checking {
+                    self.app_update_timer = None;
+                    self.app_update = app_update::Status::Checking;
+                    cx.spawn_background(|_| Msg::AppUpdateResult(app_update::check()));
+                }
+            }
+            Msg::AppUpdateResult(result) => {
+                self.app_update = result;
+                self.app_update_timer =
+                    Some(cx.set_timeout(Duration::from_hours(24), Msg::CheckAppUpdate));
+            }
+            Msg::OpenAppRelease => {
+                if let Some(url) = self.app_update.release_url() {
+                    if self.demo {
+                        self.notice = format!("Demo release link · {url}");
+                    } else if let Err(e) = backend::open_url(&url) {
+                        self.issue(e);
+                    }
+                }
+            }
+            Msg::OpenCompatibleReleases => {
+                if self.compatibility_error.is_some()
+                    && !self.demo
+                    && let Err(e) = backend::open_url(app_update::RELEASES)
+                {
+                    self.issue(e);
+                }
+            }
             Msg::Archive(message) => archive_page::update(self, message, cx),
             Msg::Onboarding(action) => onboarding::update(self, action, cx),
             Msg::Page(page) => {
                 self.page = page;
-                if page == Page::Archive {
+                if page == Page::Archive && !self.onboarding.updates.mutating() {
                     self.history.sync(&self.config, self.demo, false, cx);
                 }
             }
@@ -470,7 +547,9 @@ impl Component for Console {
                 }
             }
             Msg::Refresh if self.page == Page::Archive => {
-                self.history.sync(&self.config, self.demo, true, cx);
+                if !self.onboarding.updates.mutating() {
+                    self.history.sync(&self.config, self.demo, true, cx);
+                }
             }
             Msg::Refresh | Msg::Tick => self.refresh(cx),
             Msg::Listening => {
@@ -510,6 +589,9 @@ impl Component for Console {
                 }
                 if self.config.worker_checkout != self.draft.worker_checkout {
                     self.history.reset_coordinator();
+                    onboarding::updates::set_revisions(self, None, cx);
+                    self.compatibility_error = None;
+                    self.required_app_version = None;
                 }
                 self.config = self.draft.clone();
                 self.history.stop();
@@ -532,7 +614,7 @@ impl Component for Console {
                 }
             }
             Msg::Choose(id, on) => {
-                if self.active.is_none() && self.review.is_none() {
+                if self.signing_enabled() && self.active.is_none() && self.review.is_none() {
                     if on {
                         let filter = crate::release_filter::Filter::new(&self.waiting_filter);
                         if self.releases.iter().any(|r| {
@@ -546,7 +628,7 @@ impl Component for Console {
                 }
             }
             Msg::Review(mode) => {
-                if !self.connected
+                if !self.signing_enabled()
                     || self.active.is_some()
                     || self.review.is_some()
                     || self.onboarding.busy()
@@ -564,7 +646,7 @@ impl Component for Console {
             }
             Msg::Retry(ref id) | Msg::Dismiss(ref id) => {
                 let dismiss = matches!(msg, Msg::Dismiss(_));
-                if self.connected
+                if self.signing_enabled()
                     && self.active.is_none()
                     && self.review.is_none()
                     && !self.onboarding.busy()
@@ -588,7 +670,9 @@ impl Component for Console {
                 self.schedule(cx);
             }
             Msg::Confirm => {
-                if let Some((mode, items)) = self.review.take() {
+                if let Some((mode, items)) = self.review.take()
+                    && self.signing_enabled()
+                {
                     self.batch = items.into();
                     if let Some(r) = self.batch.pop_front() {
                         self.notice.clear();
@@ -732,6 +816,11 @@ impl Component for Console {
                     account,
                     worker,
                     message,
+                    coordinator,
+                    checkout_head,
+                    coordinator_head,
+                    compatibility_error,
+                    required_app_version,
                 },
             ) => {
                 let account = account.unwrap_or_default();
@@ -750,6 +839,27 @@ impl Component for Console {
                 }
                 self.connected = connected;
                 self.account = account;
+                if connected && matches!(self.active, Some((Mode::Status, _))) {
+                    self.compatibility_error = compatibility_error;
+                    self.required_app_version = required_app_version;
+                    if self.compatibility_error.is_some() {
+                        self.review = None;
+                        self.selected.clear();
+                        self.batch.clear();
+                    }
+                    let revisions = coordinator
+                        .zip(checkout_head)
+                        .zip(coordinator_head)
+                        .and_then(|((repo, local), main)| {
+                            onboarding::updates::Revisions::new(
+                                &self.config.worker_checkout,
+                                repo,
+                                local,
+                                main,
+                            )
+                        });
+                    onboarding::updates::set_revisions(self, revisions, cx);
+                }
                 if !connected {
                     self.notice = message;
                 }

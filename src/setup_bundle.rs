@@ -52,6 +52,10 @@ mod tests {
             "tools/SetupGitHub.ps1",
             "tools/Configure-Source.ps1",
             "tools/Initialize-Signer.ps1",
+            "tools/WorkerTemplate.ps1",
+            "tools/worker-template-history.json",
+            "tools/WorkerCompatibility.ps1",
+            "template/signer/signbouncer-worker.json",
             "template/signer/.github/workflows/sign.yml",
             "template/signer/SigningConfirmation.ps1",
             "template/signer/signing-policy.json",
@@ -62,7 +66,9 @@ mod tests {
             let permitted = name.ends_with(".ps1")
                 || matches!(
                     *name,
-                    "template/signer/.github/workflows/sign.yml"
+                    "tools/worker-template-history.json"
+                        | "template/signer/signbouncer-worker.json"
+                        | "template/signer/.github/workflows/sign.yml"
                         | "template/signer/README.md"
                         | "template/signer/signing-projects.json"
                         | "template/signer/signing-policy.json"

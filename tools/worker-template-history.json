@@ -1,0 +1,37 @@
+{
+  "v0.1.0": {
+    ".github/workflows/sign.yml": "ee95d37ccb9ea394a197056468e91edd4d2e9b2a",
+    "AuthenticodeRequest.ps1": "c12143a545ac16ba03f91912d4bc3d0d2a97dbfa",
+    "Invoke-SigningBatch.ps1": "774a4cf761c2a3281671be56498b82d54253f256",
+    "Receive-SigningInput.ps1": "f74f0d7fc3935313564af21b63fc1b8d9db5dd7d",
+    "Sign-Files.ps1": "fb330b88a17e14ed9b882497c37b16db3a70031a",
+    "SigningConfirmation.ps1": "8a9bfa2c03993127b38f5d868d87be08e8c14d15",
+    "SigningDigests.ps1": "71d9fe6107ddff2d462513676b60e07ee3c572ab",
+    "SigningHost.ps1": "569a1730339bc9c8cb98bd05f2b3e736343c6eab",
+    "SigningProjects.ps1": "95ee548554686d4caad907ed58e1d58a6d03b220",
+    "SigningQueue.ps1": "e4c182eaaf52e8abcd4652bac30c073e3b083c3f",
+    "SigningTools.ps1": "24ee4bb53ef4f50cfd4bb2b05fc12d094af87d18",
+    "SigningWorker.ps1": "47db0d69ea66231288be733efd2b18aed4b47762",
+    "Source-Request.ps1": "2afa1de087a2c034dda7953dd21186bf18b50127",
+    "SourceTokenExpiry.ps1": "695f2506e9b5b06fb0730c3568ffd50c8a5e11b1",
+    "WaitingConsole.ps1": "9ca7715f797e95a23a78eb83fc460ad07c5b4f56"
+  },
+  "v0.2.0": {
+    ".github/workflows/sign.yml": "ee95d37ccb9ea394a197056468e91edd4d2e9b2a",
+    "AuthenticodeRequest.ps1": "c12143a545ac16ba03f91912d4bc3d0d2a97dbfa",
+    "Invoke-SigningBatch.ps1": "774a4cf761c2a3281671be56498b82d54253f256",
+    "Receive-SigningInput.ps1": "f74f0d7fc3935313564af21b63fc1b8d9db5dd7d",
+    "Sign-Files.ps1": "fb330b88a17e14ed9b882497c37b16db3a70031a",
+    "SigningConfirmation.ps1": "9b888f99a80f68de296bee20059fe36fb1b75a94",
+    "SigningDigests.ps1": "71d9fe6107ddff2d462513676b60e07ee3c572ab",
+    "SigningHost.ps1": "569a1730339bc9c8cb98bd05f2b3e736343c6eab",
+    "SigningProgress.ps1": "bbb3026d1fa2e69ad1c5c6419fd3085420415f30",
+    "SigningProjects.ps1": "95ee548554686d4caad907ed58e1d58a6d03b220",
+    "SigningQueue.ps1": "25aa4e92b103244fd8830d55f6338382c1d27b2f",
+    "SigningTools.ps1": "24ee4bb53ef4f50cfd4bb2b05fc12d094af87d18",
+    "SigningWorker.ps1": "8bfc6c79522df2ac7fa639922dc861a52acd4f75",
+    "Source-Request.ps1": "2afa1de087a2c034dda7953dd21186bf18b50127",
+    "SourceTokenExpiry.ps1": "695f2506e9b5b06fb0730c3568ffd50c8a5e11b1",
+    "WaitingConsole.ps1": "7c319f30caad2df80bb5255b021b7b3d60901067"
+  }
+}

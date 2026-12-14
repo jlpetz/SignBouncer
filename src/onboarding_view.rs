@@ -79,7 +79,7 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>, worker: View) -> View
         .automation_id("setup-task")
         .items_source(TASKS.iter().map(|(_, label)| *label))
         .selected_index(TASKS.iter().position(|(task, _)| *task == f.task))
-        .is_enabled(!f.busy)
+        .is_enabled(!f.busy())
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .on_selection_changed(
             cx.callback(|i: Option<usize>| Msg::Onboarding(Message::Task(i.unwrap_or(usize::MAX)))),
@@ -105,6 +105,8 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>, worker: View) -> View
         );
     } else if f.task == Task::Archive {
         panels.push(crate::archive_page::settings(s, cx));
+    } else if f.task == Task::Updates {
+        panels.push(worker_updates(s, cx));
     } else if f.task == Task::Worker {
         if s.draft.worker_checkout.trim().is_empty() {
             panels.push(card(StackPanel::new().spacing(8.).children((
@@ -115,6 +117,16 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>, worker: View) -> View
             ))).into());
         }
         panels.push(worker);
+        if !s.config.worker_checkout.is_empty() {
+            panels.push(
+                command(
+                    "Worker script updates",
+                    Message::Updates(updates::Message::Open),
+                    cx,
+                )
+                .into(),
+            );
+        }
         panels.push(card(StackPanel::new().spacing(8.).children((
             bold("Before connecting", 17.),
             instructions("Use PowerShell 7.6+, Git and GitHub CLI on Windows 11. The signing worker also needs the Windows SDK SignTool, smart-card minidriver and your hardware key. Sign in to GitHub once on this PC."),
@@ -135,6 +147,102 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>, worker: View) -> View
         );
     }
     StackPanel::new().spacing(12.).children(panels).into()
+}
+
+fn worker_updates(s: &Console, cx: &ViewContext<Console>) -> View {
+    use updates::{Message as Update, Operation, TemplateStatus};
+    let state = &s.onboarding.updates;
+    let mut fields: Vec<View> = vec![bold("Worker script updates", 20.).into()];
+    let Some(rev) = &state.revisions else {
+        fields.push(instructions(if s.config.worker_checkout.is_empty() {
+            "Register a worker checkout to check its scripts."
+        } else {
+            "Refresh the worker connection to check its local and private main revisions."
+        }));
+        return card(StackPanel::new().spacing(8.).children(fields)).into();
+    };
+    fields.push(instructions(&rev.repo));
+    fields.push(code(&format!("This PC     {}", rev.local)));
+    fields.push(code(&format!("Private main     {}", rev.main)));
+    let online = s.connected && !s.onboarding.busy && s.review.is_none();
+    let can_change = online
+        && s.compatibility_error.is_none()
+        && matches!(
+            s.active,
+            None | Some((
+                crate::backend::Mode::Status | crate::backend::Mode::Queue,
+                _
+            ))
+        );
+    if let Some(reason) = &s.compatibility_error {
+        fields.push(instructions(reason));
+    }
+    if state.differs() {
+        fields.push(instructions("Private main has newer worker scripts. Updating fast-forwards this PC’s clean checkout to the reviewed revision."));
+        fields.push(
+            horizontal()
+                .children((
+                    command("Review changes", Message::Updates(Update::Review), cx)
+                        .style(ButtonStyle::TextLink),
+                    command(
+                        "Update worker scripts",
+                        Message::Updates(Update::Run(Operation::Update)),
+                        cx,
+                    )
+                    .is_enabled(can_change && state.can_run(Operation::Update)),
+                ))
+                .into(),
+        );
+    } else {
+        fields.push(instructions(
+            "The local checkout matches the last checked private main revision.",
+        ));
+    }
+    if !s.connected {
+        fields.push(instructions(
+            "Offline. Reconnect to check or update the worker.",
+        ));
+    }
+    fields.push(bold("Public coordinator template", 17.).into());
+    fields.push(instructions("Compare the worker scripts bundled with this app to this checkout. Once it matches private main, you can propose template changes in a private pull request."));
+    if !state.template_message.is_empty() {
+        fields.push(instructions(&state.template_message));
+    }
+    fields.push(
+        command(
+            "Check template",
+            Message::Updates(Update::Run(Operation::Check)),
+            cx,
+        )
+        .is_enabled(online && state.can_run(Operation::Check))
+        .into(),
+    );
+    if state.template == Some(TemplateStatus::Available) {
+        fields.push(
+            command(
+                "Propose template update",
+                Message::Updates(Update::Run(Operation::Propose)),
+                cx,
+            )
+            .is_enabled(can_change && state.can_run(Operation::Propose))
+            .into(),
+        );
+    }
+    if !state.outcome.is_empty() {
+        fields.push(instructions(&state.outcome));
+    }
+    if state.pull_request.is_some() {
+        fields.push(
+            command(
+                "Open private pull request",
+                Message::Updates(Update::PullRequest),
+                cx,
+            )
+            .style(ButtonStyle::TextLink)
+            .into(),
+        );
+    }
+    card(StackPanel::new().spacing(8.).children(fields)).into()
 }
 
 fn project_task(s: &Console, cx: &ViewContext<Console>) -> View {
@@ -158,7 +266,7 @@ fn project_task(s: &Console, cx: &ViewContext<Console>) -> View {
         Task::Workflow => {
             "Add the signing stages to the source repository’s release workflow, including its build and installer packaging commands. Merge the reviewed workflow before starting a rehearsal."
         }
-        Task::Worker | Task::Archive => unreachable!(),
+        Task::Worker | Task::Updates | Task::Archive => unreachable!(),
     };
     let mut rows = vec![instructions(intro)];
     if f.task != Task::Reader {
@@ -337,7 +445,7 @@ fn project_task(s: &Console, cx: &ViewContext<Console>) -> View {
                     .into(),
             );
         }
-        Task::Worker | Task::Archive => unreachable!(),
+        Task::Worker | Task::Updates | Task::Archive => unreachable!(),
     }
     rows.push(link(
         "Setup guide and owner permissions",

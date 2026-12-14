@@ -3,6 +3,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Status','Queue','Sign','Reject','Retry','Dismiss','Retention','Setup','Archive')][string]$Mode,
     [Parameter(Mandatory)][string]$WorkerCheckout,
+    [string]$AppVersion,
     [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z')][string]$WorkerName = [Environment]::MachineName,
     [string]$Repository,
     [long]$RunId,
@@ -68,15 +69,44 @@ function Get-TrustedCheckout {
     if ($LASTEXITCODE -or $changes) { throw 'The local worker scripts or policy have pending edits. Review them on private main, then refresh this checkout.' }
     $head = & git -C $checkout rev-parse HEAD 2>$null
     if ($LASTEXITCODE -or $head -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Could not identify the private worker revision.' }
-    $ancestry = Read-GitHub "repos/$coordinator/compare/${head}...main?per_page=1"
-    if ($ancestry.status -cnotin 'identical','ahead' -or $ancestry.merge_base_commit.sha -cne $head) { throw 'The private worker revision must be on the coordinator main branch.' }
-    # PowerShell parameter discovery may execute dynamicparam. Inspect only the tracked, verified worker.
-    $script:workerParameters = (Get-Command (Join-Path $checkout 'SigningWorker.ps1')).Parameters
-    if ($workerParameters.ContainsKey('ProgressSink') -and 'SigningProgress.ps1' -cnotin $files) {
-        throw 'The private worker is missing its tracked signing progress helper.'
-    }
+    # Use main as the comparison base so the same response identifies its exact tip even if this checkout is several commits behind.
+    $ancestry = Read-GitHub "repos/$coordinator/compare/main...${head}?per_page=1"
+    if ($ancestry.status -cnotin 'identical','behind' -or $ancestry.merge_base_commit.sha -cne $head -or
+        $ancestry.base_commit.sha -cnotmatch '\A[a-f0-9]{40}\z') { throw 'The private worker revision must be on the coordinator main branch.' }
+    $script:checkoutHead = $head
+    $script:coordinatorHead = $ancestry.base_commit.sha
+    $script:coordinatorName = $repoInfo.full_name
     if ($Mode -ceq 'Archive') { $script:archivePolicyRevision = $head }
     return $checkout
+}
+
+function Read-WorkerMainMarker {
+    # The tree is addressed by the same immutable commit shown in Setup. A missing entry is legacy;
+    # an API failure, unexpected object mode or unreadable blob cannot establish compatibility.
+    $rootTree = Read-GitHub "repos/$coordinatorName/git/trees/$coordinatorHead"
+    if ($rootTree.truncated -ne $false -or $rootTree.tree -isnot [array]) { throw 'Could not verify the private main compatibility declaration.' }
+    $entry = @($rootTree.tree | Where-Object path -IEQ 'signbouncer-worker.json')
+    if (!$entry.Count) { return }
+    if ($entry.Count -ne 1 -or $entry[0].path -cne 'signbouncer-worker.json' -or $entry[0].type -cne 'blob' -or $entry[0].mode -cne '100644' -or
+        $entry[0].size -lt 2 -or $entry[0].size -gt 4096 -or $entry[0].sha -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid private main worker compatibility declaration.' }
+    $blob = Read-GitHub "repos/$coordinatorName/git/blobs/$($entry[0].sha)"
+    if ($blob.encoding -cne 'base64' -or $blob.sha -cne $entry[0].sha -or !$blob.content) { throw 'Could not verify the worker declaration on private main.' }
+    Read-WorkerMarker ([Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($blob.content)))
+}
+
+function Test-CurrentWorkerCompatibility([string]$Checkout) {
+    try {
+        $local = Get-WorkerMarkerAtCommit $Checkout $checkoutHead
+        $check = Get-WorkerCompatibility $local $AppVersion
+        if (!$check.Compatible -or $checkoutHead -ceq $coordinatorHead) { return $check }
+        $target = Read-WorkerMainMarker
+        $check = Get-WorkerCompatibility $target $AppVersion
+        if ($check.Compatible -and $null -ne $local -and ($null -eq $target -or
+            [version]$target.templateVersion -lt [version]$local.templateVersion -or [version]$target.minimumAppVersion -lt [version]$local.minimumAppVersion)) {
+            throw 'Private main removed or lowered the worker compatibility declaration. Review the change with the coordinator administrator.'
+        }
+        return $check
+    } catch { return @{ Compatible=$false; Reason=$_.Exception.Message; RequiredAppVersion=$null } }
 }
 function Get-ReviewLink($Item) {
     $source = $Item.Repository
@@ -93,7 +123,26 @@ function Get-ReviewLink($Item) {
 
 $account = ''
 try {
+    if (!(Get-Command Get-WorkerCompatibility -CommandType Function -ErrorAction SilentlyContinue)) { . "$PSScriptRoot/WorkerCompatibility.ps1" }
+    if (!$PSBoundParameters.ContainsKey('AppVersion')) {
+        $AppVersion = (Get-Content -LiteralPath "$PSScriptRoot/../template/signer/signbouncer-worker.json" -Raw | ConvertFrom-Json).templateVersion
+    }
     $checkout = Get-TrustedCheckout
+    $compatibility = Test-CurrentWorkerCompatibility $checkout
+    if (!$compatibility.Compatible) {
+        if ($Mode -ceq 'Status') {
+            Send-Record @{ type='status'; connected=$true; account=(Read-GitHub 'user').login; worker=$WorkerName; message='Connected to the private coordinator.'
+                coordinator=$coordinatorName; checkoutHead=$checkoutHead; coordinatorHead=$coordinatorHead
+                compatibilityError=$compatibility.Reason; requiredAppVersion=$compatibility.RequiredAppVersion }
+            return
+        }
+        throw $compatibility.Reason
+    }
+    # Parameter discovery can execute dynamicparam. Check compatibility before loading any checkout code.
+    $workerParameters = (Get-Command (Join-Path $checkout 'SigningWorker.ps1')).Parameters
+    if ($workerParameters.ContainsKey('ProgressSink') -and !(Test-Path -LiteralPath (Join-Path $checkout 'SigningProgress.ps1') -PathType Leaf)) {
+        throw 'The private worker is missing its tracked signing progress helper.'
+    }
     . (Join-Path $checkout 'SigningHost.ps1')
     $settings = Get-SigningHost
     if ($Mode -eq 'Status') {
@@ -106,7 +155,8 @@ try {
                 $registration.agentName -ine $WorkerName) { throw 'The local runner registration belongs to a different repository or worker name. Check Settings.' }
             $message = "Connected to $($settings.Coordinator). Worker registered. The hardware listener starts when you approve a release."
         }
-        Send-Record @{ type = 'status'; connected = $true; account = $account; worker = $WorkerName; message = $message }
+        Send-Record @{ type = 'status'; connected = $true; account = $account; worker = $WorkerName; message = $message
+            coordinator = $coordinatorName; checkoutHead = $checkoutHead; coordinatorHead = $coordinatorHead }
         return
     }
     if ($Mode -in 'Queue','Retry','Dismiss','Retention','Archive') {
@@ -165,6 +215,7 @@ try {
         return
     }
     $arguments = @{ WorkerName = $WorkerName; EventSink = { param($message,$at) Send-Trace $message $at } }
+    if ($workerParameters.ContainsKey('ClientVersion')) { $arguments.ClientVersion = $AppVersion }
     if ($Mode -ceq 'Sign' -and $workerParameters.ContainsKey('ProgressSink')) {
         $arguments.ProgressSink = { param($record) Send-Record $record }
     }

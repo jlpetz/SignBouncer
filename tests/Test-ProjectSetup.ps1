@@ -3,6 +3,7 @@
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/..").Path
 . "$root/tools/ProjectSetup.ps1"
+$appVersion = Get-BundledWorkerVersion
 $fixture = [IO.Directory]::CreateTempSubdirectory('signbouncer-admin-test-')
 $nativeGit = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
 $realGit = ${function:Invoke-SetupGit}
@@ -16,6 +17,13 @@ function Run-TestGit([string[]]$Arguments) {
     if ($LASTEXITCODE) { throw "Fixture Git failed: $($Arguments -join ' ')" }
     return ($output -join [Environment]::NewLine).Trim()
 }
+# Keep local worker locking in the fixture even when verifying the existing Setup connect/allowlist paths.
+$hostReader = ${function:Get-SigningHost}
+function Get-SigningHost([string]$Path) {
+    $settings = & $hostReader $Path
+    $settings.Root = Join-Path $fixture.FullName ([IO.Path]::GetFileName($settings.Root))
+    $settings
+}
 function Invoke-SetupGit([string]$Directory, [string[]]$Arguments) {
     $copy = $Arguments.Clone()
     switch ($copy[0]) {
@@ -23,7 +31,7 @@ function Invoke-SetupGit([string]$Directory, [string[]]$Arguments) {
             if ($state.failPush) { throw 'Fixture push interrupted' }
             if ($copy[1] -eq '-u') { $copy = @('push',$bare,$copy[-1]) } else { throw 'Unexpected push' }
         }
-        'fetch' { $copy[1] = $bare }
+        'fetch' { $copy[[Array]::IndexOf($copy,'origin')] = $bare }
         'pull' { $copy = @('pull','--ff-only',$bare,'main') }
         'ls-remote' { $copy[-1] = $bare }
     }
@@ -39,8 +47,9 @@ function Invoke-GitHub([string[]]$Arguments, [string]$InputText, [switch]$AllowM
                 return
             }
             if ($Arguments[1] -ceq 'clone') {
-                $null = Run-TestGit @('clone',$bare,$Arguments[-1])
-                $null = Run-TestGit @('-C',$Arguments[-1],'remote','set-url','origin','https://github.com/owner/signer.git')
+                $cloneOptions = if ($Arguments.Length -gt 4) { $Arguments[5..($Arguments.Length - 1)] }
+                $null = Run-TestGit (@('clone') + @($cloneOptions | Where-Object { $_ }) + @($bare,$Arguments[3]))
+                $null = Run-TestGit @('-C',$Arguments[3],'remote','set-url','origin','https://github.com/owner/signer.git')
                 return
             }
         }
@@ -75,11 +84,21 @@ function Invoke-GitHub([string[]]$Arguments, [string]$InputText, [switch]$AllowM
 function Get-Resource([string]$Path, [switch]$AllowMissing) {
     switch -Regex ($Path) {
         '\Arepos/owner/signer\z' {
-            if ($state.repo) { return @{ full_name='owner/signer';private=$state.private;default_branch='main';permissions=@{admin=$true;push=$true} } }
+            if ($state.repo) { return @{ full_name='owner/signer';private=$state.private;default_branch='main';permissions=@{admin=!$state.readOnly;push=!$state.readOnly} } }
             if ($AllowMissing) { return }
             throw 'Fixture coordinator missing'
         }
         '\Arepos/source/(demo|next|other)\z' { return @{full_name=$Path.Substring(6);private=$false;default_branch='main';permissions=@{admin=$true;push=$true}} }
+        '\Arepos/owner/signer/git/ref/heads/main\z' {
+            return @{ref='refs/heads/main'; object=@{type='commit'; sha=(Run-TestGit @("--git-dir=$bare",'rev-parse','main'))}}
+        }
+        '\Arepos/owner/signer/compare/main\.\.\.([0-9a-f]{40})\?per_page=1\z' {
+            $head = $Matches[1]
+            $tip = Run-TestGit @("--git-dir=$bare",'rev-parse','main')
+            $base = & $nativeGit "--git-dir=$bare" merge-base $tip $head 2>$null
+            $status = if ($tip -ceq $head) { 'identical' } elseif ($base -ceq $head) { 'behind' } else { 'diverged' }
+            return @{status=$status; merge_base_commit=@{sha=$base}; base_commit=@{sha=$tip}}
+        }
         '\Arepos/owner/signer/branches\?per_page=1\z' {
             if (Run-TestGit @("--git-dir=$bare",'for-each-ref','--format=%(refname)','refs/heads/')) { return @{name='main'} }
             return
@@ -115,7 +134,7 @@ try {
     $certPath = Join-Path $fixture.FullName 'publisher.cer'
     try { [IO.File]::WriteAllBytes($certPath,$cert.RawData) } finally { $cert.Dispose(); $rsa.Dispose() }
     $target = Join-Path $fixture.FullName 'checkout with spaces'
-    $form = @{action='coordinator';project='source/demo';coordinator='owner/signer';checkout=$target;certificatePath=$certPath
+    $form = @{action='coordinator';project='source/demo';coordinator='owner/signer';checkout=$target;certificatePath=$certPath;appVersion=$appVersion
         appFiles=@('app.exe','uninstaller.exe');installerFile='setup.exe';sourceTokenSecret='SIGNING_SOURCE_READ_TOKEN_EXAMPLE'}
     Expect-Failure { Invoke-ProjectSetup $form } 'Fixture push interrupted'
     Assert ($state.create -eq 1) 'Private coordinator creation failed'
@@ -130,6 +149,11 @@ try {
     Assert ((Run-TestGit @("--git-dir=$bare",'rev-parse','main')) -ceq $reviewed) 'Greenfield bootstrap did not publish the reviewed root'
     Invoke-ProjectSetup $form
     Assert ($state.create -eq 1) 'Coordinator setup failed idempotence'
+    $connect = $form.Clone()
+    $connect.Remove('appVersion')
+    $connect.checkout = Join-Path $fixture.FullName 'replacement host'
+    Invoke-ProjectSetup $connect
+    Assert ((Run-TestGit @('-C',$connect.checkout,'rev-parse','HEAD')) -ceq $reviewed) 'An existing coordinator could not be connected on a new host.'
     $form.action = 'allowlist'; $form.project = 'source/next'
     $state.rejectWrite = $true
     Expect-Failure { Invoke-ProjectSetup $form } 'policy changed'
@@ -157,6 +181,137 @@ try {
     $junction = Join-Path $fixture.FullName 'linked'
     $null = New-Item -Path $junction -ItemType Junction -Target $target
     try { Expect-Failure { Get-CheckoutTarget $junction $form.coordinator } 'junctions' } finally { [IO.Directory]::Delete($junction) }
+
+    # A local reader may update to the exact reviewed remote main even without permission to publish changes.
+    $state.private = $true
+    $state.readOnly = $true
+    $before = Run-TestGit @('-C',$target,'rev-parse','HEAD')
+    $maker = Join-Path $fixture.FullName 'coordinator admin'
+    $null = Run-TestGit @('clone',$bare,$maker)
+    [IO.File]::WriteAllText((Join-Path $maker 'WorkerUpdate.txt'), 'Reviewed update')
+    $null = Run-TestGit @('-C',$maker,'add','--','WorkerUpdate.txt')
+    $null = Run-TestGit @('-C',$maker,'commit','-m','Update coordinator')
+    $null = Run-TestGit @('-C',$maker,'push','origin','main')
+    $after = Run-TestGit @('-C',$maker,'rev-parse','HEAD')
+    $update = @{action='update-worker';coordinator='owner/signer';checkout=$target;checkoutHead=$before;coordinatorHead=$after;appVersion=$appVersion}
+    $check = $update.Clone(); $check.action = 'check-template'
+    $inspection = Invoke-ProjectSetup $check | ConvertFrom-Json
+    Assert ($inspection.templateStatus -ceq 'current' -and $inspection.message.Contains($before.Substring(0,7))) 'Checking a reader checkout behind main should report its local stock template.'
+    $check.action = 'propose-template'
+    Expect-Failure { Invoke-ProjectSetup $check } 'Update the local checkout'
+    $invalid = $update.Clone(); $invalid.Remove('appVersion')
+    Expect-Failure { Invoke-ProjectSetup $invalid } 'application version'
+    foreach ($invalidVersion in 'broken','0.1.0') {
+        $invalid = $update.Clone(); $invalid.appVersion = $invalidVersion
+        Expect-Failure { Invoke-ProjectSetup $invalid } 'application version'
+    }
+    $laterApp = $update.Clone()
+    $laterApp.appVersion = ([version]$appVersion).ToString(2) + '.' + (([version]$appVersion).Build + 1)
+    $laterApp.action = 'check-template'
+    Assert ((Invoke-ProjectSetup $laterApp | ConvertFrom-Json).templateStatus -ceq 'current') 'A later GUI patch must accept a compatible bundled worker.'
+    $invalid = $update.Clone(); $invalid.coordinator = ''
+    Expect-Failure { Invoke-ProjectSetup $invalid } 'exact GitHub'
+    $invalid = $update.Clone(); $invalid.checkout = ''
+    Expect-Failure { Invoke-ProjectSetup $invalid } 'absolute local folder'
+    $invalid = $update.Clone(); $invalid.checkoutHead = ''
+    Expect-Failure { Invoke-ProjectSetup $invalid } 'Refresh the worker status'
+    $invalid = $update.Clone(); $invalid.coordinatorHead = $before
+    Expect-Failure { Invoke-ProjectSetup $invalid } 'changed or diverged'
+    $invalid = $update.Clone(); $invalid.checkout = Join-Path $fixture.FullName 'missing'
+    Expect-Failure { Invoke-ProjectSetup $invalid } 'existing private'
+    Assert (!(Test-Path -LiteralPath $invalid.checkout)) 'Update created a missing checkout.'
+    $null = Run-TestGit @('-C',$target,'remote','set-url','origin','https://github.com/owner/wrong.git')
+    Expect-Failure { Invoke-ProjectSetup $update } 'remotes'
+    $null = Run-TestGit @('-C',$target,'remote','set-url','origin','https://github.com/owner/signer.git')
+    $scratch = Join-Path $target 'Untracked.txt'
+    [IO.File]::WriteAllText($scratch,'operator edit')
+    Expect-Failure { Invoke-ProjectSetup $update } 'pending changes'
+    [IO.File]::Delete($scratch)
+    $workerStore = [IO.Directory]::CreateDirectory((Get-SigningHost (Join-Path $target 'signing-host.json')).Root).FullName
+    $lockProbe = [IO.File]::Open((Join-Path $workerStore 'worker.lock'),'OpenOrCreate','ReadWrite','None')
+    try { Expect-Failure { Invoke-ProjectSetup $update } 'Another worker is active' } finally { $lockProbe.Dispose() }
+    $null = Run-TestGit @('-C',$target,'commit','--allow-empty','-m','Operator local commit')
+    $diverged = $update.Clone(); $diverged.checkoutHead = Run-TestGit @('-C',$target,'rev-parse','HEAD')
+    Expect-Failure { Invoke-ProjectSetup $diverged } 'changed or diverged'
+    $null = Run-TestGit @('-C',$target,'reset','--hard',$before)
+    $hook = Join-Path $target '.git/hooks/post-merge'
+    [IO.File]::WriteAllText($hook,"#!/bin/sh`necho unexpected > hook-ran.txt`n", [Text.UTF8Encoding]::new($false))
+    $updated = Invoke-ProjectSetup $update | ConvertFrom-Json
+    Assert ($updated.message -like "*$($after.Substring(0,7))*" -and (Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $after) 'Reader failed to fast-forward to the approved commit.'
+    Assert (!(Test-Path -LiteralPath (Join-Path $target 'hook-ran.txt'))) 'A repository hook ran during the update.'
+    Expect-Failure { Invoke-ProjectSetup $update } 'checkout revision'
+    $update.checkoutHead = $after
+    $unchanged = Invoke-ProjectSetup $update | ConvertFrom-Json
+    Assert ($unchanged.message -eq $updated.message) 'An already updated checkout should be idempotent.'
+    Assert ($state.create -eq 1 -and $state.saves -eq 1) 'Updating a local checkout created a repository or published policy.'
+    $update.action = 'propose-template'
+    Expect-Failure { Invoke-ProjectSetup $update } 'write access'
+    $update.action = 'update-worker'
+    # An ignored junction in the checkout must not turn a remote addition into a write elsewhere.
+    $outside = [IO.Directory]::CreateDirectory((Join-Path $fixture.FullName 'outside')).FullName
+    $alias = Join-Path $target 'extra'
+    $null = New-Item -Path $alias -ItemType Junction -Target $outside
+    [IO.File]::AppendAllText((Join-Path $target '.git/info/exclude'), "`nextra/`n")
+    try {
+        $added = [IO.Directory]::CreateDirectory((Join-Path $maker 'extra')).FullName
+        [IO.File]::WriteAllText((Join-Path $added 'file.txt'),'fixture')
+        $null = Run-TestGit @('-C',$maker,'add','extra/file.txt')
+        $null = Run-TestGit @('-C',$maker,'commit','-m','Fixture directory change')
+        $null = Run-TestGit @('-C',$maker,'push','origin','main')
+        $update.coordinatorHead = Run-TestGit @('-C',$maker,'rev-parse','HEAD')
+        Expect-Failure { Invoke-ProjectSetup $update } 'junctions|pending changes'
+        Assert (!(Test-Path -LiteralPath (Join-Path $outside 'file.txt'))) 'Update followed an ignored junction.'
+        Assert ((Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $after) 'Rejected update moved the local branch.'
+    } finally { [IO.Directory]::Delete($alias) }
+    $hostConfigPath = Join-Path $maker 'signing-host.json'
+    $hostConfig = Get-Content -Raw -LiteralPath $hostConfigPath | ConvertFrom-Json -AsHashtable
+    $hostConfig.coordinator = 'owner/other'
+    [IO.File]::WriteAllText($hostConfigPath, ($hostConfig | ConvertTo-Json))
+    $null = Run-TestGit @('-C',$maker,'commit','-am','Fixture invalid repository identity')
+    $null = Run-TestGit @('-C',$maker,'push','origin','main')
+    $update.coordinatorHead = Run-TestGit @('-C',$maker,'rev-parse','HEAD')
+    Expect-Failure { Invoke-ProjectSetup $update } 'different private coordinator'
+    $hostConfig.coordinator = 'owner/signer'
+    $hostConfig.storageDirectory = 'new worker storage'
+    [IO.File]::WriteAllText($hostConfigPath, ($hostConfig | ConvertTo-Json))
+    $null = Run-TestGit @('-C',$maker,'commit','-am','Fixture move worker storage')
+    $null = Run-TestGit @('-C',$maker,'push','origin','main')
+    $update.coordinatorHead = Run-TestGit @('-C',$maker,'rev-parse','HEAD')
+    $newRoot = [IO.Directory]::CreateDirectory((Get-SigningHost $hostConfigPath).Root).FullName
+    $otherWorker = [IO.File]::Open((Join-Path $newRoot 'worker.lock'),'OpenOrCreate','ReadWrite','None')
+    try { Expect-Failure { Invoke-ProjectSetup $update } 'Another worker is active' } finally { $otherWorker.Dispose() }
+    Assert ((Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $after) 'New host policy or lock validation moved the approved checkout.'
+    $markerPath = Join-Path $maker 'signbouncer-worker.json'
+    $stock = Get-Content -LiteralPath $markerPath -Raw
+    $olderVersion = '0.2.0'
+    $newerVersion = ([version]$appVersion).ToString(2) + '.' + (([version]$appVersion).Build + 1)
+    foreach ($case in 'minimumAppVersion','templateVersion','workerProtocol','schema','removed','loweredTemplate','loweredMinimum','malformed') {
+        $marker = $stock | ConvertFrom-Json
+        switch ($case) {
+            'removed' { [IO.File]::Delete($markerPath) }
+            'loweredTemplate' { $marker.templateVersion = $olderVersion }
+            'loweredMinimum' { $marker.minimumAppVersion = $olderVersion }
+            'malformed' { [IO.File]::WriteAllText($markerPath,'{') }
+            'workerProtocol' { $marker.workerProtocol++ }
+            'schema' { $marker.schema++ }
+            default { $marker.$case = $newerVersion }
+        }
+        if ($case -cnotin 'removed','malformed') { [IO.File]::WriteAllText($markerPath,($marker | ConvertTo-Json)) }
+        $null = Run-TestGit @('-C',$maker,'add','-A','--','signbouncer-worker.json')
+        $null = Run-TestGit @('-C',$maker,'commit','-m',"Fixture $case compatibility record")
+        $null = Run-TestGit @('-C',$maker,'push','origin','main')
+        $update.coordinatorHead = Run-TestGit @('-C',$maker,'rev-parse','HEAD')
+        Expect-Failure { Invoke-ProjectSetup $update } 'Update SignBouncer|compatibility|marker'
+        Assert ((Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $after) "Incompatible target $case changed the checkout."
+        if ($case -ceq 'templateVersion') {
+            $connect.checkout = Join-Path $fixture.FullName 'incompatible remote'
+            Expect-Failure { Invoke-ProjectSetup $connect } 'Update SignBouncer|compatibility'
+            Assert (!(Test-Path -LiteralPath $connect.checkout)) 'A first-time connection installed incompatible worker files.'
+            $connect.checkout = $target
+            Expect-Failure { Invoke-ProjectSetup $connect } 'Update SignBouncer|compatibility'
+            Assert ((Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $after) 'Existing setup fast-forward bypassed compatibility.'
+        }
+    }
 
     # Use the real source setup control flow and redirect only its GitHub CLI / JWT transport in an isolated copy.
     $sourceFixture = [IO.Directory]::CreateDirectory((Join-Path $fixture.FullName 'source')).FullName
@@ -216,7 +371,7 @@ function Invoke-GitHub([string[]]$Arguments,[string]$InputText) {
     Assert ($src.effects.Count -eq 4) 'Rejected key setup changed state'
     $log = (& $sourceTool @key 6>&1) -join ' '
     Assert ($src.effects.Count -eq 5 -and $src.effects[-1] -ceq 'SIGNING_APP_PRIVATE_KEY' -and !$log.Contains('synthetic-pem-input')) 'PEM-only verification or write isolation failed'
-    Write-Host 'Offline coordinator creation, interrupted bootstrap, exact root verification, policy update, source onboarding, PEM-only repair and reader tests passed.'
+    Write-Host 'Coordinator bootstrap, reviewed fast-forward, worker lock, policy update, source onboarding, PEM-only repair and reader tests passed.'
 } finally {
     foreach ($name in $oldAuthor.Keys) { [Environment]::SetEnvironmentVariable($name,$oldAuthor[$name]) }
     if ($fixture.Parent.FullName -ne [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -or !$fixture.Name.StartsWith('signbouncer-admin-test-')) { throw 'Unexpected fixture directory.' }
