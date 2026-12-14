@@ -1,4 +1,4 @@
-1 ICON "assets\\signbouncer.ico"
+1 ICON "assets\\SignBouncer.ico"
 
 1 VERSIONINFO
  FILEVERSION PRODUCT_VERSION
@@ -12,8 +12,8 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "SignBouncer release signing worker\0"
             VALUE "FileVersion", PRODUCT_VERSION_STRING "\0"
-            VALUE "InternalName", "signbouncer\0"
-            VALUE "OriginalFilename", "signbouncer.exe\0"
+            VALUE "InternalName", "SignBouncer\0"
+            VALUE "OriginalFilename", "SignBouncer.exe\0"
             VALUE "ProductName", "SignBouncer\0"
             VALUE "ProductVersion", PRODUCT_VERSION_STRING "\0"
         END

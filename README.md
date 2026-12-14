@@ -20,7 +20,7 @@ Download the signed installer or portable ZIP from the latest release. Each rele
 To explore the real interface with sample data, open PowerShell in the extracted directory.
 
 ```powershell
-.\signbouncer.exe --demo
+.\SignBouncer.exe --demo
 ```
 
 The app screenshots use this local demo. Its example update to v0.2.2 illustrates what a newer release looks like.
@@ -73,7 +73,7 @@ Build on x64 Windows 11 with Visual Studio C++ build tools, a Windows SDK and Ru
 
 ```powershell
 cargo build --release --locked
-.\target\release\signbouncer.exe --demo
+.\target\release\SignBouncer.exe --demo
 ```
 
 The checked-in workflows build this application and can sign its own releases through your private worker. A small, single-executable source example and the private coordinator template are included. [Source workflow example](template/source/README.md) · [Setup and release rehearsal](docs/setup.md)
