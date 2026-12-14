@@ -47,7 +47,8 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           winget validate --manifest $env:MANIFEST_PATH
-          winget install --manifest $env:MANIFEST_PATH --dependency-source winget --scope user --silent --accept-source-agreements --accept-package-agreements --disable-interactivity
+          # The manifest selects the user installer. A CLI scope filter also applies to its machine-scoped VC++ dependency.
+          winget install --manifest $env:MANIFEST_PATH --dependency-source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity
 
       - name: Verify the installed app and uninstall through WinGet
         run: |
