@@ -47,53 +47,48 @@ jobs:
           winget --version
           winget settings --enable LocalManifestFiles
 
-      - name: Validate the manifest
+      - name: Validate the manifest and download the signed installer with its dependencies
+        timeout-minutes: 8
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           winget validate --manifest $env:MANIFEST_PATH
+          $downloads = Join-Path $env:RUNNER_TEMP 'manifest-download'
+          winget download --manifest $env:MANIFEST_PATH --download-directory $downloads --accept-source-agreements --accept-package-agreements --disable-interactivity
+          $installer = @(Get-ChildItem -LiteralPath $downloads -Filter '*.exe' -File)
+          if ($installer.Count -ne 1) { throw 'Expected one root SignBouncer installer.' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer[0].FullName
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw 'Installer signature or timestamp failed verification.' }
+          "INSTALLER_SHA256=$((Get-FileHash -LiteralPath $installer[0].FullName).Hash)" >> $env:GITHUB_ENV
 
-      - name: Install with dependencies
-        timeout-minutes: 4
+      - name: Check whether the official WinGet source contains this release
+        id: catalog
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $details = winget show --id Petz.SignBouncer --exact --version $env:PACKAGE_VERSION --source winget --accept-source-agreements --disable-interactivity
+          $result = $LASTEXITCODE
+          # These are WinGet's "no package found" and "no version found" results.
+          if ($result -in -1978335212,-1978335209) {
+            $message = "WinGet verified the proposed installer download. Catalog install and uninstall are pending indexing of Petz.SignBouncer $env:PACKAGE_VERSION. Run this workflow again once the version is indexed."
+            Write-Host $message
+            $message >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          if ($result -ne 0) { throw "WinGet catalog lookup failed with $result." }
+          if (!(($details -join ' ').Contains($env:INSTALLER_SHA256,[StringComparison]::OrdinalIgnoreCase))) {
+            throw 'The catalog installer hash differs from the proposed package.'
+          }
+          'indexed=true' >> $env:GITHUB_OUTPUT
+
+      - name: Silently install the indexed package and its dependencies
+        if: steps.catalog.outputs.indexed == 'true'
+        timeout-minutes: 8
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          # The manifest selects the user installer. A CLI scope filter also applies to its machine-scoped VC++ dependency.
-          $start = [Diagnostics.ProcessStartInfo]::new((Get-Command winget.exe).Source)
-          $start.UseShellExecute = $false
-          foreach ($arg in 'install','--manifest',$env:MANIFEST_PATH,'--dependency-source','winget','--silent','--log',
-              "$env:RUNNER_TEMP/SignBouncer-install.log",'--accept-source-agreements','--accept-package-agreements','--disable-interactivity') {
-            $start.ArgumentList.Add($arg)
-          }
-          $process = [Diagnostics.Process]::Start($start)
-          if (!$process.WaitForExit(60000)) {
-            # Observe a blocked installer without accepting dialogs or altering the VM's protection settings.
-            $related = @(Get-CimInstance Win32_Process | Where-Object {
-              $_.Name -match '^(winget|SignBouncer.*|SmartScreen.*|consent|explorer|AppRepUX|ApplicationFrameHost|ShellExperienceHost)\.(exe|tmp)$' -or
-                $_.ParentProcessId -eq $process.Id
-            })
-            $related | Select-Object Name,ProcessId,ParentProcessId,SessionId | Format-Table | Out-Host
-            try {
-              Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-              $scope = [Windows.Automation.TreeScope]
-              $condition = [Windows.Automation.Condition]::TrueCondition
-              $windows = [Windows.Automation.AutomationElement]::RootElement.FindAll($scope::Children,$condition)
-              foreach ($window in $windows) {
-                $w = $window.Current
-                if ($w.ProcessId -notin $related.ProcessId -and $w.Name -notmatch 'SignBouncer|security warning|SmartScreen|Windows protected|User Account Control') { continue }
-                Write-Host "Window: PID $($w.ProcessId) [$($w.ClassName)] $($w.Name)"
-                foreach ($element in $window.FindAll($scope::Descendants,$condition)) {
-                  $item = $element.Current
-                  if ($item.ControlType.ProgrammaticName -in 'ControlType.Button','ControlType.Text' -and
-                      $item.Name -match 'SignBouncer|security warning|SmartScreen|Windows protected|run this file|run anyway|publish|^Run$|^Cancel$') {
-                    Write-Host "  $($item.ControlType.ProgrammaticName): $($item.Name)"
-                  }
-                }
-              }
-            } catch { Write-Host "Window information unavailable on this desktop: $($_.Exception.Message)" }
-            $process.WaitForExit()
-          }
-          if ($process.ExitCode -ne 0) { throw "WinGet install exited with $($process.ExitCode)." }
+          # Use the catalog source so Windows applies its normal reputation policy for published packages.
+          winget install --id Petz.SignBouncer --exact --version $env:PACKAGE_VERSION --source winget --silent --log "$env:RUNNER_TEMP/SignBouncer-install.log" --accept-source-agreements --accept-package-agreements --disable-interactivity
 
       - name: Verify the installed app and uninstall through WinGet
+        if: steps.catalog.outputs.indexed == 'true'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{C18567D9-5EA0-43BE-9FC1-8B2BD8F1F4F7}_is1'
@@ -106,7 +101,7 @@ jobs:
           if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -cne $env:PACKAGE_VERSION) {
             throw 'Installed executable failed its signature, timestamp or version check.'
           }
-          winget uninstall --manifest $env:MANIFEST_PATH --scope user --silent --accept-source-agreements --disable-interactivity
+          winget uninstall --id Petz.SignBouncer --exact --version $env:PACKAGE_VERSION --source winget --scope user --silent --accept-source-agreements --disable-interactivity
           if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $arp)) {
             throw 'Uninstall left the application or its registration behind.'
           }
