@@ -7,6 +7,7 @@ mod journal;
 mod model;
 mod onboarding;
 mod progress;
+mod release_filter;
 mod setup_bundle;
 mod views;
 
@@ -41,6 +42,7 @@ enum Msg {
     Checkout(String),
     Name(String),
     Setup,
+    WaitingFilter(String),
     Choose(Identity, bool),
     Review(Mode),
     Retry(Identity),
@@ -76,6 +78,7 @@ struct Console {
     incoming: Vec<Release>,
     queue_retention: Option<(archive::Retention, bool)>,
     queue_policy_generation: u64,
+    waiting_filter: String,
     selected: HashSet<Identity>,
     review: Option<(Mode, Vec<Release>)>,
     batch: VecDeque<Release>,
@@ -97,7 +100,27 @@ impl Drop for Console {
     }
 }
 
+fn selected_for_review<'a>(
+    releases: &'a [Release],
+    selected: &'a HashSet<Identity>,
+    query: &'a str,
+) -> impl Iterator<Item = &'a Release> {
+    let filter = crate::release_filter::Filter::new(query);
+    releases.iter().filter(move |r| {
+        !r.retryable() && selected.contains(&r.identity()) && filter.matches_release(r)
+    })
+}
+
 impl Console {
+    fn retain_visible_selection(&mut self) {
+        if !self.selected.is_empty() {
+            self.selected =
+                selected_for_review(&self.releases, &self.selected, &self.waiting_filter)
+                    .map(Release::identity)
+                    .collect();
+        }
+    }
+
     fn trace(&mut self, at: DateTime<Utc>, text: impl Into<String>) {
         self.trace_for(None, at, text);
     }
@@ -303,11 +326,7 @@ impl Console {
                     self.releases = std::mem::take(&mut self.incoming);
                     self.history.observe_failures(&self.releases, self.demo);
                     self.history.sync(&self.config, self.demo, false, cx);
-                    self.selected.retain(|id| {
-                        self.releases
-                            .iter()
-                            .any(|r| r.identity() == *id && !r.retryable())
-                    });
+                    self.retain_visible_selection();
                     self.status = if self.listening {
                         "Listening"
                     } else {
@@ -402,6 +421,7 @@ impl Component for Console {
             incoming: Vec::new(),
             queue_retention: None,
             queue_policy_generation: 0,
+            waiting_filter: String::new(),
             selected: HashSet::new(),
             review: None,
             batch: VecDeque::new(),
@@ -505,10 +525,21 @@ impl Component for Console {
                 self.notice.clear();
                 self.start(Mode::Setup, None, cx);
             }
+            Msg::WaitingFilter(value) => {
+                if self.review.is_none() && self.waiting_filter != value {
+                    self.waiting_filter = value;
+                    self.retain_visible_selection();
+                }
+            }
             Msg::Choose(id, on) => {
                 if self.active.is_none() && self.review.is_none() {
                     if on {
-                        self.selected.insert(id);
+                        let filter = crate::release_filter::Filter::new(&self.waiting_filter);
+                        if self.releases.iter().any(|r| {
+                            r.identity() == id && !r.retryable() && filter.matches_release(r)
+                        }) {
+                            self.selected.insert(id);
+                        }
                     } else {
                         self.selected.remove(&id);
                     }
@@ -522,12 +553,10 @@ impl Component for Console {
                 {
                     return;
                 }
-                let items: Vec<_> = self
-                    .releases
-                    .iter()
-                    .filter(|r| !r.retryable() && self.selected.contains(&r.identity()))
-                    .cloned()
-                    .collect();
+                let items: Vec<_> =
+                    selected_for_review(&self.releases, &self.selected, &self.waiting_filter)
+                        .cloned()
+                        .collect();
                 if !items.is_empty() {
                     self.timer = None;
                     self.review = Some((mode, items));
@@ -774,5 +803,25 @@ fn main() {
                 MB_ICONERROR,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+
+    #[test]
+    fn filtering_drops_hidden_and_failed_selections_without_reselecting_on_clear() {
+        let (mut releases, _) = model::sample(Utc::now());
+        releases[2].kind = "Retry".into();
+        let selected: HashSet<_> = releases.iter().map(Release::identity).collect();
+        let visible: HashSet<_> = selected_for_review(&releases, &selected, "Orbit")
+            .map(Release::identity)
+            .collect();
+        assert_eq!(visible, HashSet::from([releases[0].identity()]));
+        let cleared: Vec<_> = selected_for_review(&releases, &visible, "")
+            .map(Release::identity)
+            .collect();
+        assert_eq!(cleared, vec![releases[0].identity()]);
     }
 }

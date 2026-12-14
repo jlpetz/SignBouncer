@@ -151,7 +151,7 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
     Assert-Result ($retry.type -ceq 'trace' -and $retry.message -match 'accepted the retry') 'Setup recovery did not stop at a new approval.'
     $oldRetry = @(Invoke-AdapterFixture Retry 1 1)
     Assert-Result ($oldRetry[-1].message -match 'Stale setup failure') 'Stale setup failure was retried.'
-    Assert-Result ($item.type -ceq 'item' -and $item.runId -eq 777 -and $item.attempt -eq 2 -and $item.files.Count -eq 3 -and
+    Assert-Result ($item.type -ceq 'item' -and $item.runId -eq 777 -and $item.sha -ceq ('a' * 40) -and $item.attempt -eq 2 -and $item.files.Count -eq 3 -and
         $item.waitingSince -cne $item.submittedAt -and $item.changesUrl -match '/compare/v1.0.0\.\.\.') 'Invalid Waiting row.'
     foreach ($action in 'Sign','Reject') {
         $trace = @(Invoke-AdapterFixture $action | Where-Object githubAt)

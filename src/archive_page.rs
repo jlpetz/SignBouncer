@@ -1,7 +1,8 @@
 use crate::archive::{Approval, Archive, Entry, Retention};
 use crate::backend::{self, Job};
 use crate::model::{Config, Event, Identity, Release};
-use crate::views::{bold, card, horizontal, muted, txt};
+use crate::release_filter::Filter;
+use crate::views::{bold, card, horizontal, muted, release_filter_box, txt};
 use crate::{Console, Msg, Page};
 use chrono::{DateTime, Local, Utc};
 use std::rc::Rc;
@@ -18,6 +19,7 @@ pub(super) enum Message {
     Synced(u64, Vec<Entry>, Result<(), String>),
     OpenBuild(Identity),
     ShowTrace(Identity),
+    Filter(String),
     Page(usize),
     Days(String),
     Records(String),
@@ -46,6 +48,7 @@ pub(super) struct History {
     last_sync: Option<Instant>,
     sync_job: Option<Arc<Job>>,
     generation: u64,
+    filter: String,
     page: usize,
     prune_timer: Option<ComponentTimer>,
     policy: Policy,
@@ -84,6 +87,7 @@ impl History {
             last_sync: None,
             sync_job: None,
             generation: 0,
+            filter: String::new(),
             page: 0,
             prune_timer: None,
             policy: Policy::Unknown,
@@ -176,6 +180,29 @@ impl History {
         self.prune_timer = Some(cx.set_timeout(SYNC_INTERVAL, Msg::Archive(Message::Prune)));
     }
 
+    fn matching_entries(&self) -> impl Iterator<Item = &Entry> {
+        let filter = Filter::new(&self.filter);
+        self.data
+            .entries
+            .iter()
+            .filter(move |e| filter.matches_entry(e))
+    }
+
+    fn set_filter(&mut self, filter: String) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.page = 0;
+        }
+    }
+
+    fn set_page(&mut self, page: usize) {
+        self.page = if page == 0 {
+            0
+        } else {
+            page.min(self.matching_entries().count().saturating_sub(1) / PAGE_SIZE)
+        };
+    }
+
     fn save(
         &mut self,
         entries: &[Entry],
@@ -189,9 +216,7 @@ impl History {
         } else {
             self.data = Archive::update(entries, retention).map_err(|e| e.to_string())?;
         }
-        self.page = self
-            .page
-            .min(self.data.entries.len().saturating_sub(1) / PAGE_SIZE);
+        self.set_page(self.page);
         Ok(())
     }
 
@@ -201,17 +226,17 @@ impl History {
         approval: Option<Approval>,
         demo: bool,
     ) -> Result<Vec<Entry>, String> {
-        if demo {
-            return self
-                .data
+        let completed = if demo {
+            self.data
                 .apply(entries, None, approval, Utc::now())
-                .map_err(|e| e.to_string());
-        }
-        let (archive, completed) = Archive::record(entries, approval).map_err(|e| e.to_string())?;
-        self.data = archive;
-        self.page = self
-            .page
-            .min(self.data.entries.len().saturating_sub(1) / PAGE_SIZE);
+                .map_err(|e| e.to_string())?
+        } else {
+            let (archive, completed) =
+                Archive::record(entries, approval).map_err(|e| e.to_string())?;
+            self.data = archive;
+            completed
+        };
+        self.set_page(self.page);
         Ok(completed)
     }
 
@@ -537,9 +562,8 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                 h.settings_message.clear();
             }
         }
-        Message::Page(page) => {
-            h.page = page.min(h.data.entries.len().saturating_sub(1) / PAGE_SIZE);
-        }
+        Message::Filter(value) => h.set_filter(value),
+        Message::Page(page) => h.set_page(page),
         Message::OpenBuild(id) => {
             if let Some(entry) = h
                 .data
@@ -657,49 +681,37 @@ pub(super) fn settings(s: &Console, cx: &ViewContext<Console>) -> View {
 
 pub(super) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
     let h = &s.history;
-    let count = h.data.entries.len();
+    let entries: Vec<_> = h.matching_entries().collect();
+    let count = entries.len();
+    let total = h.data.entries.len();
+    let noun = if total == 1 { "attempt" } else { "attempts" };
+    let heading = if h.filter.trim().is_empty() {
+        format!("{total} archived {noun}")
+    } else {
+        format!("{count} of {total} archived {noun}")
+    };
     let mut rows: Vec<View> = vec![
-        bold(
-            format!(
-                "{count} archived {}",
-                if count == 1 { "attempt" } else { "attempts" }
-            ),
-            19.,
-        )
-        .into(),
+        release_filter_box(
+            &h.filter,
+            "archive",
+            |value| Msg::Archive(Message::Filter(value)),
+            cx,
+        ),
+        bold(heading, 19.).into(),
     ];
     if !h.message.is_empty() {
         rows.push(muted(&h.message).is_text_selection_enabled(true).into());
     }
     if count == 0 {
-        rows.push(
-            card(txt(
-                "Completed signing attempts appear here, including failed and cancelled requests.",
-                14.,
-            ))
-            .into(),
-        );
-    }
-    for entry in h
-        .data
-        .entries
-        .iter()
-        .skip(h.page * PAGE_SIZE)
-        .take(PAGE_SIZE)
-    {
-        let status = match entry.status.as_str() {
-            "success" => "Succeeded",
-            "failure" => "Failed",
-            "cancelled" => "Cancelled",
-            "rejected" => "Rejected",
-            "timed_out" => "Timed out",
-            "action_required" => "Action required",
-            "neutral" => "Neutral",
-            "skipped" => "Skipped",
-            "stale" => "Stale",
-            "startup_failure" => "Startup failed",
-            value => value,
+        let message = if total == 0 {
+            "Completed signing attempts appear here, including failed and cancelled requests."
+        } else {
+            "No archived attempts match this filter."
         };
+        rows.push(card(txt(message, 14.)).into());
+    }
+    for entry in entries.into_iter().skip(h.page * PAGE_SIZE).take(PAGE_SIZE) {
+        let status = entry.status_label();
         let mut fields: Vec<View> = vec![
             bold(&entry.title, 17.)
                 .is_text_selection_enabled(true)
@@ -783,6 +795,44 @@ pub(super) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
 mod tests {
     use super::*;
     use crate::progress::{Phase, Update};
+
+    #[test]
+    fn archive_filters_all_pages_and_clamps_the_page_after_refresh() {
+        let mut h = History::new(true);
+        let base = h.data.entries[0].clone();
+        h.data.entries = (0..=PAGE_SIZE * 2)
+            .map(|i| {
+                let mut entry = base.clone();
+                entry.run_id = 90_000 + i as u64;
+                entry.url = format!(
+                    "https://github.com/{}/actions/runs/{}/attempts/{}",
+                    entry.repository, entry.run_id, entry.attempt
+                );
+                entry.title = if i < PAGE_SIZE { "Build" } else { "Rehearsal" }.into();
+                entry
+            })
+            .collect();
+
+        h.set_page(2);
+        assert_eq!(h.page, 2);
+        h.set_filter("Rehearsal".into());
+        assert_eq!(h.page, 0);
+        assert_eq!(h.matching_entries().count(), PAGE_SIZE + 1);
+        assert_eq!(
+            h.matching_entries().next().unwrap().run_id,
+            90_000 + PAGE_SIZE as u64
+        );
+        h.set_page(usize::MAX);
+        assert_eq!(h.page, 1);
+
+        h.data.entries.pop();
+        h.save(&[], None, true).unwrap();
+        assert_eq!(h.page, 0);
+        h.set_filter("no such attempt".into());
+        assert_eq!(h.matching_entries().count(), 0);
+        h.set_filter(String::new());
+        assert_eq!(h.matching_entries().count(), PAGE_SIZE * 2);
+    }
 
     #[test]
     fn shared_policy_changes_preserve_the_draft_and_require_a_fresh_base() {

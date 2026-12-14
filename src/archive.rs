@@ -61,6 +61,22 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn status_label(&self) -> &str {
+        match self.status.as_str() {
+            "success" => "Succeeded",
+            "failure" => "Failed",
+            "cancelled" => "Cancelled",
+            "rejected" => "Rejected",
+            "timed_out" => "Timed out",
+            "action_required" => "Action required",
+            "neutral" => "Neutral",
+            "skipped" => "Skipped",
+            "stale" => "Stale",
+            "startup_failure" => "Startup failed",
+            value => value,
+        }
+    }
+
     pub fn identity(&self) -> Identity {
         Identity(self.repository.clone(), self.run_id, self.attempt)
     }
@@ -109,7 +125,7 @@ impl Entry {
             submitted_at: release.submitted_at,
             waiting_since: release.waiting_since,
             reference: None,
-            sha: None,
+            sha: release.sha.clone(),
             failed_step: release.failed_step.clone(),
             files: release.files.clone(),
         }

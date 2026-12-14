@@ -31,6 +31,8 @@ Open **Setup**. A new signing team starts with **Create or reuse a private coord
 
 **Waiting** reads the release workflows in your coordinator’s project list. Open **Build** for the exact GitHub run or **Changes** to inspect its source changes. The worker processes selected releases in sequence. With an updated coordinator, a retained build whose signing authorization failed also appears here. Choose **Project setup** to repair its credentials, then **Retry failed job**. GitHub opens a fresh approval for that build.
 
+On **Waiting** and **Archive**, type or paste a release title, GitHub run ID, or commit SHA into the filter. Each tab remembers its own filter while the app is open. **Clear filter** restores the full list. Filtering Waiting deselects hidden requests before you approve or reject. Archive searches across every retained page.
+
 During signing, the release stays on **Waiting** with its round, filenames, numbered **Current** and **Next** milestones and elapsed time. **Your action needed** appears when the signing PC presents the file confirmation. Other selected releases show **Up next**. Use **Dismiss from Waiting** on a failed attempt to clear it for the signing team. Its original outcome remains in Archive. [Timing and retention](docs/setup.md#find-an-earlier-signing-attempt)
 
 ![An approved release shows its signing round, current and next numbered steps, files and elapsed time](docs/screenshots/signing-progress.png)

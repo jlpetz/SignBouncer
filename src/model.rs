@@ -107,6 +107,8 @@ pub struct Release {
     pub run_id: u64,
     pub attempt: u32,
     pub title: String,
+    #[serde(default)]
+    pub sha: Option<String>,
     pub waiting_since: Option<DateTime<Utc>>,
     pub submitted_at: Option<DateTime<Utc>>,
     pub url: String,
