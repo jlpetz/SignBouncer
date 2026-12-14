@@ -156,6 +156,7 @@ try {
             if ($item.Batch -ceq 'app' -and 'setup' -cin $item.Project.batches.Keys) { $files += $item.Project.batches.setup }
             $since = if ($item.WaitingSince) { $item.WaitingSince.ToUniversalTime().ToString('o') }
             Send-Record @{ type = 'item'; repository = $item.Repository; runId = $item.RunId; attempt = $item.Attempt
+                sha = $item.Sha
                 kind = $item.Kind; canDismiss = ($canDismiss -and $item.Kind -cin 'SetupFailure','Retry')
                 title = Get-SigningRowLabel $item; waitingSince = $since; submittedAt = $item.CreatedAt.ToUniversalTime().ToString('o')
                 batches = $item.Project.batches; batch = $item.Batch; isTag = $item.Ref -cne 'main'; hasProgress = $hasProgress

@@ -37,6 +37,30 @@ fn button(label: impl AsRef<str>, msg: Msg, cx: &ViewContext<Console>) -> Button
         .content(label.as_ref())
         .on_click(cx.message(msg))
 }
+pub(super) fn release_filter_box(
+    value: &str,
+    tab: &str,
+    on_change: impl Fn(String) -> Msg + Copy + 'static,
+    cx: &ViewContext<Console>,
+) -> View {
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(8.)
+        .children((
+            TextBox::new()
+                .automation_id(format!("{tab}-filter"))
+                .automation_name("Filter releases")
+                .placeholder_text("Filter by release, run ID or commit SHA")
+                .text(value)
+                .on_text_changed(cx.callback(move |v: std::rc::Rc<str>| on_change(v.to_string()))),
+            button("Clear filter", on_change(String::new()), cx)
+                .automation_id(format!("{tab}-clear-filter"))
+                .is_enabled(!value.is_empty())
+                .grid_column(1),
+        ))
+        .into()
+}
+
 fn glyph(code: &str, size: f64, color: Color) -> TextBlock {
     TextBlock::new()
         .font_family("Segoe Fluent Icons")
@@ -341,16 +365,32 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
         );
         return StackPanel::new().spacing(12.).children(rows).into();
     }
-    let mut rows: Vec<View> = vec![];
-    let count = s.releases.len();
-    let desc = if count == 1 { "request" } else { "requests" };
+    let mut rows = vec![release_filter_box(
+        &s.waiting_filter,
+        "waiting",
+        Msg::WaitingFilter,
+        cx,
+    )];
+    let filter = crate::release_filter::Filter::new(&s.waiting_filter);
+    let visible: Vec<_> = s
+        .releases
+        .iter()
+        .filter(|r| filter.matches_release(r))
+        .collect();
+    let total = s.releases.len();
+    let noun = if total == 1 { "request" } else { "requests" };
+    let heading = if s.waiting_filter.trim().is_empty() {
+        format!("{total} {noun}")
+    } else {
+        format!("{} of {total} {noun}", visible.len())
+    };
     let selected = s.selected.len();
     let allowed = selected > 0 && s.connected && s.active.is_none() && !s.onboarding.busy();
     let subhead = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .children((
             StackPanel::new().spacing(3.).children((
-                bold(format!("{count} {desc}"), 19.),
+                bold(heading, 19.),
                 muted(if matches!(s.active, Some((Mode::Sign, _))) {
                     if s.batch.is_empty() {
                         "Signing one release.".into()
@@ -374,7 +414,7 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
                 )),
         ));
     rows.push(subhead.into());
-    if count == 0 {
+    if total == 0 {
         rows.push(
             card(StackPanel::new().spacing(5.).children((
                 bold("No releases waiting", 18.),
@@ -386,9 +426,19 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
             )))
             .into(),
         );
-    }
-    for r in &s.releases {
-        rows.push(queue_card(s, r, cx).into());
+    } else if visible.is_empty() {
+        rows.push(card(txt("No waiting requests match this filter.", 14.)).into());
+    } else {
+        rows.push(
+            StackPanel::new()
+                .spacing(10.)
+                .keyed_children(
+                    visible
+                        .into_iter()
+                        .map(|r| keyed(r.identity().to_string(), queue_card(s, r, cx))),
+                )
+                .into(),
+        );
     }
     StackPanel::new().spacing(10.).children(rows).into()
 }
