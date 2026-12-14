@@ -31,7 +31,11 @@ Open **Setup**. A new signing team starts with **Create or reuse a private coord
 
 **Waiting** reads the release workflows in your coordinator’s project list. Open **Build** for the exact GitHub run or **Changes** to inspect its source changes. The worker processes selected releases in sequence. With an updated coordinator, a retained build whose signing authorization failed also appears here. Choose **Project setup** to repair its credentials, then **Retry failed job**. GitHub opens a fresh approval for that build.
 
-**Archive** keeps completed signing attempts, including failures and cancellations. A failed attempt and its successful retry each have their own row and GitHub build link. The default is **90 days or 120 attempts**, whichever limit is reached first. Change either value under **Setup → Archive retention**. History is saved on this PC and remains available offline. GitHub supplies the available signing history for the configured projects.
+During signing, the release stays on **Waiting** with its round, filenames, numbered **Current** and **Next** milestones and elapsed time. **Your action needed** appears when the signing PC presents the file confirmation. Other selected releases show **Up next**. Use **Dismiss from Waiting** on a failed attempt to clear it for the signing team. Its original outcome remains in Archive. [Timing and retention](docs/setup.md#find-an-earlier-signing-attempt)
+
+![An approved release shows its signing round, current and next numbered steps, files and elapsed time](docs/screenshots/signing-progress.png)
+
+**Archive** keeps completed signing attempts, including failures and cancellations. A failed attempt and its successful retry each have their own row and GitHub build link. The defaults keep every attempt from the last **90 days** and at least the newest **120 attempts**. An entry is removed only when it exceeds both thresholds. **Setup → Archive retention** applies the same policy to shared dismissals on the updated coordinator. The minimum age is 31 days to cover GitHub's 30-day rerun window. Archive history is stored on this PC and is available offline.
 
 ![Archive showing a failed authorization and a successful retry as separate attempts](docs/screenshots/archive.png)
 

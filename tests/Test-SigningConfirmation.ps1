@@ -41,6 +41,8 @@ try {
     function Show-RenewalDialog { throw 'Unexpected renewal acknowledgement.' }
     function Show-SigningReadyDialog([string]$Message, [int]$Seconds) {
         $events.Add('ready')
+        $offset = if ($Batch -ceq 'setup') { 32 } else { 0 }
+        Assert-Result ($localChannel.View.ReadInt64($offset) -gt 0 -and $localChannel.View.ReadInt64($offset + 16) -eq 0) 'The local readiness event must precede SignTool.'
         Assert-Result ($Seconds -ge 1 -and $Seconds -le 120) 'The dialog timeout exceeded the signing window.'
         Assert-Result (![IO.File]::Exists($marker)) 'The child launched before the file confirmation.'
         foreach ($detail in @($project.repository, "#$($runData.run_number)", "ID $env:SOURCE_RUN", $runData.head_branch, "attempt $env:SOURCE_ATTEMPT",
@@ -95,8 +97,17 @@ try {
         $options = @{ StartInfo = $start; Certificate = $certificate; Policy = $policy; Deadline = $deadline; Receipts = $fixture.FullName; Batch = $Batch }
         $caught = $null
         $process = $null
-        try { $process = Start-ConfirmedSigningProcess @options 6>$null }
-        catch { $caught = $_.Exception.Message }
+        $localChannel = New-SigningProgressChannel
+        try {
+            Set-FixtureEnvironment SIGNBOUNCER_PROGRESS_CHANNEL $localChannel.Name
+            try { $process = Start-ConfirmedSigningProcess @options 6>$null }
+            catch { $caught = $_.Exception.Message }
+            $offset = if ($Batch -ceq 'setup') { 32 } else { 0 }
+            Assert-Result (($localChannel.View.ReadInt64($offset + 16) -ne 0) -eq [bool]$process) 'Signing was reported before the child process actually started.'
+            if ($Scenario -in 'decline','broken-dialog') {
+                Assert-Result ($localChannel.View.ReadInt64($offset + 24) -gt 0 -and !$localChannel.View.ReadInt64($offset + 8)) 'Cancelled dialog remained ready or emitted consent.'
+            }
+        } finally { $localChannel.View.Dispose(); $localChannel.Map.Dispose() }
         if ($process) {
             try {
                 Assert-Result ($process.WaitForExit(15000)) 'The marker child did not exit.'

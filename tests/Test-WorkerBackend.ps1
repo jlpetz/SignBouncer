@@ -70,7 +70,7 @@ try {
     # Exercise the wire protocol through a child PowerShell. Fake Git and GH transport functions never make a network request.
     # The dedicated checkout holds synthetic queue/runner functions; the actual review guards above run against the real library.
     @'
-param([string]$Adapter,[string]$Checkout,[string]$Action,[int]$SelectedAttempt)
+param([string]$Adapter,[string]$Checkout,[string]$Action,[int]$SelectedAttempt,[switch]$WithRetention)
 function git {
     $global:LASTEXITCODE = 0
     switch ($args[2]) {
@@ -86,25 +86,37 @@ function gh {
     $global:LASTEXITCODE = 0
     switch -wildcard ($args[-1]) {
         'user' { '{"login":"fixture-operator"}' }
-        'repos/fixture-owner/signer' { '{"full_name":"fixture-owner/signer","private":true,"default_branch":"main"}' }
+        'repos/fixture-owner/signer' { '{"full_name":"fixture-owner/signer","private":true,"default_branch":"main","permissions":{"push":true}}' }
         'repos/fixture-owner/signer/compare/*' { @{ status='identical'; merge_base_commit=@{sha='1'*40} } | ConvertTo-Json -Compress }
         'repos/other-owner/app/releases*' { '[{"draft":false,"tag_name":"v1.0.0","published_at":"2025-01-01T00:00:00Z"}]' }
         default { throw "Unexpected GitHub operation: $($args[-1])" }
     }
 }
-& $Adapter -Mode $Action -WorkerName Custom-Worker -WorkerCheckout $Checkout -Repository other-owner/app -RunId 777 -Attempt $SelectedAttempt
+& $Adapter -Mode $Action -WorkerName Custom-Worker -WorkerCheckout $Checkout -Repository other-owner/app -RunId 777 -Attempt $SelectedAttempt `
+    -WithRetention:$WithRetention -ExpectedDays 90 -ExpectedRecords 120 -ArchiveDays 33 -ArchiveRecords 5
 if (!$?) { exit 1 }
 '@ | Set-Content -LiteralPath (Join-Path $temp.FullName 'mock.ps1')
     @'
-function Get-SigningWaiting($Projects, [switch]$IncludeSetupFailures) {
+function Get-QueueDismissals { @{Days=90;Limit=120;Records=@{}} }
+function Set-QueueRetention($Days,$Records,$ExpectedDays,$ExpectedRecords) {
+    if ($Days -ne 33 -or $Records -ne 5 -or $ExpectedDays -ne 90 -or $ExpectedRecords -ne 120) { throw 'Wrong queue retention payload.' }
+}
+function Get-SigningWaiting($Projects, [switch]$IncludeSetupFailures, $DismissalState) {
     [pscustomobject]@{ Project=$Projects[0]; Repository='other-owner/app'; RunId=777; Attempt=2; Number=12; Ref='main'; Sha='a'*40
         CreatedAt=[DateTimeOffset]'2026-01-01T19:00:00Z'; WaitingSince=[DateTimeOffset]'2026-01-01T19:10:00Z'
-        Url='https://github.com/other-owner/app/actions/runs/777'; Batch='app'
+        Url='https://github.com/other-owner/app/actions/runs/777'; Batch='app'; Kind='SetupFailure'
         FailedStep=if ($IncludeSetupFailures) { 'Authorize the private signing request' } }
 }
 function Get-SelectedQueueItem($Projects,$Repo,$Run,$Attempt,[switch]$IncludeSetupFailures) {
-    if (!$IncludeSetupFailures -or $Repo -cne $Projects[0].repository -or $Run -ne 777 -or $Attempt -ne 2) { throw 'Stale setup failure.' }
+    if (!$IncludeSetupFailures) {
+        if ($Attempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
+        return @{ Kind = 'Pending' }
+    }
+    if ($Repo -cne $Projects[0].repository -or $Run -ne 777 -or $Attempt -ne 2) { throw 'Stale setup failure.' }
     @{ Kind='SetupFailure'; JobId=123 }
+}
+function Hide-FailedSigningQueueItem($Projects,$Repo,$Run,$Attempt) {
+    if ($Repo -cne $Projects[0].repository -or $Run -ne 777 -or $Attempt -ne 2) { throw 'Stale dismissal.' }
 }
 function Restart-SigningQueueItem($Item,[switch]$SetupFailure) {
     if (!$SetupFailure -or $Item.JobId -ne 123) { throw 'Unexpected retry.' }
@@ -116,16 +128,26 @@ if ($Mode -eq 'Register') { Write-Host 'Registration checked'; return }
 if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
 & $EventSink "Selected $SelectedRepository $SelectedRun $SelectedAttempt $Decision" '2026-01-01T19:11:00Z'
 '@ | Set-Content -LiteralPath (Join-Path $checkout 'SigningWorker.ps1')
-    function Invoke-AdapterFixture([string]$Action, [int]$Attempt = 2, [int]$ExitCode = 0) {
-        $output = & pwsh -NoLogo -NoProfile -NonInteractive -File (Join-Path $temp.FullName 'mock.ps1') (Join-Path $root 'tools/GuiWorker.ps1') $checkout $Action $Attempt
+    function Invoke-AdapterFixture([string]$Action, [int]$Attempt = 2, [int]$ExitCode = 0, [switch]$WithRetention) {
+        $output = & pwsh -NoLogo -NoProfile -NonInteractive -File (Join-Path $temp.FullName 'mock.ps1') (Join-Path $root 'tools/GuiWorker.ps1') $checkout $Action $Attempt -WithRetention:$WithRetention
         if ($LASTEXITCODE -ne $ExitCode) { throw "Unexpected exit code in $Action fixture $LASTEXITCODE. $output" }
         foreach ($line in $output) { $line | ConvertFrom-Json -DateKind String }
     }
     $status = Invoke-AdapterFixture Status
     Assert-Result ($status.type -ceq 'status' -and $status.connected -and $status.worker -ceq 'Custom-Worker') 'Invalid Status protocol.'
     $item = Invoke-AdapterFixture Queue
+    $queueWithSettings = @(Invoke-AdapterFixture Queue -WithRetention)
+    Assert-Result ($queueWithSettings.Count -eq 2 -and $queueWithSettings[0].type -ceq 'retention' -and $queueWithSettings[0].days -eq 90 -and
+        $queueWithSettings[0].records -eq 120 -and $queueWithSettings[0].canEdit -eq $true) 'Missing shared retention discovery.'
+    $savedSettings = Invoke-AdapterFixture Retention
+    Assert-Result ($savedSettings.type -ceq 'retention' -and $savedSettings.days -eq 33 -and $savedSettings.records -eq 5) 'Missing shared policy save acknowledgement.'
+    Assert-Result ($item.batch -ceq 'app' -and $item.batches.app.Count -eq 2 -and $item.batches.setup.Count -eq 1 -and
+        !$item.hasProgress -and !$item.isTag) 'Legacy checkout lost the planned rounds or advertised unsupported live progress.'
     Assert-Result ($item.failedStep -ceq 'Authorize the private signing request') 'Setup failure did not reach the GUI.'
     $retry = Invoke-AdapterFixture Retry
+    Assert-Result ($item.canDismiss -eq $true -and $item.kind -ceq 'SetupFailure') 'Missing shared dismissal action.'
+    Assert-Result ((Invoke-AdapterFixture Dismiss).message -match 'Dismissed other-owner/app run 777 attempt 2') 'Missing dismissal confirmation.'
+    Assert-Result ((Invoke-AdapterFixture Dismiss 1 1).message -eq 'Stale dismissal.') 'A stale dismissal was accepted.'
     Assert-Result ($retry.type -ceq 'trace' -and $retry.message -match 'accepted the retry') 'Setup recovery did not stop at a new approval.'
     $oldRetry = @(Invoke-AdapterFixture Retry 1 1)
     Assert-Result ($oldRetry[-1].message -match 'Stale setup failure') 'Stale setup failure was retried.'
@@ -140,6 +162,14 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
     $setup = @(Invoke-AdapterFixture Setup)
     Assert-Result (($setup.message -contains 'Registration checked') -and ($setup[-1].message -match 'complete')) 'Setup trace lost preflight output.'
     Write-Host 'Private signer scaffold, GUI worker modes and signing selection checks passed.'
+    @'
+param($Mode,$WorkerName,$EventSink,$SelectedRepository,$SelectedRun,$SelectedAttempt,$Decision,$ProgressSink,[switch]$RequirePending)
+if (!$RequirePending) { throw 'Missing confirmation bound to an existing approval gate.' }
+& $ProgressSink @{type='progress';repository=$SelectedRepository;runId=$SelectedRun;attempt=$SelectedAttempt;batch='app';phase='ready';at='2026-01-01T19:11:00Z'}
+'@ | Set-Content -LiteralPath (Join-Path $checkout 'SigningWorker.ps1')
+    $upgraded = Invoke-AdapterFixture Queue
+    $signal = @(Invoke-AdapterFixture Sign | Where-Object type -CEQ 'progress')
+    Assert-Result ($upgraded.hasProgress -and $signal.Count -eq 1 -and $signal[0].phase -ceq 'ready' -and $signal[0].attempt -eq 2) 'Upgraded checkout did not forward the verified progress record.'
 } finally {
     if ($temp.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
         $temp.Name.StartsWith('worker-contract-')) { Remove-Item -LiteralPath $temp.FullName -Recurse -Force }

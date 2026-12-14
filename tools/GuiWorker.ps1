@@ -1,16 +1,21 @@
 #requires -Version 7.6
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Status','Queue','Sign','Reject','Retry','Setup','Archive')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('Status','Queue','Sign','Reject','Retry','Dismiss','Retention','Setup','Archive')][string]$Mode,
     [Parameter(Mandatory)][string]$WorkerCheckout,
     [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z')][string]$WorkerName = [Environment]::MachineName,
     [string]$Repository,
     [long]$RunId,
     [int]$Attempt,
-    [ValidateRange(1,3650)][int]$ArchiveDays = 90,
+    [ValidateRange(31,3650)][int]$ArchiveDays = 90,
     [ValidateRange(1,1000)][int]$ArchiveRecords = 120,
     [object[]]$ArchiveKnown = @(),
-    [string[]]$ArchiveSkipped = @()
+    [string[]]$ArchiveSkipped = @(),
+    [hashtable]$ArchivePages,
+    [switch]$UseLocalArchive,
+    [switch]$WithRetention,
+    [int]$ExpectedDays,
+    [int]$ExpectedRecords
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -50,11 +55,13 @@ function Get-TrustedCheckout {
     $branch = & git -C $checkout branch --show-current 2>$null
     if ($LASTEXITCODE -or $branch -cne 'main') { throw 'Switch the trusted private signer checkout to main.' }
     $repoInfo = Read-GitHub "repos/$coordinator"
+    $script:canWriteCoordinator = $repoInfo.permissions.push -eq $true
     if ($repoInfo.full_name -ine $coordinator -or $repoInfo.private -ne $true -or $repoInfo.default_branch -cne 'main') {
         throw 'The configured coordinator must be a private repository with default branch main.'
     }
     $files = @('signing-host.json','signing-projects.json','signing-policy.json','SigningHost.ps1','SigningProjects.ps1',
         'SigningTools.ps1','SigningQueue.ps1','SigningWorker.ps1','WaitingConsole.ps1')
+    if (Test-Path -LiteralPath (Join-Path $checkout 'SigningProgress.ps1')) { $files += 'SigningProgress.ps1' }
     $null = & git -C $checkout ls-files --error-unmatch -- @files 2>$null
     if ($LASTEXITCODE) { throw 'The private checkout is missing tracked worker files. Commit the prepared template to private main and refresh the checkout.' }
     $changes = & git -C $checkout status --porcelain -- @files 2>$null
@@ -63,6 +70,11 @@ function Get-TrustedCheckout {
     if ($LASTEXITCODE -or $head -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Could not identify the private worker revision.' }
     $ancestry = Read-GitHub "repos/$coordinator/compare/${head}...main?per_page=1"
     if ($ancestry.status -cnotin 'identical','ahead' -or $ancestry.merge_base_commit.sha -cne $head) { throw 'The private worker revision must be on the coordinator main branch.' }
+    # PowerShell parameter discovery may execute dynamicparam. Inspect only the tracked, verified worker.
+    $script:workerParameters = (Get-Command (Join-Path $checkout 'SigningWorker.ps1')).Parameters
+    if ($workerParameters.ContainsKey('ProgressSink') -and 'SigningProgress.ps1' -cnotin $files) {
+        throw 'The private worker is missing its tracked signing progress helper.'
+    }
     if ($Mode -ceq 'Archive') { $script:archivePolicyRevision = $head }
     return $checkout
 }
@@ -97,7 +109,7 @@ try {
         Send-Record @{ type = 'status'; connected = $true; account = $account; worker = $WorkerName; message = $message }
         return
     }
-    if ($Mode -in 'Queue','Retry','Archive') {
+    if ($Mode -in 'Queue','Retry','Dismiss','Retention','Archive') {
         foreach ($script in 'SigningProjects.ps1','SigningQueue.ps1','WaitingConsole.ps1') { . (Join-Path $checkout $script) }
         $projects = @(Get-SigningProjects)
         if ($Mode -eq 'Archive') {
@@ -105,37 +117,69 @@ try {
             if (!(Get-Command -Name Write-SigningArchive -CommandType Function -ErrorAction SilentlyContinue)) {
                 . (Join-Path $PSScriptRoot 'SigningArchive.ps1')
             }
-            Write-SigningArchive $projects $ArchiveDays $ArchiveRecords $ArchiveKnown $archivePolicyRevision $ArchiveSkipped
+            Write-SigningArchive $projects $ArchiveDays $ArchiveRecords $ArchiveKnown $archivePolicyRevision $ArchiveSkipped $ArchivePages -UseLocalArchive:$UseLocalArchive
             return
         }
         # Older coordinator checkouts still support ordinary approvals. Only opted-in clients receive setup failures.
         $options = @{}
         if ((Get-Command Get-SigningWaiting).Parameters.ContainsKey('IncludeSetupFailures')) { $options.IncludeSetupFailures = $true }
+        $canDismiss = $canWriteCoordinator -and [bool](Get-Command Hide-FailedSigningQueueItem -CommandType Function -ErrorAction SilentlyContinue)
+        $hasPolicy = [bool](Get-Command Set-QueueRetention -CommandType Function -ErrorAction SilentlyContinue)
+        if ($Mode -eq 'Retention') {
+            if (!$hasPolicy -or !$canWriteCoordinator) { throw 'Saving shared retention requires an updated coordinator checkout and Contents write access.' }
+            Set-QueueRetention $ArchiveDays $ArchiveRecords $ExpectedDays $ExpectedRecords
+            Send-Record @{type='retention'; days=$ArchiveDays; records=$ArchiveRecords; canEdit=$true}
+            return
+        }
+        if ($Mode -eq 'Queue' -and $WithRetention -and $hasPolicy) {
+            $shared = Get-QueueDismissals
+            $options.DismissalState = $shared
+            Send-Record @{type='retention'; days=$shared.Days; records=$shared.Limit; canEdit=$canWriteCoordinator}
+        }
+        if ($Mode -eq 'Dismiss') {
+            if (!$canDismiss) { throw 'Dismiss requires an updated private coordinator checkout and write access to its queue state branch.' }
+            Hide-FailedSigningQueueItem $projects $Repository $RunId $Attempt
+            Send-Trace "Dismissed $Repository run $RunId attempt $Attempt from the shared Waiting list. Its release result stays in Archive."
+            return
+        }
         if ($Mode -eq 'Retry') {
-            if (!$options.IncludeSetupFailures) { throw 'Update the private coordinator checkout to retry a setup failure.' }
-            $failed = Get-SelectedQueueItem $projects $Repository $RunId $Attempt -IncludeSetupFailures
-            if ($failed.Kind -cne 'SetupFailure') { throw 'This attempt is no longer waiting for a setup repair. Refresh Waiting.' }
-            Restart-SigningQueueItem $failed -SetupFailure
+            $failed = Get-SelectedQueueItem $projects $Repository $RunId $Attempt @options
+            if ($failed.Kind -cnotin 'Retry','SetupFailure') { throw 'This signing job is no longer waiting for a retry. Refresh Waiting.' }
+            if ($failed.Kind -ceq 'SetupFailure') { Restart-SigningQueueItem $failed -SetupFailure } else { Restart-SigningQueueItem $failed }
             Send-Trace "GitHub accepted the retry for $Repository run $RunId. Refresh Waiting to approve the new attempt."
             return
         }
         $history = @{}
+        $hasProgress = $workerParameters.ContainsKey('ProgressSink')
         foreach ($item in (Get-SigningWaiting -Projects $projects @options)) {
             $files = @($item.Project.batches[$item.Batch])
             if ($item.Batch -ceq 'app' -and 'setup' -cin $item.Project.batches.Keys) { $files += $item.Project.batches.setup }
             $since = if ($item.WaitingSince) { $item.WaitingSince.ToUniversalTime().ToString('o') }
             Send-Record @{ type = 'item'; repository = $item.Repository; runId = $item.RunId; attempt = $item.Attempt
+                kind = $item.Kind; canDismiss = ($canDismiss -and $item.Kind -cin 'SetupFailure','Retry')
                 title = Get-SigningRowLabel $item; waitingSince = $since; submittedAt = $item.CreatedAt.ToUniversalTime().ToString('o')
+                batches = $item.Project.batches; batch = $item.Batch; isTag = $item.Ref -cne 'main'; hasProgress = $hasProgress
                 url = $item.Url; changesUrl = Get-ReviewLink $item; files = @($files); failedStep = $item.FailedStep }
         }
         return
     }
     $arguments = @{ WorkerName = $WorkerName; EventSink = { param($message,$at) Send-Trace $message $at } }
+    if ($Mode -ceq 'Sign' -and $workerParameters.ContainsKey('ProgressSink')) {
+        $arguments.ProgressSink = { param($record) Send-Record $record }
+    }
     if ($Mode -eq 'Setup') {
         $arguments.Mode = 'Register'
         Send-Trace 'Checking the SDK, minidriver, certificate and private runner registration.'
     } else {
         if ($Repository -cnotmatch $repoPattern -or $RunId -lt 1 -or $Attempt -lt 1) { throw 'Choose a release from Waiting and refresh if its attempt has changed.' }
+        if ($workerParameters.ContainsKey('RequirePending')) {
+            $arguments.RequirePending = $true
+        } else {
+            # Older worker versions can retry a completed selection. Verify the displayed attempt again before handing off.
+            foreach ($file in 'SigningProjects.ps1','SigningQueue.ps1') { . (Join-Path $checkout $file) }
+            $item = Get-SelectedQueueItem @(Get-SigningProjects) $Repository $RunId $Attempt
+            if ($item.Kind -cne 'Pending') { throw 'This signing request is no longer awaiting approval. Refresh Waiting.' }
+        }
         $arguments.Mode = 'Review'
         $arguments.SelectedRepository = $Repository
         $arguments.SelectedRun = $RunId

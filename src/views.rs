@@ -125,7 +125,7 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
     let checkbox = CheckBox::new()
         .is_checked(s.selected.contains(&id))
         .automation_name(format!("Select {} · {}", r.title, r.repository))
-        .is_enabled(r.failed_step.is_none() && s.active.is_none() && s.review.is_none())
+        .is_enabled(!r.retryable() && s.active.is_none() && s.review.is_none())
         .on_is_checked_changed(
             cx.callback(move |v: Option<bool>| Msg::Choose(choose.clone(), v.unwrap_or(false))),
         );
@@ -133,42 +133,147 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
         button("Build", Msg::Link(id.clone(), false), cx)
             .style(ButtonStyle::TextLink)
             .automation_name(format!("Open build for {}", r.title)),
-        button("Changes", Msg::Link(id, true), cx)
+        button("Changes", Msg::Link(id.clone(), true), cx)
             .is_enabled(r.changes_link().is_some())
             .style(ButtonStyle::TextLink)
             .automation_name(format!("Open changes for {}", r.title)),
     ));
     let now = Utc::now();
-    let times = StackPanel::new().spacing(3.).children((
-        bold(format!("Waiting {}", model::age(r.waiting_since, now)), 15.),
-        muted(if r.submitted_at.is_none() {
-            "Submission time unknown".into()
+    let idle = s.active.is_none() && s.review.is_none() && !s.onboarding.busy();
+    let running = match &s.active {
+        Some((Mode::Sign, Some(item))) if item.identity() == id => s.progress.as_ref(),
+        _ => None,
+    };
+    let up_next = s.batch.iter().any(|item| item.identity() == id);
+    let mut times: Vec<View> = Vec::new();
+    if running.is_none() {
+        let age = model::age(r.waiting_since, now);
+        let summary = if up_next {
+            "Up next".into()
+        } else if r.retryable() {
+            format!("Failed {age} ago")
         } else {
-            format!("Submitted {} ago", model::age(r.submitted_at, now))
-        }),
-    ));
+            format!("Waiting {age}")
+        };
+        times.push(bold(summary, 15.).into());
+    }
+    if let Some(at) = r.submitted_at {
+        times.push(muted(format!("Submitted {} ago", model::age(Some(at), now))).into());
+    }
+    times.push(links.into());
+    let heading = running.map_or_else(
+        || r.title.clone(),
+        |p| format!("{} · {}", r.title, p.heading(r)),
+    );
     let mut details: Vec<View> = vec![
         muted(format!("{}  /  Attempt {}", r.repository, r.attempt)).into(),
-        bold(&r.title, 18.).into(),
-        txt(r.files.join("   ·   "), 13.).into(),
+        bold(heading, 18.).is_text_selection_enabled(true).into(),
     ];
-    if let Some(step) = &r.failed_step {
-        details.push(txt(format!("Failed before signing · {step}"), 14.).into());
+    if let Some(p) = running {
+        if r.has_progress {
+            if p.outcome.is_none() {
+                details.push(
+                    txt(
+                        format!("Current   {}", p.current(&s.config.worker_name)),
+                        14.,
+                    )
+                    .is_text_selection_enabled(true)
+                    .into(),
+                );
+                if let Some(next) = p.next(&s.config.worker_name) {
+                    details.push(
+                        txt(format!("Next   {next}"), 14.)
+                            .is_text_selection_enabled(true)
+                            .into(),
+                    );
+                }
+            }
+            if let Some(files) = p.round_files(r) {
+                details.push(
+                    muted(files.join("   ·   "))
+                        .is_text_selection_enabled(true)
+                        .into(),
+                );
+            }
+        } else {
+            details.push(
+                txt(
+                    p.last_trace.as_deref().unwrap_or("Checking the release."),
+                    14.,
+                )
+                .is_text_selection_enabled(true)
+                .into(),
+            );
+            details.push(
+                muted("Update the private coordinator checkout for numbered progress.").into(),
+            );
+        }
+        let (label, start) = p
+            .approved
+            .map_or(("Elapsed since selection", p.started), |at| {
+                ("Elapsed since approval", at)
+            });
         details.push(
-            horizontal()
-                .children((
-                    button(
-                        "Project setup",
-                        Msg::Onboarding(onboarding::Message::Project(r.repository.clone())),
-                        cx,
-                    ),
-                    button("Retry failed job", Msg::Retry(r.identity()), cx).is_enabled(
-                        s.connected
-                            && s.active.is_none()
-                            && s.review.is_none()
-                            && !s.onboarding.busy(),
-                    ),
-                ))
+            muted(format!(
+                "{label}   {}",
+                progress::elapsed(start, p.finished.unwrap_or(now))
+            ))
+            .into(),
+        );
+    } else if !r.batches.app.is_empty() || !r.batches.setup.is_empty() {
+        let total = r.batches.rounds().count();
+        for (i, (_, files)) in r.batches.rounds().enumerate() {
+            details.push(
+                txt(
+                    format!("Round {} of {total}   {}", i + 1, files.join("   ·   ")),
+                    13.,
+                )
+                .into(),
+            );
+        }
+    } else {
+        details.push(txt(r.files.join("   ·   "), 13.).into());
+    }
+    if r.retryable() {
+        details.push(
+            txt(
+                r.failed_step.as_ref().map_or_else(
+                    || "A signing job failed. Its retained build can be retried.".into(),
+                    |step| format!("Failed before signing · {step}"),
+                ),
+                14.,
+            )
+            .into(),
+        );
+        let mut actions: Vec<View> = Vec::new();
+        if r.failed_step.is_some() {
+            actions.push(
+                button(
+                    "Project setup",
+                    Msg::Onboarding(onboarding::Message::Project(r.repository.clone())),
+                    cx,
+                )
+                .into(),
+            );
+        }
+        actions.push(
+            button("Retry failed job", Msg::Retry(id.clone()), cx)
+                .is_enabled(s.connected && idle)
+                .into(),
+        );
+        actions.push(
+            button("Dismiss from Waiting", Msg::Dismiss(id), cx)
+                .is_enabled(s.connected && idle && r.can_dismiss)
+                .into(),
+        );
+        if !r.can_dismiss {
+            details.push(muted("Shared dismissal needs the updated coordinator and private repository write access.").into());
+        }
+        details.push(
+            StackPanel::new()
+                .spacing(4.)
+                .children(actions)
+                .horizontal_alignment(HorizontalAlignment::Left)
                 .into(),
         );
     }
@@ -176,15 +281,22 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
         .grid_column(1)
         .spacing(4.)
         .children(details);
+    let mut cells: Vec<View> = vec![
+        text.into(),
+        StackPanel::new()
+            .spacing(3.)
+            .grid_column(2)
+            .children(times)
+            .into(),
+    ];
+    if running.is_none() && !r.retryable() && !up_next {
+        cells.push(checkbox.vertical_alignment(VerticalAlignment::Top).into());
+    }
     card(
         Grid::new()
             .columns([GridLength::Auto, GridLength::STAR, GridLength::Pixel(150.)])
             .column_spacing(8.)
-            .children((
-                checkbox.vertical_alignment(VerticalAlignment::Top),
-                text,
-                StackPanel::new().grid_column(2).children((times, links)),
-            )),
+            .children(cells),
     )
 }
 
@@ -230,13 +342,19 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
     let count = s.releases.len();
     let desc = if count == 1 { "request" } else { "requests" };
     let selected = s.selected.len();
-    let allowed = selected > 0 && s.connected && s.active.is_none();
+    let allowed = selected > 0 && s.connected && s.active.is_none() && !s.onboarding.busy();
     let subhead = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .children((
             StackPanel::new().spacing(3.).children((
                 bold(format!("{count} {desc}"), 19.),
-                muted(if selected == 0 {
+                muted(if matches!(s.active, Some((Mode::Sign, _))) {
+                    if s.batch.is_empty() {
+                        "Signing one release.".into()
+                    } else {
+                        format!("Signing one release · {} up next", s.batch.len())
+                    }
+                } else if selected == 0 {
                     "Select releases to review.".into()
                 } else {
                     format!("{selected} selected")

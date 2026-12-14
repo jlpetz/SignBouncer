@@ -19,6 +19,7 @@ fn embed_project_setup(out: &Path) {
         "template/signer/SigningConfirmation.ps1",
         "template/signer/SigningDigests.ps1",
         "template/signer/SigningHost.ps1",
+        "template/signer/SigningProgress.ps1",
         "template/signer/SigningProjects.ps1",
         "template/signer/SigningQueue.ps1",
         "template/signer/SigningTools.ps1",

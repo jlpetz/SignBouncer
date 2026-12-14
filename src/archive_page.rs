@@ -1,9 +1,9 @@
-use crate::archive::{Archive, Entry, Retention};
+use crate::archive::{Approval, Archive, Entry, Retention};
 use crate::backend::{self, Job};
 use crate::model::{Config, Event, Identity, Release};
 use crate::views::{bold, card, horizontal, muted, txt};
 use crate::{Console, Msg, Page};
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +22,19 @@ pub(super) enum Message {
     Days(String),
     Records(String),
     Save,
+    SavedPolicy(u64, Result<Retention, String>),
+    UseLatestPolicy,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Policy {
+    #[default]
+    Unknown,
+    Legacy,
+    Shared {
+        limits: Retention,
+        can_edit: bool,
+    },
 }
 
 pub(super) struct History {
@@ -35,6 +48,18 @@ pub(super) struct History {
     generation: u64,
     page: usize,
     prune_timer: Option<ComponentTimer>,
+    policy: Policy,
+    edit_base: Option<Retention>,
+    policy_job: Option<Arc<Job>>,
+    policy_generation: u64,
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        if let Some(job) = self.policy_job.take() {
+            job.stop();
+        }
+    }
 }
 
 impl History {
@@ -61,9 +86,81 @@ impl History {
             generation: 0,
             page: 0,
             prune_timer: None,
+            policy: Policy::Unknown,
+            edit_base: None,
+            policy_job: None,
+            policy_generation: 0,
         }
     }
 
+    pub fn reset_coordinator(&mut self) {
+        if let Some(job) = self.policy_job.take() {
+            job.stop();
+        }
+        self.policy_generation += 1;
+        self.policy = Policy::Unknown;
+        self.edit_base = None;
+        self.load_fields(self.data.retention);
+        self.settings_message.clear();
+    }
+
+    pub fn policy_generation(&self) -> u64 {
+        self.policy_generation
+    }
+
+    pub fn approval_at(&self, id: &Identity) -> Option<DateTime<Utc>> {
+        self.data.approval_at(id)
+    }
+
+    pub fn set_legacy_coordinator(&mut self, _config: &Config) {
+        self.policy = Policy::Legacy;
+    }
+
+    fn load_fields(&mut self, retention: Retention) {
+        self.days = retention.days.to_string();
+        self.records = retention.records.to_string();
+        self.edit_base = None;
+    }
+
+    pub fn observe_retention(&mut self, limits: Retention, can_edit: bool, demo: bool) {
+        if self.policy_job.is_some() {
+            return;
+        }
+        if self.edit_base.is_none() {
+            self.load_fields(limits);
+        }
+        if self.data.retention != limits {
+            if let Err(error) = self.save(&[], Some(limits), demo) {
+                self.settings_message = format!(
+                    "Could not apply the coordinator settings to the local archive. {error}"
+                );
+            } else {
+                self.invalidate();
+            }
+        }
+        self.policy = Policy::Shared { limits, can_edit };
+    }
+
+    fn dirty(&mut self) {
+        self.edit_base = self.edit_base.or(Some(match self.policy {
+            Policy::Shared { limits, .. } => limits,
+            _ => self.data.retention,
+        }));
+        self.settings_message.clear();
+    }
+
+    fn can_save(&self, s: &Console) -> bool {
+        if self.policy_job.is_some() {
+            return false;
+        }
+        match self.policy {
+            Policy::Unknown => s.demo || s.config.worker_checkout.is_empty(),
+            Policy::Legacy => true,
+            Policy::Shared { limits, can_edit } => {
+                s.connected && can_edit && self.edit_base.is_none_or(|base| base == limits)
+            }
+        }
+    }
     pub fn stop(&mut self) {
         if let Some(job) = self.sync_job.take() {
             self.generation += 1;
@@ -98,16 +195,80 @@ impl History {
         Ok(())
     }
 
-    // A failed setup row comes from a completed GitHub job. Persist that observation now even if the
+    fn record(
+        &mut self,
+        entries: &[Entry],
+        approval: Option<Approval>,
+        demo: bool,
+    ) -> Result<Vec<Entry>, String> {
+        if demo {
+            return self
+                .data
+                .apply(entries, None, approval, Utc::now())
+                .map_err(|e| e.to_string());
+        }
+        let (archive, completed) = Archive::record(entries, approval).map_err(|e| e.to_string())?;
+        self.data = archive;
+        self.page = self
+            .page
+            .min(self.data.entries.len().saturating_sub(1) / PAGE_SIZE);
+        Ok(completed)
+    }
+
+    /// Only a confirmed review and a terminal source workflow event contribute to elapsed time.
+    pub fn observe_progress(
+        &mut self,
+        release: &Release,
+        update: &crate::progress::Update,
+        demo: bool,
+    ) -> Result<Option<(Identity, DateTime<Utc>, String)>, String> {
+        let id = Identity(update.repository.clone(), update.run_id, update.attempt);
+        if id != release.identity() {
+            return Err("The timing event belongs to a different signing attempt.".into());
+        }
+        let approval = update
+            .approved_at
+            .filter(|_| self.approval_at(&id).is_none())
+            .map(|at| Approval {
+                repository: update.repository.clone(),
+                run_id: update.run_id,
+                attempt: update.attempt,
+                approved_at: at,
+            });
+        let terminal = update
+            .finished_at
+            .zip(update.conclusion.as_deref())
+            .filter(|_| update.phase == crate::progress::Phase::Complete)
+            .map(|(at, status)| {
+                let mut entry = Entry::from_release(release, status, at);
+                entry.finished_at = Some(at);
+                entry.failed_step = None;
+                entry
+            });
+        if approval.is_none() && terminal.is_none() {
+            return Ok(None);
+        }
+        let completed = self.record(terminal.as_slice(), approval, demo)?;
+        Ok(completed
+            .iter()
+            .find(|e| e.identity() == id)
+            .and_then(completion_trace))
+    }
+
+    // A retryable row comes from a failed GitHub signing job. Persist that observation now even if the
     // operator retries it immediately. A disappearance, a PIN prompt or an adapter error is not a run outcome.
     pub fn observe_failures(&mut self, releases: &[Release], demo: bool) {
         let entries: Vec<_> = releases
             .iter()
             .filter_map(|r| {
-                r.failed_step.as_ref()?;
+                if !r.retryable() {
+                    return None;
+                }
                 let at = r.waiting_since?;
                 if self.data.entries.iter().any(|e| {
-                    e.identity() == r.identity() && e.failed_step.is_some() && !e.files.is_empty()
+                    e.identity() == r.identity()
+                        && (r.failed_step.is_none() || e.failed_step.is_some())
+                        && !e.files.is_empty()
                 }) {
                     return None;
                 }
@@ -156,11 +317,10 @@ impl History {
         self.generation += 1;
         let generation = self.generation;
         let config = config.clone();
-        let known = self.data.entries.clone();
         let retention = self.data.retention;
         cx.spawn_background(move |_| {
             let mut entries = Vec::new();
-            let result = backend::run_archive(&config, retention, &known, &job, |e| {
+            let result = backend::run_archive(&config, retention, None, &job, |e| {
                 if let Event::Archived(entry) = e {
                     entries.push(*entry);
                 }
@@ -213,12 +373,30 @@ fn demo_history() -> Archive {
             files: vec![],
             failed_step: (status == "failure")
                 .then(|| "Authorize the private signing request".into()),
+            ..Default::default()
         };
-        Entry::from_release(&release, status, completed)
+        let mut entry = Entry::from_release(&release, status, completed);
+        entry.approved_at = Some(completed - chrono::Duration::seconds(248));
+        entry.finished_at = Some(completed);
+        entry
     });
     data.merge(&records, None, now)
         .expect("Demo archive entries are valid");
     data
+}
+
+fn completion_trace(e: &Entry) -> Option<(Identity, DateTime<Utc>, String)> {
+    Some((
+        e.identity(),
+        e.finished_at?,
+        format!(
+            "{} · {} · Elapsed since approval {}. {}",
+            e.title,
+            e.status,
+            e.elapsed()?,
+            e.url
+        ),
+    ))
 }
 
 pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Console>) {
@@ -233,29 +411,47 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
         Message::Synced(generation, entries, result) if h.generation == generation => {
             h.sync_job = None;
             let changed_during_sync = h.last_sync.is_none();
-            h.message = match (h.save(&entries, None, s.demo), result) {
-                (Err(e), _) => format!("Could not save release history. {e}"),
-                (Ok(()), Err(e)) => format!(
-                    "Some GitHub history could not be synced. Saved requests are available below. {e}"
-                ),
-                (Ok(()), Ok(())) => {
-                    format!("Last checked {}", Local::now().format("%Y-%m-%d %H:%M"))
+            let mut completed = Vec::new();
+            h.message = match h.record(&entries, None, s.demo) {
+                Err(e) => format!("Could not save release history. {e}"),
+                Ok(rows) => {
+                    completed = rows;
+                    match result {
+                        Err(e) => format!(
+                            "Some GitHub history could not be synced. Saved requests are available below. {e}"
+                        ),
+                        Ok(()) => {
+                            format!("Last checked {}", Local::now().format("%Y-%m-%d %H:%M"))
+                        }
+                    }
                 }
             };
             if changed_during_sync {
                 h.sync(&s.config, s.demo, false, cx);
             }
+            for (id, at, text) in completed.iter().rev().filter_map(completion_trace) {
+                s.trace_for(Some(id), at, text);
+            }
         }
         Message::Synced(..) => {}
         Message::Days(days) => {
+            if h.policy_job.is_some() || h.days == days {
+                return;
+            }
+            h.dirty();
             h.days = days;
-            h.settings_message.clear();
         }
         Message::Records(records) => {
+            if h.policy_job.is_some() || h.records == records {
+                return;
+            }
+            h.dirty();
             h.records = records;
-            h.settings_message.clear();
         }
         Message::Save => {
+            if h.policy_job.is_some() {
+                return;
+            }
             let limits = h
                 .days
                 .trim()
@@ -264,19 +460,81 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                 .zip(h.records.trim().parse().ok())
                 .ok_or_else(|| "Enter whole numbers for both limits.".to_string())
                 .and_then(|(d, r)| Retention::new(d, r));
-            match limits.and_then(|limits| h.save(&[], Some(limits), s.demo)) {
+            let limits = match limits {
+                Ok(v) => v,
+                Err(e) => {
+                    h.settings_message = e;
+                    return;
+                }
+            };
+            if let Policy::Shared {
+                limits: current,
+                can_edit,
+            } = h.policy
+            {
+                if !s.connected || !can_edit || h.edit_base.is_some_and(|base| base != current) {
+                    return;
+                }
+                let job = match Job::new() {
+                    Ok(job) => job,
+                    Err(e) => {
+                        h.settings_message = e;
+                        return;
+                    }
+                };
+                h.policy_job = Some(Arc::clone(&job));
+                h.policy_generation += 1;
+                let generation = h.policy_generation;
+                let config = s.config.clone();
+                h.settings_message = "Saving the private coordinator policy…".into();
+                cx.spawn_background(move |_| {
+                    Msg::Archive(Message::SavedPolicy(
+                        generation,
+                        backend::set_retention(&config, current, limits, &job),
+                    ))
+                });
+                return;
+            }
+            if h.policy == Policy::Unknown && !s.demo && !s.config.worker_checkout.is_empty() {
+                return;
+            }
+            match h.save(&[], Some(limits), s.demo) {
                 Ok(()) => {
-                    let Retention { records, days } = h.data.retention;
-                    let attempts = if records == 1 { "attempt" } else { "attempts" };
-                    let age = if days == 1 { "day" } else { "days" };
-                    h.settings_message = format!(
-                        "Saved. Keeping up to {records} {attempts} from the last {days} {age}."
-                    );
+                    h.load_fields(limits);
+                    h.settings_message = "Saved the local archive retention settings.".into();
                     h.stop();
                     h.invalidate();
                     h.sync(&s.config, s.demo, false, cx);
                 }
                 Err(e) => h.settings_message = e,
+            }
+        }
+        Message::SavedPolicy(generation, result) if generation == h.policy_generation => {
+            h.policy_job = None;
+            h.policy_generation += 1;
+            match result {
+                Ok(limits) => {
+                    h.stop();
+                    h.load_fields(limits);
+                    h.settings_message =
+                        "Saved the retention policy for this coordinator and its signing workers."
+                            .into();
+                    h.observe_retention(limits, true, s.demo);
+                    h.invalidate();
+                    h.sync(&s.config, s.demo, false, cx);
+                }
+                Err(error) => {
+                    h.settings_message = format!(
+                        "Could not confirm the shared retention update. Refresh Waiting to check the coordinator before retrying. {error}"
+                    );
+                }
+            }
+        }
+        Message::SavedPolicy(..) => {}
+        Message::UseLatestPolicy => {
+            if let Policy::Shared { limits, .. } = h.policy {
+                h.load_fields(limits);
+                h.settings_message.clear();
             }
         }
         Message::Page(page) => {
@@ -320,19 +578,27 @@ fn button(label: &str, message: Message, cx: &ViewContext<Console>) -> Button {
 
 pub(super) fn settings(s: &Console, cx: &ViewContext<Console>) -> View {
     let h = &s.history;
+    let edit = h.policy_job.is_none()
+        && match h.policy {
+            Policy::Unknown => s.demo || s.config.worker_checkout.is_empty(),
+            Policy::Legacy => true,
+            Policy::Shared { can_edit, .. } => can_edit && s.connected,
+        };
     let fields = Grid::new()
         .columns([GridLength::STAR, GridLength::STAR])
         .column_spacing(12.)
         .children((
             TextBox::new()
-                .header("Maximum age in days")
+                .header("Keep attempts for at least this many days")
+                .is_enabled(edit)
                 .text(&h.days)
                 .automation_id("archive-days")
                 .on_text_changed(
                     cx.callback(|v: Rc<str>| Msg::Archive(Message::Days(v.to_string()))),
                 ),
             TextBox::new()
-                .header("Maximum number of attempts")
+                .header("Keep at least this many newest attempts")
+                .is_enabled(edit)
                 .text(&h.records)
                 .automation_id("archive-records")
                 .on_text_changed(
@@ -342,10 +608,43 @@ pub(super) fn settings(s: &Console, cx: &ViewContext<Console>) -> View {
         ));
     let mut rows: Vec<View> = vec![
         bold("Archive retention", 20.).into(),
-        txt("The defaults keep 90 days and 120 attempts. Save to apply both limits to this Windows account’s archive. Older attempts are removed first. GitHub keeps its own run history.",14.).into(),
+        txt("An attempt is removed only when it is BOTH older than the selected age AND outside the newest selected count. The 31-day minimum covers GitHub’s 30-day workflow rerun window, keeping a dismissed attempt hidden while it can still be retried.",14.).is_text_selection_enabled(true).into(),
         fields.into(),
-        button("Save retention", Message::Save, cx).style(ButtonStyle::Accent).into(),
     ];
+    let scope = match h.policy {
+        Policy::Unknown if s.demo || s.config.worker_checkout.is_empty() => {
+            "Local archive settings. A connected coordinator can supply its shared settings."
+        }
+        Policy::Unknown => {
+            "Refresh Waiting to load retention settings from the private coordinator."
+        }
+        Policy::Legacy => {
+            "These settings apply to this Windows account. Update the private coordinator to share dismissal retention across workers."
+        }
+        Policy::Shared {
+            can_edit: false, ..
+        } => {
+            "The private coordinator supplies these settings for its workers and dismissal records. Editing requires write access to that repository."
+        }
+        Policy::Shared { .. } if !s.connected => {
+            "Reconnect to change the coordinator settings. Previously saved settings apply offline."
+        }
+        Policy::Shared { .. } => {
+            "Saving updates the private coordinator’s dismissal policy and the local archives of workers connected to it."
+        }
+    };
+    rows.push(muted(scope).is_text_selection_enabled(true).into());
+    let conflict = matches!(h.policy, Policy::Shared {limits,..} if h.edit_base.is_some_and(|base| base != limits));
+    if conflict {
+        rows.push(txt("Another change was saved while you were editing. Load the latest settings before editing again.", 14.).into());
+        rows.push(button("Load latest settings", Message::UseLatestPolicy, cx).into());
+    }
+    rows.push(
+        button("Save retention", Message::Save, cx)
+            .is_enabled(h.can_save(s))
+            .style(ButtonStyle::Accent)
+            .into(),
+    );
     if !h.settings_message.is_empty() {
         rows.push(
             muted(&h.settings_message)
@@ -426,6 +725,11 @@ pub(super) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
             .is_text_selection_enabled(true)
             .into(),
         ];
+        let elapsed = match entry.elapsed() {
+            Some(elapsed) => format!("Elapsed since approval · {elapsed}"),
+            None => "Elapsed since approval · unavailable".into(),
+        };
+        fields.push(txt(elapsed, 14.).is_text_selection_enabled(true).into());
         if let Some(step) = &entry.failed_step {
             fields.push(txt(step, 14.).is_text_selection_enabled(true).into());
         }
@@ -473,4 +777,102 @@ pub(super) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
         );
     }
     StackPanel::new().spacing(10.).children(rows).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::progress::{Phase, Update};
+
+    #[test]
+    fn shared_policy_changes_preserve_the_draft_and_require_a_fresh_base() {
+        let mut h = History::new(true);
+        let old = Retention::default();
+        let new = Retention::new(60, 3).unwrap();
+        h.observe_retention(old, true, true);
+        h.dirty();
+        h.days = "45".into();
+        h.observe_retention(new, false, true);
+        assert_eq!(h.data.retention, new);
+        assert_eq!(h.days, "45");
+        assert_eq!(h.edit_base, Some(old));
+        assert!(matches!(h.policy, Policy::Shared { limits,can_edit:false } if limits == new));
+        h.reset_coordinator();
+        assert_eq!(h.edit_base, None);
+        assert_eq!(h.days, "60");
+        assert!(matches!(h.policy, Policy::Unknown));
+    }
+
+    #[test]
+    fn failed_post_dispatch_attempt_enters_archive_before_dismissal_or_backfill() {
+        let now = Utc::now();
+        let mut h = History::new(true);
+        let mut release = crate::model::sample(now).0.remove(0);
+        release.kind = "Retry".into();
+        release.failed_step = None;
+        release.waiting_since = Some(now);
+        let id = release.identity();
+        h.observe_failures(&[release], true);
+        let entry = h.data.entries.iter().find(|e| e.identity() == id).unwrap();
+        assert_eq!(entry.status, "failure");
+        assert!(entry.finished_at.is_none());
+        assert!(entry.elapsed().is_none());
+    }
+
+    #[test]
+    fn live_duration_matches_final_trace_and_archived_elapsed_across_rounds() {
+        let mut history = History::new(true);
+        let now = Utc::now();
+        let release = crate::model::sample(now).0.remove(0);
+        let mut event = Update {
+            repository: release.repository.clone(),
+            run_id: release.run_id,
+            attempt: release.attempt,
+            phase: Phase::Dispatch,
+            batch: "app".into(),
+            at: now,
+            approved_at: Some(now),
+            finished_at: None,
+            conclusion: None,
+        };
+        assert!(
+            history
+                .observe_progress(&release, &event, true)
+                .unwrap()
+                .is_none()
+        );
+        event.batch = "setup".into();
+        event.at += chrono::Duration::seconds(120);
+        assert!(
+            history
+                .observe_progress(&release, &event, true)
+                .unwrap()
+                .is_none()
+        );
+        event.phase = Phase::Complete;
+        event.at += chrono::Duration::seconds(144);
+        event.finished_at = Some(event.at);
+        event.conclusion = Some("success".into());
+        let (id, observed, text) = history
+            .observe_progress(&release, &event, true)
+            .unwrap()
+            .unwrap();
+        let archived = history
+            .data
+            .entries
+            .iter()
+            .find(|e| e.identity() == id)
+            .unwrap();
+        assert_eq!(archived.elapsed().as_deref(), Some("4m 24s"));
+        assert!(text.contains("Elapsed since approval 4m 24s"));
+        assert_eq!(observed, event.at);
+        assert!(
+            history
+                .observe_progress(&release, &event, true)
+                .unwrap()
+                .is_none()
+        );
+        event.attempt += 1;
+        assert!(history.observe_progress(&release, &event, true).is_err());
+    }
 }

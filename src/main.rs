@@ -6,6 +6,7 @@ mod backend;
 mod journal;
 mod model;
 mod onboarding;
+mod progress;
 mod setup_bundle;
 mod views;
 
@@ -43,6 +44,8 @@ enum Msg {
     Choose(Identity, bool),
     Review(Mode),
     Retry(Identity),
+    Dismiss(Identity),
+    ProgressTick,
     Confirm,
     Back,
     Stop,
@@ -67,8 +70,12 @@ struct Console {
     notice: String,
     listening: bool,
     timer: Option<ComponentTimer>,
+    progress: Option<progress::State>,
+    progress_timer: Option<ComponentTimer>,
     releases: Vec<Release>,
     incoming: Vec<Release>,
+    queue_retention: Option<(archive::Retention, bool)>,
+    queue_policy_generation: u64,
     selected: HashSet<Identity>,
     review: Option<(Mode, Vec<Release>)>,
     batch: VecDeque<Release>,
@@ -139,15 +146,29 @@ impl Console {
         }
         self.timer = None;
         self.active = Some((mode, item.clone()));
+        if mode == Mode::Queue {
+            self.queue_retention = None;
+            self.queue_policy_generation = self.history.policy_generation();
+        }
+        self.progress = item.as_ref().filter(|_| mode == Mode::Sign).map(|r| {
+            let mut state = progress::State::new(r, Utc::now());
+            state.approved = self.history.approval_at(&r.identity());
+            state
+        });
+        self.progress_timer = self
+            .progress
+            .as_ref()
+            .map(|_| cx.set_timeout(Duration::from_secs(1), Msg::ProgressTick));
         self.stopped = false;
         let previous = self.status.clone();
         self.status = match mode {
             Mode::Status => "Checking GitHub connection".into(),
             Mode::Queue => "Refreshing waiting requests".into(),
             Mode::Setup => "Checking worker tools and registration".into(),
-            Mode::Sign => "Requesting signing approval".into(),
+            Mode::Sign => "Signing in progress".into(),
             Mode::Reject => "Rejecting the selected request".into(),
             Mode::Retry => "Retrying a failed signing request".into(),
+            Mode::Dismiss => "Dismissing the failed attempt from Waiting".into(),
         };
         match &item {
             Some(r) => self.trace_for(
@@ -171,7 +192,8 @@ impl Console {
                     self.connected = true;
                     self.account = "release-operator".into();
                 }
-                Mode::Sign | Mode::Reject | Mode::Retry => {
+                Mode::Sign => return,
+                Mode::Reject | Mode::Retry | Mode::Dismiss => {
                     if let Some(r) = &item {
                         self.trace_for(
                             Some(r.identity()),
@@ -228,10 +250,15 @@ impl Console {
 
     fn finish(&mut self, result: Result<(), String>, cx: &ComponentContext<Self>) {
         self.job = None;
+        self.progress = None;
+        self.progress_timer = None;
         let Some((mode, item)) = self.active.take() else {
             return;
         };
-        if matches!(mode, Mode::Sign | Mode::Reject | Mode::Retry) {
+        if matches!(
+            mode,
+            Mode::Sign | Mode::Reject | Mode::Retry | Mode::Dismiss
+        ) {
             self.history.invalidate();
         }
         if self.stopped {
@@ -264,13 +291,22 @@ impl Console {
                     self.status = "Disconnected".into();
                 }
                 Mode::Queue => {
+                    if !self.demo
+                        && self.queue_policy_generation == self.history.policy_generation()
+                    {
+                        if let Some((limits, can_edit)) = self.queue_retention.take() {
+                            self.history.observe_retention(limits, can_edit, false);
+                        } else {
+                            self.history.set_legacy_coordinator(&self.config);
+                        }
+                    }
                     self.releases = std::mem::take(&mut self.incoming);
                     self.history.observe_failures(&self.releases, self.demo);
                     self.history.sync(&self.config, self.demo, false, cx);
                     self.selected.retain(|id| {
                         self.releases
                             .iter()
-                            .any(|r| r.identity() == *id && r.failed_step.is_none())
+                            .any(|r| r.identity() == *id && !r.retryable())
                     });
                     self.status = if self.listening {
                         "Listening"
@@ -285,7 +321,7 @@ impl Console {
                     self.refresh(cx);
                     return;
                 }
-                Mode::Sign | Mode::Reject | Mode::Retry => {
+                Mode::Sign | Mode::Reject | Mode::Retry | Mode::Dismiss => {
                     if let Some(r) = item {
                         self.trace_for(
                             Some(r.identity()),
@@ -360,8 +396,12 @@ impl Component for Console {
             notice: String::new(),
             listening: true,
             timer: None,
+            progress: None,
+            progress_timer: None,
             releases,
             incoming: Vec::new(),
+            queue_retention: None,
+            queue_policy_generation: 0,
             selected: HashSet::new(),
             review: None,
             batch: VecDeque::new(),
@@ -448,6 +488,9 @@ impl Component for Console {
                     self.issue(format!("Cannot save worker settings. {e}"));
                     return;
                 }
+                if self.config.worker_checkout != self.draft.worker_checkout {
+                    self.history.reset_coordinator();
+                }
                 self.config = self.draft.clone();
                 self.history.stop();
                 self.history.invalidate();
@@ -482,7 +525,7 @@ impl Component for Console {
                 let items: Vec<_> = self
                     .releases
                     .iter()
-                    .filter(|r| r.failed_step.is_none() && self.selected.contains(&r.identity()))
+                    .filter(|r| !r.retryable() && self.selected.contains(&r.identity()))
                     .cloned()
                     .collect();
                 if !items.is_empty() {
@@ -490,7 +533,8 @@ impl Component for Console {
                     self.review = Some((mode, items));
                 }
             }
-            Msg::Retry(id) => {
+            Msg::Retry(ref id) | Msg::Dismiss(ref id) => {
+                let dismiss = matches!(msg, Msg::Dismiss(_));
                 if self.connected
                     && self.active.is_none()
                     && self.review.is_none()
@@ -498,10 +542,16 @@ impl Component for Console {
                     && let Some(r) = self
                         .releases
                         .iter()
-                        .find(|r| r.identity() == id && r.failed_step.is_some())
+                        .find(|r| {
+                            r.identity() == *id && r.retryable() && (!dismiss || r.can_dismiss)
+                        })
                         .cloned()
                 {
-                    self.start(Mode::Retry, Some(r), cx);
+                    self.start(
+                        if dismiss { Mode::Dismiss } else { Mode::Retry },
+                        Some(r),
+                        cx,
+                    );
                 }
             }
             Msg::Back => {
@@ -530,6 +580,9 @@ impl Component for Console {
                         Utc::now(),
                         "Stopping the local operation and clearing the remaining batch.",
                     );
+                } else if self.demo && self.active.is_some() {
+                    self.stopped = true;
+                    self.finish(Ok(()), cx);
                 }
             }
             Msg::Link(id, changes) => {
@@ -561,6 +614,13 @@ impl Component for Console {
                 },
             ) => {
                 let at = at.unwrap_or_else(Utc::now);
+                if let Some((Mode::Sign, Some(r))) = &self.active
+                    && request.as_ref() == Some(&r.identity())
+                    && !r.has_progress
+                    && let Some(progress) = &mut self.progress
+                {
+                    progress.last_trace = Some(message.clone());
+                }
                 let message = match github_at {
                     Some(github) => format!(
                         "{message} · GitHub {}",
@@ -571,6 +631,70 @@ impl Component for Console {
                     None => message,
                 };
                 self.trace_for(request, at, message)
+            }
+            Msg::Event(Some(request), Event::Progress(update)) => {
+                if let Some((Mode::Sign, Some(r))) = &self.active
+                    && request == r.identity()
+                    && update.repository == r.repository
+                    && update.run_id == r.run_id
+                    && update.attempt == r.attempt
+                    && r.batches.rounds().any(|(batch, _)| batch == update.batch)
+                    && let Some(progress) = &mut self.progress
+                {
+                    let r = r.clone();
+                    if progress.apply(&r, &update) && update.phase != progress::Phase::Complete {
+                        let line = format!(
+                            "{} · Step {}",
+                            progress.heading(&r),
+                            progress.current(&self.config.worker_name)
+                        );
+                        self.trace_for(Some(request), update.at, line);
+                    }
+                    match self.history.observe_progress(&r, &update, self.demo) {
+                        Ok(Some((id, at, text))) => self.trace_for(Some(id), at, text),
+                        Ok(None) => {}
+                        Err(e) => self.issue_for(
+                            Some(r.identity()),
+                            format!("Could not save release timing. {e}"),
+                        ),
+                    }
+                }
+            }
+            Msg::Event(None, Event::Progress(_)) => {}
+            Msg::Event(
+                _,
+                Event::Retention {
+                    days,
+                    records,
+                    can_edit,
+                },
+            ) => {
+                if matches!(self.active, Some((Mode::Queue, _)))
+                    && let Ok(limits) = archive::Retention::new(days, records)
+                {
+                    self.queue_retention = Some((limits, can_edit));
+                }
+            }
+            Msg::ProgressTick => {
+                if let Some((Mode::Sign, Some(r))) = &self.active
+                    && let Some(progress) = &self.progress
+                {
+                    if self.demo {
+                        if progress.outcome.is_some() {
+                            let id = r.identity();
+                            self.releases.retain(|entry| entry.identity() != id);
+                            self.finish(Ok(()), cx);
+                            return;
+                        }
+                        let update = progress.demo_next(r);
+                        let _ = cx.sender().send(Msg::Event(
+                            Some(r.identity()),
+                            Event::Progress(Box::new(update)),
+                        ));
+                    }
+                    self.progress_timer =
+                        Some(cx.set_timeout(Duration::from_secs(1), Msg::ProgressTick));
+                }
             }
             Msg::Event(
                 _,
@@ -607,7 +731,7 @@ impl Component for Console {
                     .iter()
                     .any(|r| r.identity() == item.identity())
                 {
-                    self.incoming.push(item);
+                    self.incoming.push(*item);
                 }
             }
             // Archive sync receives records on its own read-only channel.

@@ -1,7 +1,7 @@
 use crate::archive::{Entry, Retention};
 use crate::model::{Config, Event, Release};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::process::{Command, Stdio};
@@ -20,6 +20,7 @@ pub enum Mode {
     Sign,
     Reject,
     Retry,
+    Dismiss,
 }
 
 impl Mode {
@@ -31,6 +32,7 @@ impl Mode {
             Self::Sign => "Sign",
             Self::Reject => "Reject",
             Self::Retry => "Retry",
+            Self::Dismiss => "Dismiss",
         }
     }
 }
@@ -62,6 +64,7 @@ exit 0
 // Completed attempts without a signing job are immutable, too. Cache their IDs for this session only.
 // The worker includes the trusted private policy commit in each key so a revised allowlist is rescanned.
 static ARCHIVE_SKIPPED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static ARCHIVE_PAGES: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
 
 pub struct Job {
     handle: HANDLE,
@@ -128,6 +131,9 @@ pub fn run(
     emit: impl FnMut(Event),
 ) -> Result<(), String> {
     let mut args = json!({"Mode":mode.name(),"WorkerCheckout":config.worker_checkout,"WorkerName":config.worker_name});
+    if mode == Mode::Queue {
+        args["WithRetention"] = true.into();
+    }
     if let Some(r) = item {
         if !r.valid() {
             return Err("The request contains an invalid GitHub run identity.".into());
@@ -139,17 +145,44 @@ pub fn run(
     run_command(args, mode == Mode::Status, false, job, emit)
 }
 
+pub fn set_retention(
+    config: &Config,
+    expected: Retention,
+    proposed: Retention,
+    job: &Job,
+) -> Result<Retention, String> {
+    let args = json!({"Mode":"Retention","WorkerCheckout":config.worker_checkout,"WorkerName":config.worker_name,
+        "ExpectedDays":expected.days,"ExpectedRecords":expected.records,
+        "ArchiveDays":proposed.days,"ArchiveRecords":proposed.records});
+    let mut confirmed = None;
+    let mut detail = None;
+    let result = run_command(args, false, false, job, |event| match event {
+        Event::Retention { days, records, .. } => {
+            confirmed = Retention::new(days, records).ok();
+        }
+        Event::Trace { message, .. } => {
+            detail = Some(message);
+        }
+        _ => {}
+    });
+    result.map_err(|err| detail.unwrap_or(err))?;
+    confirmed.filter(|value| *value == proposed).ok_or_else(|| {
+        "The coordinator did not confirm the requested retention settings. Refresh Waiting.".into()
+    })
+}
+
 pub fn run_archive(
     config: &Config,
     retention: Retention,
-    known: &[Entry],
+    known: Option<&[Entry]>,
     job: &Job,
     emit: impl FnMut(Event),
 ) -> Result<(), String> {
     Retention::new(retention.days, retention.records)?;
     let cached: Vec<_> = known
+        .unwrap_or_default()
         .iter()
-        .filter(|entry| entry.number.is_some() && entry.valid())
+        .filter(|entry| entry.number.is_some() && entry.finished_at.is_some() && entry.valid())
         .map(|entry| {
             json!({"repository": entry.repository, "runId": entry.run_id,
             "attempt": entry.attempt, "updatedAt": entry.updated_at})
@@ -159,8 +192,13 @@ pub fn run_archive(
         .lock()
         .map_err(|_| "Archive cache unavailable.")?
         .clone();
+    let pages = ARCHIVE_PAGES
+        .lock()
+        .map_err(|_| "Archive pagination unavailable.")?
+        .clone();
     let args = json!({"Mode":"Archive", "WorkerCheckout":config.worker_checkout, "WorkerName":config.worker_name,
-        "ArchiveDays":retention.days, "ArchiveRecords":retention.records, "ArchiveKnown":cached, "ArchiveSkipped":skipped});
+        "ArchiveDays":retention.days, "ArchiveRecords":retention.records, "ArchiveKnown":cached, "ArchiveSkipped":skipped,
+        "ArchivePages":pages, "UseLocalArchive":known.is_none()});
     run_command(args, false, true, job, emit)
 }
 
@@ -222,15 +260,39 @@ fn run_command(
             let record: Value = serde_json::from_str(&line).map_err(|e| {
                 format!("Invalid worker response ({e}). Check the adapter version.")
             })?;
-            if archive && record["type"] == "archiveSkipped" {
+            if archive
+                && matches!(
+                    record["type"].as_str(),
+                    Some("archiveSkipped" | "archivePage")
+                )
+            {
                 let key = record["key"]
                     .as_str()
                     .filter(|s| {
-                        s.len() <= 256
+                        s.len() <= 320
                             && s.bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b":#._/-".contains(&b))
                     })
                     .ok_or("Invalid archive cache identity.")?;
+                if record["type"] == "archivePage" {
+                    let page = record["page"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|n| *n >= 2)
+                        .ok_or("Invalid archive page.")?;
+                    let mut pages = ARCHIVE_PAGES
+                        .lock()
+                        .map_err(|_| "Archive pagination unavailable.")?;
+                    if page == 2 {
+                        pages.remove(key);
+                    } else {
+                        if pages.len() >= 256 && !pages.contains_key(key) {
+                            pages.pop_first();
+                        }
+                        pages.insert(key.to_owned(), page);
+                    }
+                    continue;
+                }
                 let mut skipped = ARCHIVE_SKIPPED
                     .lock()
                     .map_err(|_| "Archive cache unavailable.")?;
@@ -345,7 +407,7 @@ mod tests {
         };
         let mut entries = Vec::new();
         let job = Job::new().unwrap();
-        run_archive(&config, Retention::default(), &[], &job, |event| {
+        run_archive(&config, Retention::default(), Some(&[]), &job, |event| {
             if let Event::Archived(entry) = event {
                 entries.push(*entry);
             }
@@ -353,12 +415,18 @@ mod tests {
         .unwrap();
         assert!(entries.iter().all(Entry::valid));
         let first_count = entries.len();
-        run_archive(&config, Retention::default(), &entries, &job, |event| {
-            assert!(
-                !matches!(event, Event::Archived(_)),
-                "unexpected change during repeat snapshot"
-            );
-        })
+        run_archive(
+            &config,
+            Retention::default(),
+            Some(&entries),
+            &job,
+            |event| {
+                assert!(
+                    !matches!(event, Event::Archived(_)),
+                    "unexpected change during repeat snapshot"
+                );
+            },
+        )
         .unwrap();
         println!("Read {first_count} archived signing attempts and refreshed the same checkout.");
     }
