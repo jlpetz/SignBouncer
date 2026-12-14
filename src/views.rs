@@ -104,6 +104,9 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
             12.,
         )
         .foreground(MUTED),
+        txt(concat!("SignBouncer v", env!("CARGO_PKG_VERSION")), 12.)
+            .foreground(MUTED)
+            .is_text_selection_enabled(true),
     ));
     Border::new()
         .background(NAVY)
@@ -577,9 +580,9 @@ fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
 
 pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
     cx.window_title(if s.demo {
-        concat!("SignBouncer v", env!("CARGO_PKG_VERSION"), " — Demo")
+        "SignBouncer — Demo"
     } else {
-        concat!("SignBouncer v", env!("CARGO_PKG_VERSION"))
+        "SignBouncer"
     });
     let mut visuals = WindowVisuals::new()
         .client_size(1040., 740.)
