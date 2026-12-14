@@ -35,9 +35,13 @@ jobs:
           if (!$manifest) { throw 'Missing a versioned WinGet manifest.' }
           "MANIFEST_PATH=$($manifest.FullName)" >> $env:GITHUB_ENV
           "PACKAGE_VERSION=$($manifest.Name)" >> $env:GITHUB_ENV
-          if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+          $cli = Get-Command winget.exe -ErrorAction SilentlyContinue
+          if (!$cli -or [version]((& $cli --version).TrimStart('v')) -lt [version]'1.28.0') {
             Install-Module Microsoft.WinGet.Client -Repository PSGallery -Scope CurrentUser -Force
             Repair-WinGetPackageManager -Latest
+            $installDir = (Get-AppxPackage Microsoft.DesktopAppInstaller).InstallLocation
+            $env:PATH = "$installDir;$env:PATH"
+            $installDir >> $env:GITHUB_PATH
           }
           $PSNativeCommandUseErrorActionPreference = $true
           winget --version
