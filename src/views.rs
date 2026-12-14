@@ -577,9 +577,9 @@ fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
 
 pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
     cx.window_title(if s.demo {
-        "SignBouncer — Demo"
+        concat!("SignBouncer v", env!("CARGO_PKG_VERSION"), " — Demo")
     } else {
-        "SignBouncer"
+        concat!("SignBouncer v", env!("CARGO_PKG_VERSION"))
     });
     let mut visuals = WindowVisuals::new()
         .client_size(1040., 740.)
