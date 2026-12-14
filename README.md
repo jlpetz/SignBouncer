@@ -2,7 +2,7 @@
 
 ![SignBouncer](docs/images/signbouncer-banner.svg)
 
-SignBouncer brings release signing requests from your GitHub projects into one queue on the Windows 11 PC with your YubiKey. Open **Waiting** to review each build and its changes, then approve one release or several at once. Before each signing round, the app lists the files and asks you to confirm that it can use the key. Each project’s release workflow keeps its executables and receives a small signature file for each one.
+SignBouncer is a Windows 11 desktop app that brings release signing requests from multiple GitHub projects into one shared queue. On the PC with your YubiKey, open **Waiting** to review each build and its changes, then approve one release or several at once. Before each signing round, the app lists the files and asks you to confirm that it can use the key. Each project’s release workflow keeps its executables and receives a small signature file for each one.
 
 ![Waiting filtered to two Orbit releases, with separate waiting and submission times and links to each build](docs/screenshots/waiting.png)
 
