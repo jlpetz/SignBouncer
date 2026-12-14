@@ -468,7 +468,13 @@ impl Component for Console {
             trace_scroll: ElementRef::new(),
         };
         if input.demo {
-            console.app_update = app_update::Status::Available("0.2.2".into());
+            let patch = env!("CARGO_PKG_VERSION_PATCH").parse::<u64>().unwrap();
+            console.app_update = app_update::Status::Available(format!(
+                "{}.{}.{}",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                env!("CARGO_PKG_VERSION_MINOR"),
+                patch + 1
+            ));
         } else {
             cx.spawn_background(|_| Msg::AppUpdateResult(app_update::check()));
         }

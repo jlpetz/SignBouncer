@@ -23,7 +23,7 @@ To explore the real interface with sample data, open PowerShell in the extracted
 .\SignBouncer.exe --demo
 ```
 
-The app screenshots use this local demo. Its example update to v0.2.2 illustrates what a newer release looks like.
+The screenshots show the v0.2.1 desktop demo with an example update to v0.2.2.
 
 ## Connect a worker
 
