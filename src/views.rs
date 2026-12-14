@@ -104,6 +104,9 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
             12.,
         )
         .foreground(MUTED),
+        txt(concat!("SignBouncer v", env!("CARGO_PKG_VERSION")), 12.)
+            .foreground(MUTED)
+            .is_text_selection_enabled(true),
     ));
     Border::new()
         .background(NAVY)
