@@ -1,0 +1,68 @@
+name: Test WinGet manifest
+
+on:
+  pull_request:
+    paths:
+      - 'packaging/winget/**'
+      - '.github/workflows/winget.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/winget/**'
+      - '.github/workflows/winget.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  install:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare WinGet on the hosted VM
+        run: |
+          $manifest = Get-ChildItem -Directory -LiteralPath packaging/winget |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$manifest) { throw 'Missing a versioned WinGet manifest.' }
+          "MANIFEST_PATH=$($manifest.FullName)" >> $env:GITHUB_ENV
+          "PACKAGE_VERSION=$($manifest.Name)" >> $env:GITHUB_ENV
+          if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+            Install-Module Microsoft.WinGet.Client -Repository PSGallery -Scope CurrentUser -Force
+            Repair-WinGetPackageManager -Latest
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          winget --version
+          winget settings --enable LocalManifestFiles
+
+      - name: Validate the manifest and install with dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          winget validate --manifest $env:MANIFEST_PATH
+          winget install --manifest $env:MANIFEST_PATH --dependency-source winget --scope user --silent --accept-source-agreements --accept-package-agreements --disable-interactivity
+
+      - name: Verify the installed app and uninstall through WinGet
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{C18567D9-5EA0-43BE-9FC1-8B2BD8F1F4F7}_is1'
+          $entry = Get-ItemProperty -LiteralPath $arp
+          if ($entry.DisplayName -cne "SignBouncer $env:PACKAGE_VERSION" -or $entry.DisplayVersion -cne $env:PACKAGE_VERSION) {
+            throw 'Add/Remove Programs did not register the expected name and version.'
+          }
+          $exe = Join-Path $entry.InstallLocation 'SignBouncer.exe'
+          $signature = Get-AuthenticodeSignature -LiteralPath $exe
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -cne $env:PACKAGE_VERSION) {
+            throw 'Installed executable failed its signature, timestamp or version check.'
+          }
+          winget uninstall --manifest $env:MANIFEST_PATH --scope user --silent --accept-source-agreements --disable-interactivity
+          if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $arp)) {
+            throw 'Uninstall left the application or its registration behind.'
+          }
