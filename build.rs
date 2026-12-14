@@ -48,7 +48,7 @@ fn embed_project_setup(out: &Path) {
 }
 
 fn main() {
-    println!("cargo::rerun-if-changed=assets/signbouncer.ico");
+    println!("cargo::rerun-if-changed=assets/SignBouncer.ico");
     println!("cargo::rerun-if-changed=packaging/signbouncer.rc");
     let target = env::var("TARGET").unwrap();
     let mut rc = find_msvc_tools::find(&target, "rc.exe")
@@ -72,7 +72,7 @@ fn main() {
         .expect("Run the Windows SDK resource compiler");
     assert!(status.success(), "Windows resource compilation failed");
     println!(
-        "cargo::rustc-link-arg-bin=signbouncer={}",
+        "cargo::rustc-link-arg-bin=SignBouncer={}",
         resource.display()
     );
 }

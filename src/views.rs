@@ -699,7 +699,7 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
     let icon = ICON.get_or_init(|| {
         let path = std::env::current_exe()
             .ok()?
-            .with_file_name("signbouncer.ico");
+            .with_file_name("SignBouncer.ico");
         path.is_file().then(|| path.to_string_lossy().into_owned())
     });
     if let Some(path) = icon {

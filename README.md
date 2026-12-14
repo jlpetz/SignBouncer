@@ -2,7 +2,7 @@
 
 ![SignBouncer](docs/images/signbouncer-banner.svg)
 
-A Windows 11 desktop app for signing GitHub releases with a YubiKey. Open **Waiting**, review the build and its changes, select one or more releases, then approve. When a signing request is ready on your PC, the worker shows which files will use the key. The application repository keeps its executables and receives a small signature file for each one.
+SignBouncer is a Windows 11 desktop app that brings release signing requests from multiple GitHub projects into one shared queue. On the PC with your YubiKey, open **Waiting** to review each build and its changes, then approve one release or several at once. Before each signing round, the app lists the files and asks you to confirm that it can use the key. Each project’s release workflow keeps its executables and receives a small signature file for each one.
 
 ![Waiting filtered to two Orbit releases, with separate waiting and submission times and links to each build](docs/screenshots/waiting.png)
 
@@ -20,10 +20,10 @@ Download the signed installer or portable ZIP from the latest release. Each rele
 To explore the real interface with sample data, open PowerShell in the extracted directory.
 
 ```powershell
-.\signbouncer.exe --demo
+.\SignBouncer.exe --demo
 ```
 
-The app screenshots use this local demo. Its example update to v0.2.2 illustrates what a newer release looks like.
+The screenshots show the v0.2.1 desktop demo with an example update to v0.2.2.
 
 ## Connect a worker
 
@@ -73,7 +73,7 @@ Build on x64 Windows 11 with Visual Studio C++ build tools, a Windows SDK and Ru
 
 ```powershell
 cargo build --release --locked
-.\target\release\signbouncer.exe --demo
+.\target\release\SignBouncer.exe --demo
 ```
 
 The checked-in workflows build this application and can sign its own releases through your private worker. A small, single-executable source example and the private coordinator template are included. [Source workflow example](template/source/README.md) · [Setup and release rehearsal](docs/setup.md)

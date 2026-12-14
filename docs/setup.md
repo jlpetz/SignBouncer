@@ -68,7 +68,7 @@ git -C $checkout branch -M main
 git -C $checkout push -u origin main
 ```
 
-Omit `-InstallerFile` when signing just one executable and pass that filename to `-AppFiles`. For SignBouncer itself, use `-AppFiles 'signbouncer.exe','uninstaller.exe' -InstallerFile 'setup.exe'`. Check `signing-policy.json` against the certificate's SHA-256 fingerprint through a trusted channel. The private repository's writers control code executed on the signing host.
+Omit `-InstallerFile` when signing just one executable and pass that filename to `-AppFiles`. For SignBouncer itself, use `-AppFiles 'signbouncer.exe','uninstaller.exe' -InstallerFile 'setup.exe'`. Its signing requests use the lowercase filename, and the installer and portable ZIP deliver `SignBouncer.exe`. Check `signing-policy.json` against the certificate's SHA-256 fingerprint through a trusted channel. The private repository's writers control code executed on the signing host.
 
 ## Connect GitHub
 
@@ -98,7 +98,7 @@ Fine-grained reader tokens belong to one resource owner. On a shared trusted coo
 
 ## Connect the desktop
 
-For a portable installation, extract the ZIP into a fresh folder and open `signbouncer.exe`. SignBouncer saves your worker settings and log history under `%LOCALAPPDATA%\SignBouncer`.
+For a portable installation, extract the ZIP into a fresh folder and open `SignBouncer.exe`. SignBouncer saves your worker settings and log history under `%LOCALAPPDATA%\SignBouncer`.
 
 On the signing PC, clone the prepared private coordinator. In SignBouncer **Setup**, enter the absolute checkout path and the worker name. Leave the computer-name default on a new PC. The registration uses your existing GitHub login. If SDK or minidriver installation is required, use a separate elevated PowerShell window just for machine setup, then return to the ordinary desktop.
 

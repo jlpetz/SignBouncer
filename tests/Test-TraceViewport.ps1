@@ -1,7 +1,7 @@
 #Requires -Version 7.6
 # Run on a connected Windows desktop with Windows App Runtime installed. The demo generates local events only.
 [CmdletBinding()]
-param([string]$Executable = "$PSScriptRoot/../target/release/signbouncer.exe")
+param([string]$Executable = "$PSScriptRoot/../target/release/SignBouncer.exe")
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes

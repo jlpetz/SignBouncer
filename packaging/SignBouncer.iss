@@ -21,8 +21,8 @@ MinVersion=10.0.22000
 OutputBaseFilename=setup
 SignedUninstaller=yes
 SignedUninstallerDir={#UninstallerTemplates}
-SetupIconFile=..\assets\signbouncer.ico
-UninstallDisplayIcon={app}\signbouncer.exe
+SetupIconFile=..\assets\SignBouncer.ico
+UninstallDisplayIcon={app}\SignBouncer.exe
 VersionInfoVersion={#NumericVersion}
 VersionInfoProductName=SignBouncer
 VersionInfoDescription=SignBouncer installer
@@ -38,7 +38,7 @@ Type: files; Name: "{app}\signingapp.exe"
 Type: files; Name: "{autoprograms}\SigningApp.lnk"
 
 [Icons]
-Name: "{autoprograms}\SignBouncer"; Filename: "{app}\signbouncer.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\SignBouncer"; Filename: "{app}\SignBouncer.exe"; WorkingDir: "{app}"
 
 [Messages]
 FinishedLabel=SignBouncer is installed. The desktop app requires the x64 Windows App Runtime 2, version 2.6.4 or later in the 2.x series. Open the setup guide in the installation folder to connect a worker.
