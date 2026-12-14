@@ -1,4 +1,5 @@
 #requires -Version 7.6
+. "$PSScriptRoot/SigningProgress.ps1"
 
 function Write-SigningEvent([string]$Message, $GitHubAt) {
     $stamp = 'yyyy-MM-dd HH:mm:ss zzz'
@@ -27,6 +28,8 @@ function Start-SelectedSigningRunner([string]$RunnerDirectory, $Item) {
     $start.WorkingDirectory = $RunnerDirectory
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
+    $null = $start.Environment.Remove('SIGNBOUNCER_PROGRESS_CHANNEL')
+    if ($Item.ProgressChannelName) { $start.Environment['SIGNBOUNCER_PROGRESS_CHANNEL'] = $Item.ProgressChannelName }
     if ($EventSink) {
         $start.CreateNoWindow = $true
         $start.RedirectStandardOutput = $start.RedirectStandardError = $true
@@ -121,6 +124,7 @@ function Invoke-SigningSelection($Item, [ValidateSet('approved', 'rejected')][st
     $label = Get-SigningRowLabel $selected
     $retried = $selected.Kind -eq 'Retry'
     $attempt = $selected.Attempt
+    $progressState = @{ lastRank = -1; approvedAt = $null; channel = $null }
     $selectionTime = [Diagnostics.Stopwatch]::StartNew()
     Write-SigningEvent "Selected $label. Checking its GitHub signing request."
     if ($retried) {
@@ -128,11 +132,14 @@ function Invoke-SigningSelection($Item, [ValidateSet('approved', 'rejected')][st
         Restart-SigningQueueItem -Item $selected
         $attempt++
         Write-SigningEvent "Waiting for GitHub to open the approval for attempt $attempt."
+    } elseif ($Decision -ceq 'approved') {
+        Send-SigningProgress $progressState $selected check
     }
     $runner = $null
     $seen = [Collections.Generic.HashSet[string]]::new()
     $lastStage = ''
     $lastPrivateMessage = ''
+    $verified = $false
     $readFailures = 0
     $firstGateWait = [Diagnostics.Stopwatch]::StartNew()
     try {
@@ -145,6 +152,7 @@ function Invoke-SigningSelection($Item, [ValidateSet('approved', 'rejected')][st
                 $gate = $null
                 if ([int]$run.run_attempt -eq $attempt -and $run.status -ne 'completed') {
                     $selected.Attempt = $attempt
+                    if ($retried -and !$seen.Count -and $Decision -ceq 'approved') { Send-SigningProgress $progressState $selected check }
                     $active = @($run.Stage -split ', ')
                     if ($expected -and ($run.status -eq 'waiting' -or "sign-$expected / request" -cin $active -or
                         "sign-$expected" -cin $active -or (!$retried -and !$runner))) {
@@ -163,28 +171,44 @@ function Invoke-SigningSelection($Item, [ValidateSet('approved', 'rejected')][st
                 continue
             }
             if ([int]$run.run_attempt -gt $attempt) { throw "Another attempt has replaced the selection for $label." }
-            if (!$runner -and !$gate -and $firstGateWait.Elapsed.TotalMinutes -ge 5) {
+            if (!$verified -and !$runner -and !$gate -and $firstGateWait.Elapsed.TotalMinutes -ge 5) {
                 throw "GitHub has not shown the selected approval yet. Keep listening for $label. $($selected.Url)"
             }
             if ([int]$run.run_attempt -lt $attempt) { Start-Sleep -Seconds 5; continue }
+            $selected.Attempt = $attempt
+            Read-LocalSigningProgress $progressState $selected
             if ($run.status -eq 'completed') {
+                if ($Decision -ceq 'approved') {
+                    Send-SigningProgress $progressState $selected complete $run.updated_at $run.conclusion
+                }
                 $link = $run.FailedJobUrl ?? $selected.Url
-                Write-SigningEvent "$label ended with $($run.conclusion), $(Format-QueueAge $selectionTime.Elapsed) after selection. $link" $run.updated_at
+                if ($ProgressSink) {
+                    Write-SigningEvent "$label ended with $($run.conclusion). $link" $run.updated_at
+                } else {
+                    Write-SigningEvent "$label ended with $($run.conclusion), $(Format-QueueAge $selectionTime.Elapsed) after selection. $link" $run.updated_at
+                }
                 if ($FailOnError -and ($run.conclusion -ne 'success' -or !$seen.Count)) { throw "The selected review ended without successful signing. $link" }
                 return
             }
-            if ($runner -and $run.VerificationConclusion -and $run.VerificationConclusion -ne 'skipped') {
+            if (!$ProgressSink -and $runner -and $run.VerificationConclusion -and $run.VerificationConclusion -ne 'skipped') {
                 Write-SigningEvent "Release verification for $label ended with $($run.VerificationConclusion), $(Format-QueueAge $selectionTime.Elapsed) after selection. $($selected.Url)" $run.VerifiedAt
                 if ($FailOnError -and $run.VerificationConclusion -ne 'success') { throw "Release verification failed. $($selected.Url)" }
                 return
             }
             if ($gate -and -not $seen.Contains($gate.Batch)) {
+                if ($verified) { throw 'GitHub returned a signing approval after verification. Refresh Waiting.' }
                 # The operator picked one release. Its installer is the sole automatic follow-up to the application.
                 if ($gate.Batch -cne $expected) { throw "The signing stage for $label changed. Open Waiting and select it again." }
                 $selected.Batch = $gate.Batch
                 # Bring up the local listener before consuming approval, including any separate-account password prompt.
                 if ($Decision -eq 'approved' -and !$runner) {
                     Write-SigningEvent 'Starting the local GitHub Actions runner for this release.'
+                    if ($ProgressSink) {
+                        try {
+                            $progressState.channel = New-SigningProgressChannel
+                            $selected | Add-Member -NotePropertyName ProgressChannelName -NotePropertyValue $progressState.channel.Name
+                        } catch { Write-SigningEvent 'Desktop signing readiness updates unavailable. Watching GitHub stages.' }
+                    }
                     $runner = & $RunnerFactory $selected
                     if (!$runner -or $runner.HasExited) { throw "The signing runner could not start for $label." }
                 }
@@ -195,10 +219,15 @@ function Invoke-SigningSelection($Item, [ValidateSet('approved', 'rejected')][st
                     return
                 }
                 $null = $seen.Add($gate.Batch)
+                # A selection resumed at the installer cannot claim its approval started the entire attempt.
+                if (!$progressState.approvedAt -and ($gate.Batch -ceq 'app' -or $run.FirstApprovalIsSetup -eq $true)) {
+                    $progressState.approvedAt = [DateTimeOffset]::UtcNow
+                }
+                Send-SigningProgress $progressState $selected dispatch
                 $files = $selected.Project.batches[$selected.Batch] -join ', '
                 Write-SigningEvent "Approved $files for $label. Waiting for GitHub to dispatch and validate the signing request."
                 $lastPrivateMessage = ''
-            } elseif (-not $retried -and -not $runner -and -not $gate) {
+            } elseif (-not $verified -and -not $retried -and -not $runner -and -not $gate) {
                 throw "This release is no longer waiting for your approval. Refresh Waiting."
             }
             if ($run.Stage -and $lastStage -ne $run.Stage) {
@@ -211,9 +240,15 @@ function Invoke-SigningSelection($Item, [ValidateSet('approved', 'rejected')][st
                 }
                 Write-SigningEvent $message $run.StageAt
             }
+            $releasePhase = $run.ReleasePhase
+            if ($Decision -ceq 'approved' -and $releasePhase -cin 'package','verify','publish') {
+                Send-SigningProgress $progressState $selected $releasePhase ($run.ReleasePhaseAt ?? $run.StageAt)
+            }
             if ($runner -and $run.PrivateRunId -and $seen.Contains($selected.Batch)) {
                 try {
                     $progress = Get-PrivateSigningProgress -RunId $run.PrivateRunId
+                    Read-LocalSigningProgress $progressState $selected
+                    Send-SigningProgress $progressState $selected $progress.Phase $progress.EventAt
                     if ($progress.Message -cne $lastPrivateMessage) {
                         Write-SigningEvent $progress.Message $progress.EventAt
                         $lastPrivateMessage = $progress.Message
@@ -224,10 +259,24 @@ function Invoke-SigningSelection($Item, [ValidateSet('approved', 'rejected')][st
                     $lastPrivateMessage = 'unavailable'
                 }
             }
-            Start-Sleep -Seconds 12
+            if ($ProgressSink -and $runner -and $run.VerificationConclusion -and $run.VerificationConclusion -cne 'skipped') {
+                # Hardware work is over. A tag may still be publishing, so release the runner and watch the run's final result.
+                Read-LocalSigningProgress $progressState $selected
+                Stop-SelectedSigningRunner $runner
+                $runner = $null
+                $verified = $true
+            }
+            if ($progressState.channel -and $runner) {
+                # Surface the local dialog promptly without increasing the GitHub API polling rate.
+                for ($i = 0; $i -lt 48; $i++) {
+                    Read-LocalSigningProgress $progressState $selected
+                    Start-Sleep -Milliseconds 250
+                }
+            } else { Start-Sleep -Seconds 12 }
         }
     } finally {
-        if ($runner) { Stop-SelectedSigningRunner $runner }
+        try { if ($runner) { Stop-SelectedSigningRunner $runner } }
+        finally { if ($progressState.channel) { $progressState.channel.View.Dispose(); $progressState.channel.Map.Dispose() } }
     }
 }
 

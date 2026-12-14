@@ -23,8 +23,8 @@ impl Default for Retention {
 
 impl Retention {
     pub fn new(days: u32, records: u32) -> Result<Self, String> {
-        if !(1..=3650).contains(&days) || !(1..=1000).contains(&records) {
-            return Err("Enter 1–3650 archive days and 1–1000 records.".into());
+        if !(31..=3650).contains(&days) || !(1..=1000).contains(&records) {
+            return Err("Enter 31–3650 archive days and 1–1000 records.".into());
         }
         Ok(Self { days, records })
     }
@@ -42,6 +42,10 @@ pub struct Entry {
     pub url: String,
     pub updated_at: DateTime<Utc>,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub submitted_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -100,6 +104,8 @@ impl Entry {
             url: format!("{}/attempts/{}", release.url, release.attempt),
             updated_at,
             status: status.to_owned(),
+            approved_at: None,
+            finished_at: None,
             submitted_at: release.submitted_at,
             waiting_since: release.waiting_since,
             reference: None,
@@ -108,6 +114,15 @@ impl Entry {
             files: release.files.clone(),
         }
     }
+
+    pub fn elapsed(&self) -> Option<String> {
+        let (start, finish) = (self.approved_at?, self.finished_at?);
+        (start <= finish).then(|| crate::progress::elapsed(start, finish))
+    }
+}
+
+fn first_timestamp(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    a.into_iter().chain(b).min()
 }
 
 fn terminal(status: &str) -> Option<&'static str> {
@@ -135,9 +150,41 @@ fn terminal(status: &str) -> Option<&'static str> {
 pub struct Archive {
     pub retention: Retention,
     pub entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approvals: Vec<Approval>,
+}
+
+// Keep the accepted review timestamp even if the GUI closes before the workflow finishes.
+// GitHub's review list has no approval timestamps. Queue entry and job start times include different intervals.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Approval {
+    pub repository: String,
+    pub run_id: u64,
+    pub attempt: u32,
+    pub approved_at: DateTime<Utc>,
+}
+
+impl Approval {
+    fn key(&self) -> (String, u64, u32) {
+        (
+            self.repository.to_ascii_lowercase(),
+            self.run_id,
+            self.attempt,
+        )
+    }
 }
 
 impl Archive {
+    pub fn observed_approval(&self, id: &Identity) -> bool {
+        self.approvals.iter().any(|a| {
+            a.repository.eq_ignore_ascii_case(&id.0) && a.run_id == id.1 && a.attempt == id.2
+        }) || self
+            .entries
+            .iter()
+            .any(|e| e.identity() == *id && e.approved_at.is_some())
+    }
+
     pub fn load() -> io::Result<Self> {
         Self::update(&[], None)
     }
@@ -146,12 +193,29 @@ impl Archive {
         Self::update_at(&Config::folder()?, observations, retention, Utc::now())
     }
 
+    pub fn record(
+        observations: &[Entry],
+        approval: Option<Approval>,
+    ) -> io::Result<(Self, Vec<Entry>)> {
+        Self::transaction(&Config::folder()?, observations, None, approval, Utc::now())
+    }
+
     fn update_at(
         folder: &Path,
         observations: &[Entry],
         retention: Option<Retention>,
         now: DateTime<Utc>,
     ) -> io::Result<Self> {
+        Self::transaction(folder, observations, retention, None, now).map(|(archive, _)| archive)
+    }
+
+    fn transaction(
+        folder: &Path,
+        observations: &[Entry],
+        retention: Option<Retention>,
+        approval: Option<Approval>,
+        now: DateTime<Utc>,
+    ) -> io::Result<(Self, Vec<Entry>)> {
         fs::create_dir_all(folder)?;
         // All instances hold the same OS file lock for the entire read/merge/replace transaction.
         // Dropping the handle on error or process exit releases it. Never delete the lock file.
@@ -169,7 +233,14 @@ impl Archive {
             Err(error) => return Err(error),
         };
         let mut current = previous.clone();
-        current.merge(observations, retention, now)?;
+        // Version 0.1.0 accepted lower positive values for this Windows account. Upgrade
+        // those settings in the same transaction, so later workers see the new minimum.
+        if (1..=3650).contains(&current.retention.days)
+            && (1..=1000).contains(&current.retention.records)
+        {
+            current.retention.days = current.retention.days.max(31);
+        }
+        let completed = current.apply(observations, retention, approval, now)?;
         if current != previous {
             let temporary = folder.join("archive.json.tmp");
             // A crash may have left the uncommitted file from the last writer.
@@ -193,7 +264,7 @@ impl Archive {
             }
             result?;
         }
-        Ok(current)
+        Ok((current, completed))
     }
 
     pub fn merge(
@@ -202,6 +273,16 @@ impl Archive {
         retention: Option<Retention>,
         now: DateTime<Utc>,
     ) -> io::Result<()> {
+        self.apply(observations, retention, None, now).map(|_| ())
+    }
+
+    pub fn apply(
+        &mut self,
+        observations: &[Entry],
+        retention: Option<Retention>,
+        approval: Option<Approval>,
+        now: DateTime<Utc>,
+    ) -> io::Result<Vec<Entry>> {
         let limit = retention.unwrap_or(self.retention);
         Retention::new(limit.days, limit.records).map_err(io::Error::other)?;
         let mut attempts = BTreeMap::new();
@@ -226,11 +307,23 @@ impl Archive {
             }
             attempts.insert(key, incoming);
         }
+        let mut starts: BTreeMap<_, Approval> = BTreeMap::new();
+        for a in self.approvals.iter().chain(approval.as_ref()) {
+            starts
+                .entry(a.key())
+                .and_modify(|old| old.approved_at = old.approved_at.min(a.approved_at))
+                .or_insert_with(|| a.clone());
+        }
+        for (key, entry) in &mut attempts {
+            if let Some(finished_at) = entry.finished_at {
+                if let Some(start) = starts.remove(key) {
+                    entry.approved_at = first_timestamp(entry.approved_at, Some(start.approved_at));
+                }
+                entry.updated_at = finished_at;
+            }
+        }
         let cutoff = now - Duration::days(i64::from(limit.days));
-        let mut retained: Vec<_> = attempts
-            .into_values()
-            .filter(|r| r.updated_at > cutoff)
-            .collect();
+        let mut retained: Vec<_> = attempts.into_values().collect();
         retained.sort_unstable_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
@@ -238,10 +331,28 @@ impl Archive {
                 .then_with(|| b.run_id.cmp(&a.run_id))
                 .then_with(|| b.attempt.cmp(&a.attempt))
         });
-        retained.truncate(limit.records as usize);
+        let recent = retained.partition_point(|e| e.updated_at >= cutoff);
+        retained.truncate(recent.max(limit.records as usize));
+        let known: std::collections::BTreeSet<_> = self
+            .entries
+            .iter()
+            .filter(|e| e.elapsed().is_some())
+            .map(Entry::identity)
+            .collect();
+        let completed = retained
+            .iter()
+            .filter(|e| e.elapsed().is_some() && !known.contains(&e.identity()))
+            .cloned()
+            .collect();
+        // A GitHub workflow can wait or run for up to 35 days after approval. Allow the full
+        // retention interval after that for the workstation to reconnect and observe completion.
+        self.approvals = starts
+            .into_values()
+            .filter(|a| a.approved_at >= cutoff - Duration::days(35))
+            .collect();
         self.entries = retained;
         self.retention = limit;
-        Ok(())
+        Ok(completed)
     }
 }
 
@@ -252,6 +363,8 @@ fn merge_attempt(old: Entry, new: Entry) -> Entry {
         (new, old)
     };
     latest.number = latest.number.or(earlier.number);
+    latest.approved_at = first_timestamp(latest.approved_at, earlier.approved_at);
+    latest.finished_at = latest.finished_at.or(earlier.finished_at);
     latest.submitted_at = latest.submitted_at.or(earlier.submitted_at);
     latest.reference = latest.reference.or(earlier.reference);
     latest.sha = latest.sha.or(earlier.sha);
@@ -309,6 +422,8 @@ mod tests {
             url: format!("https://github.com/fixture/source/actions/runs/{id}/attempts/{attempt}"),
             updated_at: at(day),
             status: result.into(),
+            approved_at: None,
+            finished_at: None,
             submitted_at: Some(at(day - 1)),
             waiting_since: None,
             reference: Some("main".into()),
@@ -379,9 +494,14 @@ mod tests {
         assert_eq!(archive.entries[0].updated_at, first.updated_at);
         assert_eq!(archive.entries[0].failed_step, first.failed_step);
         archive
-            .merge(&[], Some(Retention::new(20, 3).unwrap()), at(21))
+            .merge(
+                &[entry(10, 1, 32, "success")],
+                Some(Retention::new(31, 1).unwrap()),
+                at(33),
+            )
             .unwrap();
-        assert!(archive.entries.is_empty());
+        assert_eq!(archive.entries[0].run_id, 10);
+        assert_eq!(archive.entries.len(), 1);
     }
 
     #[test]
@@ -416,23 +536,58 @@ mod tests {
     #[test]
     fn retention_limits_apply_on_count_and_age_and_survive_restart() {
         assert_eq!(Retention::default(), Retention::new(90, 120).unwrap());
-        for (days, records) in [(0, 1), (3651, 1), (1, 0), (1, 1001)] {
+        for (days, records) in [(0, 120), (30, 120), (3651, 120), (90, 0), (90, 1001)] {
             assert!(Retention::new(days, records).is_err());
         }
         let tmp = Folder::create();
-        let limit = Retention::new(15, 2).unwrap();
-        let data: Vec<_> = [1, 10, 12, 18]
-            .into_iter()
-            .map(|d| entry(d as u64, 1, d, "success"))
+        let limit = Retention::new(31, 2).unwrap();
+        let data: Vec<_> = (1..=35u64)
+            .map(|id| entry(id, 1, if id <= 33 { 10 } else { 16 }, "success"))
             .collect();
         let archive = Archive::update_at(&tmp.0, &data, Some(limit), at(20)).unwrap();
-        assert_eq!(archive.entries, [data[3].clone(), data[2].clone()]);
-        let reloaded = Archive::update_at(&tmp.0, &[], None, at(27)).unwrap();
+        assert_eq!(archive.entries.len(), 35);
+        assert_eq!(archive.entries[0].run_id, 35);
+        assert_eq!(archive.entries[34].run_id, 1);
+        let reloaded = Archive::update_at(&tmp.0, &[], None, at(42)).unwrap();
         assert_eq!(reloaded.retention, limit);
-        assert_eq!(reloaded.entries, [data[3].clone()]);
+        assert_eq!(reloaded.entries, [data[34].clone(), data[33].clone()]);
+        assert_eq!(
+            Archive::update_at(&tmp.0, &[], None, at(100))
+                .unwrap()
+                .entries,
+            reloaded.entries
+        );
         let stored: Archive =
             serde_json::from_slice(&fs::read(tmp.0.join("archive.json")).unwrap()).unwrap();
         assert_eq!(stored, reloaded);
+    }
+
+    #[test]
+    fn a_busy_day_keeps_every_attempt_and_both_limits_must_be_exceeded() {
+        let mut archive = Archive::default();
+        let recent: Vec<_> = (1..=121).map(|id| entry(id, 1, 9, "success")).collect();
+        archive.merge(&recent, None, at(10)).unwrap();
+        assert_eq!(archive.entries.len(), 121);
+        archive.merge(&[], None, at(100)).unwrap();
+        assert_eq!(archive.entries.len(), 120);
+        assert_eq!(archive.entries.last().unwrap().run_id, 2);
+    }
+
+    #[test]
+    fn valid_legacy_retention_below_the_floor_is_upgraded_on_disk() {
+        let tmp = Folder::create();
+        let file = tmp.0.join("archive.json");
+        fs::write(
+            &file,
+            br#"{"retention":{"days":7,"records":12},"entries":[]}"#,
+        )
+        .unwrap();
+        let upgraded = Archive::update_at(&tmp.0, &[], None, at(5)).unwrap();
+        assert_eq!(upgraded.retention, Retention::new(31, 12).unwrap());
+        assert_eq!(
+            serde_json::from_slice::<Archive>(&fs::read(&file).unwrap()).unwrap(),
+            upgraded
+        );
     }
 
     #[test]
@@ -458,5 +613,59 @@ mod tests {
         fs::write(&path, b"{\"entries\":[]}").unwrap();
         assert!(Archive::update_at(&tmp.0, &[entry(9, 1, 3, "success")], None, at(4)).is_err());
         assert_eq!(fs::read(path).unwrap(), br#"{"entries":[]}"#);
+    }
+
+    #[test]
+    fn restart_then_backfill_records_elapsed_once_for_the_approved_attempt() {
+        let tmp = Folder::create();
+        let approved = at(2) + Duration::seconds(19);
+        let start = Approval {
+            repository: "fixture/source".into(),
+            run_id: 5,
+            attempt: 2,
+            approved_at: approved,
+        };
+        let arrived = |observations: &[Entry], approval| {
+            Archive::transaction(&tmp.0, observations, None, approval, at(4)).unwrap()
+        };
+        assert!(arrived(&[], Some(start.clone())).1.is_empty());
+        let mut second_round = start;
+        second_round.approved_at += Duration::seconds(180);
+        assert!(arrived(&[], Some(second_round)).1.is_empty());
+        let mut first_attempt = entry(5, 1, 1, "failure");
+        first_attempt.finished_at = Some(at(1));
+        assert!(arrived(&[first_attempt], None).1.is_empty());
+        let mut success = entry(5, 2, 2, "success");
+        success.finished_at = Some(approved + Duration::seconds(244));
+        let (saved, trace) = arrived(std::slice::from_ref(&success), None);
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].elapsed().as_deref(), Some("4m 4s"));
+        assert_eq!(trace[0].approved_at, Some(approved));
+        assert_eq!(trace[0].updated_at, success.finished_at.unwrap());
+        assert!(saved.approvals.is_empty());
+        assert!(arrived(std::slice::from_ref(&success), None).1.is_empty());
+        assert_eq!(arrived(&[], None).0, saved);
+    }
+
+    #[test]
+    fn legacy_history_loads_without_inferring_an_approval_time() {
+        let tmp = Folder::create();
+        let old = entry(3, 1, 1, "success");
+        assert!(old.submitted_at.is_some());
+        fs::write(
+            tmp.0.join("archive.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "retention":{"days":90,"records":120}, "entries":[old]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (saved, trace) = Archive::transaction(&tmp.0, &[], None, None, at(2)).unwrap();
+        assert!(saved.entries[0].elapsed().is_none());
+        assert!(trace.is_empty());
+        let mut inconsistent = old;
+        inconsistent.approved_at = Some(at(2));
+        inconsistent.finished_at = Some(at(1));
+        assert!(inconsistent.elapsed().is_none());
     }
 }

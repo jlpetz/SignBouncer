@@ -40,6 +40,8 @@ jobs:
         run: ./tests/Test-SigningArchive.ps1
       - name: Test the local signing confirmation
         run: ./tests/Test-SigningConfirmation.ps1
+      - name: Test interactive signing progress and final release timing
+        run: ./tests/Test-SigningProgress.ps1
       - name: Exercise the detached signing protocol with disposable keys
         run: ./packaging/Test-Signing.ps1
       - name: Read the Cargo package version

@@ -70,63 +70,99 @@ function Get-ArchiveEntry($Project, $Run, [int]$LatestAttempt, [string]$Base, $S
         type='archived'; repository=$Project.repository; runId=[long]$Run.id; attempt=[int]$Run.run_attempt; number=[long]$Run.run_number
         title="$($Project.displayName) #$($Run.run_number) · $label · $($Run.head_sha.Substring(0,7))"
         url="https://github.com/$($Project.repository)/actions/runs/$($Run.id)/attempts/$($Run.run_attempt)"
-        updatedAt=$Run.updated_at; submittedAt=$State.submittedAt; waitingSince=$gates[0].created_at
+        updatedAt=$Run.updated_at; finishedAt=$Run.updated_at; submittedAt=$State.submittedAt; waitingSince=$gates[0].created_at
         reference=$Run.head_branch; sha=$Run.head_sha; status=$status; failedStep=$failedStep
     }
 }
 
-function Write-SigningArchive($Projects, [int]$Days, [int]$Records, $Known, [string]$PolicyRevision, [string[]]$Skipped = @()) {
+# Keep all recent attempts plus the newest configured count across the allowlisted sources.
+function Get-ArchiveFloor($Rows, $Cutoff, [int]$Records) {
+    if ($Rows.Count -lt $Records) { return [DateTimeOffset]::MinValue }
+    $rank = ($Rows.Values.when | Sort-Object -Descending)[$Records - 1]
+    if ($rank -lt $Cutoff) { return $rank }
+    return $Cutoff
+}
+
+function Write-SigningArchive($Projects, [int]$Days, [int]$Records, $Known, [string]$PolicyRevision, [string[]]$Skipped = @(), $PageHints = $null, [switch]$UseLocalArchive) {
     $cutoff = [DateTimeOffset]::UtcNow.AddDays(-$Days)
-    # A rerun can start up to 30 days after creation; an attempt can take up to 35 days including approvals.
-    $created = $cutoff.AddDays(-65).ToString('yyyy-MM-dd')
     $runs = [Collections.Generic.List[object]]::new()
     $rows = @{}
     $inspected = [Collections.Generic.HashSet[string]]::new([string[]]@($Skipped | Where-Object { $_ }), [StringComparer]::Ordinal)
     $partial = [Collections.Generic.List[string]]::new()
+    if ($UseLocalArchive) {
+        # Read the atomic local snapshot directly. Large retained histories never traverse the child process input pipe.
+        $index = Join-Path $env:LOCALAPPDATA 'SignBouncer/archive.json'
+        if (Test-Path -LiteralPath $index -PathType Leaf) {
+            $stream = [IO.File]::Open($index, 'Open', 'Read', [IO.FileShare]'ReadWrite,Delete')
+            try {
+                $doc = [Text.Json.JsonDocument]::Parse($stream)
+                try {
+                    foreach ($e in $doc.RootElement.GetProperty('entries').EnumerateArray()) {
+                        $number = [Text.Json.JsonElement]::new()
+                        if (!$e.TryGetProperty('number', [ref]$number) -or $number.ValueKind -ne 'Number') { continue }
+                        $finish = [Text.Json.JsonElement]::new()
+                        if (!$e.TryGetProperty('finishedAt', [ref]$finish) -or $finish.ValueKind -ne 'String') { continue }
+                        $repo = $e.GetProperty('repository').GetString()
+                        if ($repo -cnotin $Projects.repository) { continue }
+                        $id = $e.GetProperty('runId').GetUInt64()
+                        $attempt = $e.GetProperty('attempt').GetUInt32()
+                        $rows["${repo}#${id}#$attempt"] = @{when=$e.GetProperty('updatedAt').GetDateTimeOffset(); entry=$null}
+                    }
+                } finally { $doc.Dispose() }
+            } finally { $stream.Dispose() }
+        }
+    }
     foreach ($existing in $Known) {
-        if ($existing.repository -cin $Projects.repository -and $existing.updatedAt -and [DateTimeOffset]$existing.updatedAt -ge $cutoff) {
+        if ($existing.repository -cin $Projects.repository -and $existing.updatedAt) {
             $rows["$($existing.repository)#$($existing.runId)#$($existing.attempt)"] = @{
                 when=[DateTimeOffset]$existing.updatedAt; entry=$null
             }
         }
     }
+    $floor = Get-ArchiveFloor $rows $cutoff $Records
+    $cursors = @{}
     foreach ($project in $Projects) {
         $path = "repos/$($project.repository)/actions/workflows/$($project.workflow)/runs"
-        foreach ($event in 'workflow_dispatch','push') {
-            $query = "event=$event&created=%3E%3D$created&per_page=100"
-            if ($event -ceq 'workflow_dispatch') { $query += '&branch=main' }
-            try {
-                # GitHub limits filtered workflow searches to 1,000 results for each query.
-                for ($page = 1; $page -le 10; $page++) {
-                    $result = Read-GitHub "${path}?${query}&page=$page"
-                    foreach ($run in $result.workflow_runs) {
-                        if ((Test-QueueSource $run $project) -and $run.event -ceq $event -and $run.id -gt 0 -and
-                            $run.run_attempt -gt 0 -and $run.run_number -gt 0 -and $run.updated_at -and [DateTimeOffset]$run.updated_at -ge $cutoff) {
-                            $runs.Add(@{ run=$run; project=$project; when=[DateTimeOffset]$run.updated_at })
-                        }
+        $key = "${PolicyRevision}:$($project.repository)/$($project.workflow):${Days}:$Records"
+        $page = 1
+        $resume = if ($PageHints -and $PageHints[$key]) { [Math]::Max(2,[int]$PageHints[$key]) } else { 2 }
+        # Always inspect the newest page. Rotate through older pages so busy repositories can exceed
+        # 1,000 runs without a filtered GitHub search. Prior attempts may end as late as creation + 65 days.
+        try {
+            for ($n = 0; $n -lt 4; $n++) {
+                $result = Read-GitHub "${path}?per_page=100&page=$page"
+                foreach ($run in $result.workflow_runs) {
+                    if ((Test-QueueSource $run $project) -and $run.id -gt 0 -and $run.run_attempt -gt 0 -and
+                        $run.run_number -gt 0 -and $run.updated_at -and [DateTimeOffset]$run.updated_at -ge $floor) {
+                        $runs.Add(@{run=$run; project=$project; when=[DateTimeOffset]$run.updated_at; key=$key})
                     }
-                    if ($result.workflow_runs.Count -lt 100) { break }
-                    if ($page -eq 10) { $partial.Add("$($project.repository) reached GitHub's 1,000-run search limit for $event."); break }
-                    if ($result.total_count -and $page * 100 -ge $result.total_count) { break }
                 }
-            } catch { $partial.Add("$($project.repository) history lookup failed. $($_.Exception.Message)"); break }
-        }
+                $last = $result.workflow_runs | Select-Object -Last 1
+                if ($result.workflow_runs.Count -lt 100 -or ($result.total_count -and $page * 100 -ge $result.total_count) -or
+                    ($last.created_at -and ([DateTimeOffset]$last.created_at).AddDays(65) -lt $floor)) {
+                    $cursors[$key] = 2
+                    break
+                }
+                $page = if ($page -eq 1) { $resume } else { $page + 1 }
+                $cursors[$key] = $page
+            }
+        } catch { $partial.Add("$($project.repository) history lookup failed. $($_.Exception.Message)") }
     }
-    # Cache hits require no detail requests. Cap cold/large refreshes to protect the operator's API quota.
-    $state = @{ budget=[Math]::Clamp(3 * $Records + 20, 50, 400) }
-    :candidates foreach ($candidate in ($runs | Sort-Object { $_.when } -Descending)) {
+    # Both page scans and expensive attempt/job requests have a per-refresh budget. Cached terminal
+    # rows and prior negative qualifications let the next refresh advance after a cold or interrupted scan.
+    $state = @{budget=[Math]::Clamp(3 * $Records + 20, 50, 400)}
+    $exhausted = $false
+    foreach ($candidate in ($runs | Sort-Object { $_.when } -Descending)) {
         $latest = $candidate.run
-        $state.submittedAt = $latest.created_at
         $project = $candidate.project
+        $state.submittedAt = $latest.created_at
         $base = "repos/$($project.repository)/actions/runs/$($latest.id)"
-        if ($rows.Count -ge $Records) {
-            $floor = ($rows.Values.when | Sort-Object -Descending)[$Records - 1]
-            if ($candidate.when -lt $floor) { break }
-        } else { $floor = $cutoff }
+        if ($candidate.when -lt $floor) { break }
         for ($attempt = [int]$latest.run_attempt; $attempt -ge 1; $attempt--) {
             $key = "$($project.repository)#$($latest.id)#$attempt"
             $skipKey = "${PolicyRevision}:$key"
             if ($rows.ContainsKey($key) -or $inspected.Contains($skipKey)) { continue }
+            if ($exhausted) { $cursors.Remove($candidate.key); break }
             try {
                 if ($attempt -eq $latest.run_attempt) { $run = $latest }
                 else {
@@ -136,18 +172,33 @@ function Write-SigningArchive($Projects, [int]$Days, [int]$Records, $Known, [str
                 }
                 if ($run.status -cne 'completed' -or !$run.conclusion) { continue }
                 $when = [DateTimeOffset]$run.updated_at
-                if ($when -lt $cutoff -or $when -lt $floor) { break }
+                if ($when -lt $floor) { break }
                 $row = Get-ArchiveEntry $project $run $latest.run_attempt $base $state
-                if ($row) { $rows[$key] = @{ when=$when; entry=$row } }
-                elseif ($PolicyRevision) { Send-Record @{ type='archiveSkipped'; key=$skipKey } }
+                if ($row) {
+                    $rows[$key] = @{when=$when; entry=$row}
+                    if ($floor -lt $cutoff -and $rows.Count -ge $Records) { $floor = Get-ArchiveFloor $rows $cutoff $Records }
+                } elseif ($PolicyRevision) {
+                    $null = $inspected.Add($skipKey)
+                    Send-Record @{type='archiveSkipped'; key=$skipKey}
+                }
             } catch {
                 if ($partial.Count -lt 5) { $partial.Add("$($project.repository) run $($latest.id), attempt ${attempt}. $($_.Exception.Message)") }
-                if ($state.budget -le 0 -or $_.Exception.Message -match 'rate limit') { break candidates }
+                if ($state.budget -le 0 -or $_.Exception.Message -match 'rate limit') {
+                    $exhausted = $true
+                    $cursors.Remove($candidate.key)
+                    break
+                }
             }
         }
     }
-    foreach ($hit in ($rows.Values | Sort-Object { $_.when } -Descending | Select-Object -First $Records)) {
-        if ($hit.entry) { Send-Record $hit.entry }
+    foreach ($hit in $rows.Values) {
+        if ($hit.entry -and $hit.when -ge $floor) { Send-Record $hit.entry }
+    }
+    if ($null -ne $PageHints) {
+        foreach ($key in $cursors.Keys) {
+            Send-Record @{type='archivePage'; key=$key; page=$cursors[$key]}
+            if ($cursors[$key] -gt 2 -and !$partial.Count) { $partial.Add('Older workflow pages will be checked on the next refresh.') }
+        }
     }
     if ($partial.Count) { throw ("Archive refresh was partial. " + ($partial -join ' ')) }
 }

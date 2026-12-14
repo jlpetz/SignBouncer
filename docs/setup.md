@@ -131,11 +131,19 @@ To add another project, configure its source workflow and environment, add its e
 
 Open **Archive**. Select **Build** for the exact GitHub attempt, including a failed first attempt whose retry later passed. A row also offers **Trace** when this session has events for that attempt. **Waiting** contains requests on which you can take action. An entry in Archive can still be inspected after its build artifacts expire.
 
-The app keeps the history for this Windows account under `%LOCALAPPDATA%\SignBouncer`. **Setup → Archive retention** lets you set both maximum age and maximum record count. The defaults keep the latest 120 completed attempts from the last 90 days, across all projects combined. The age is measured from the attempt's result, so looking at a row or refreshing the app does not reset it. Saving smaller limits immediately prunes older entries. These settings apply to the local archive.
+**Setup → Archive retention** controls the age and count used for each worker's local archive and the private coordinator's shared dismissal list. An entry is removed only when it is older than the age threshold **AND** outside the newest configured number in that list. With the 90-day and 120-record defaults, all 121 attempts from a busy day stay in Archive, and a quiet signing team can retain its last 120 attempts for longer than 90 days. The minimum age of 31 days covers the 30-day GitHub Actions rerun window. Archive age starts at the attempt's result, and dismissal age starts at dismissal. Reading a row does not reset either clock.
+
+![Archive retention in Setup explains the AND rule, the 31-day minimum and the 90-day and 120-attempt defaults](screenshots/archive-retention.png)
+
+The local archive is a UTF-8 JSON file at `%LOCALAPPDATA%\SignBouncer\archive.json`. Each terminal record is identified by repository, run ID and attempt. It holds GitHub metadata, outcome and available timing details. The app merges changes under a file lock and replaces the file after the new JSON is written. Timestamped Trace messages live separately in `logs\YYYY-MM-DD.log`.
+
+**Elapsed since approval** covers the first accepted signing review observed by the worker through GitHub's terminal result for that attempt, including hosted packaging, verification and publication when applicable. The second signing batch continues the same clock. A recorded approval lets the app recover the final duration when it syncs after a restart. Older attempts without a trustworthy start time show that elapsed time is unavailable.
+
+**Reject** sends a decision to an open GitHub signing approval. **Dismiss from Waiting** hides an already failed attempt across workers using the updated coordinator. It requires write access to the private coordinator. The original GitHub failure remains in Archive until the configured retention limit. The shared dismissal covers the full 30-day retry window measured from the original run's creation, even if this machine purges its archive sooner. A rerun gets a new attempt number.
 
 ## PIN prompts
 
-After approval, GitHub dispatches the request and validates the signing inputs. When the digests are ready on your PC, the worker opens a dialog showing the repository, branch or tag, run, attempt and each executable in the batch. Choose **OK** or press **Enter**. The worker checks that the release is still active and starts SignTool. Choose **Cancel** or press **Esc** to stop before the key is used. SignBouncer then stops processing any later releases in your selection. You can revisit eligible requests in **Waiting**.
+After approval, GitHub dispatches the request and validates the signing inputs. Waiting shows the planned signing rounds, numbered current and next milestones, and the elapsed time. When the digests are ready on your PC, the worker opens a dialog showing the repository, branch or tag, run, attempt and each executable in the batch. Choose **OK** or press **Enter**. The worker checks that the release is still active and starts SignTool. Choose **Cancel** or press **Esc** to stop before the key is used. SignBouncer then stops processing any later releases in your selection. You can revisit eligible requests in **Waiting**.
 
 ![SignBouncer shows the approved release and filenames in a Windows dialog before using the key](screenshots/ready-to-sign.png)
 
@@ -149,7 +157,7 @@ One SignTool process handles the files in a batch. After GitHub packages the ins
 | Smart card or certificate missing | Insert the token, allow Windows to initialise it, check the minidriver and compare the current user's code-signing certificate with the private policy. |
 | Artifact reader returns HTTP 401 or 403 | Check the reader's expiry, selected source repository, Actions permission and any organisation approval. Replace the saved secret if needed. |
 | The signing job failed at **Authorize the private signing request** | From **Waiting**, open **Project setup** on a PC holding the GitHub App PEM. Check the source project's signing environment, save the App key and select **Retry failed job**. The retry reuses the retained build and waits for a new approval. With an older private coordinator, open the original GitHub run and use **Re-run jobs → Re-run failed jobs**. |
-| I approved a release and nothing has appeared yet | Open **Trace** to see whether GitHub is dispatching, validating or packaging. The worker shows the release and file list on your desktop before starting SignTool for each batch. |
+| I approved a release and nothing has appeared yet | On **Waiting**, the release shows its current and next numbered steps, signing round and elapsed time. Open **Trace** and select the release for its event history. The worker shows the release and file list on your desktop before starting SignTool for each batch. |
 | A timestamp fails | Check the source workflow's timestamp service and retry the failed job while the retained inputs are available. |
 
 ## Screenshot credits

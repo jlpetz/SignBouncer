@@ -100,7 +100,7 @@ impl std::fmt::Display for Identity {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Release {
     pub repository: String,
@@ -115,9 +115,25 @@ pub struct Release {
     pub files: Vec<String>,
     #[serde(default)]
     pub failed_step: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub can_dismiss: bool,
+    #[serde(default)]
+    pub batches: crate::progress::Batches,
+    #[serde(default)]
+    pub batch: String,
+    #[serde(default)]
+    pub is_tag: bool,
+    #[serde(default)]
+    pub has_progress: bool,
 }
 
 impl Release {
+    pub fn retryable(&self) -> bool {
+        self.failed_step.is_some() || matches!(self.kind.as_str(), "Retry" | "SetupFailure")
+    }
+
     pub fn identity(&self) -> Identity {
         Identity(self.repository.clone(), self.run_id, self.attempt)
     }
@@ -160,13 +176,20 @@ impl Release {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Event {
+    Retention {
+        days: u32,
+        records: u32,
+        #[serde(rename = "canEdit")]
+        can_edit: bool,
+    },
     Status {
         connected: bool,
         account: Option<String>,
         worker: Option<String>,
         message: String,
     },
-    Item(Release),
+    Item(Box<Release>),
+    Progress(Box<crate::progress::Update>),
     Archived(Box<crate::archive::Entry>),
     Trace {
         message: String,
@@ -237,8 +260,15 @@ pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
         submitted_at: Some(now - Duration::minutes(submitted)),
         url: format!("https://github.com/{repo}/actions/runs/{id}"),
         changes_url: Some(format!("https://github.com/{repo}/compare/v1.0.0...v1.1.0")),
+        batches: crate::progress::Batches {
+            app: vec![files[0].to_owned()],
+            setup: files.iter().skip(1).map(|s| s.to_string()).collect(),
+        },
+        batch: "app".into(),
+        has_progress: true,
         files: files.into_iter().map(str::to_owned).collect(),
         failed_step: None,
+        ..Default::default()
     })
     .collect();
     let signed = Identity("northstar-labs/relay".into(), 7798, 1);

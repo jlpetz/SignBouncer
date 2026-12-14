@@ -5,6 +5,8 @@ param(
     [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z')][string]$WorkerName = [Environment]::MachineName,
     [ValidateSet('approved','rejected')][string]$Decision,
     [scriptblock]$EventSink,
+    [scriptblock]$ProgressSink,
+    [switch]$RequirePending,
     [string]$SelectedRepository,
     [long]$SelectedRun,
     [int]$SelectedAttempt
@@ -187,6 +189,9 @@ function Invoke-SelectedReview {
     . (Join-Path $PSScriptRoot 'SigningQueue.ps1')
     if (!$Decision) { throw 'A signing decision is required.' }
     $item = Get-SelectedQueueItem @(Get-SigningProjects) $SelectedRepository $SelectedRun $SelectedAttempt
+    if ($RequirePending -and $item.Kind -cne 'Pending') {
+        throw 'This attempt is no longer waiting for approval. Refresh Waiting to see its available actions.'
+    }
     Invoke-SigningSelection $item $Decision { param($selected) Start-SelectedSigningRunner $runnerDir $selected } -FailOnError
 }
 

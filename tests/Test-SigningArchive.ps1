@@ -58,6 +58,7 @@ $jobs = @{
     '101/1' = @(New-Jobs $first failure 'Authorize the private signing request')
     '102/1' = @(New-Jobs $previous failure '')
     '103/1' = @(New-Jobs $compile skipped)
+    '104/1' = @(New-Jobs $ancient success)
     '201/1' = @(New-Jobs $cancelled cancelled '')
     '202/1' = @(New-Jobs $tag success)
     '203/1' = @((New-Jobs $verify success); @{run_id=203;run_attempt=1;name='verify';status='completed';conclusion='failure'
@@ -72,17 +73,17 @@ $failBuildDetail = $false
 function Send-Record($Entry) { $sent.Add($Entry) }
 function Read-GitHub([string]$Path) {
     $calls.Add($Path)
-    if ($Path -match '^repos/([^/]+/[^/]+)/actions/workflows/release.yml/runs\?event=(workflow_dispatch|push)&created=%3E%3D[\d-]+&per_page=100(?:&branch=main)?&page=(\d+)$') {
-        $repo = $Matches[1]; $event = $Matches[2]; $page = [int]$Matches[3]
+    if ($Path -match '^repos/([^/]+/[^/]+)/actions/workflows/release.yml/runs\?per_page=100&page=(\d+)$') {
+        $repo = $Matches[1]; $page = [int]$Matches[2]
         if ($failListing -and $repo -eq $two) { throw 'fixture repository unavailable' }
-        if ($paged -and $event -eq 'workflow_dispatch' -and $repo -eq $one) {
+        if ($paged -and $repo -eq $one) {
             $data = if ($page -eq 1) { @($fork) * 100 } else { @($build) }
             return @{total_count=101; workflow_runs=@($data)}
         }
         $data = @($listed | Where-Object {
-            ($_.repository.full_name -ceq $repo -or ($repo -ceq $one -and $_.id -eq 108)) -and $_.event -ceq $event
+            $_.repository.full_name -ceq $repo -or ($repo -ceq $one -and $_.id -eq 108)
         })
-        return @{ total_count=$data.Count; workflow_runs=$data }
+        return @{ total_count=$data.Count; workflow_runs=@($data | Select-Object -Skip (($page - 1) * 100) -First 100) }
     }
     if ($Path -match '/actions/runs/(\d+)/attempts/(\d+)/jobs\?per_page=100&page=1$') {
         $key = "$($Matches[1])/$($Matches[2])"
@@ -104,7 +105,7 @@ function Read-GitHub([string]$Path) {
 }
 
 Write-SigningArchive $projects 90 120 @()
-Assert-Archive ($sent.Count -eq 6) 'Missing trusted attempts or admitted unrelated work.'
+Assert-Archive ($sent.Count -eq 7 -and ($sent | Where-Object runId -eq 104)) 'Missing trusted attempts or newest-count protection for a sparse history.'
 $fail = $sent | Where-Object { $_.runId -eq 101 -and $_.attempt -eq 1 }
 Assert-Archive ($fail.failedStep -match 'Authorize the private signing request$' -and $fail.status -eq 'failure' -and
     $fail.url -eq "https://github.com/$one/actions/runs/101/attempts/1" -and $fail.updatedAt -eq $first.updated_at) 'Lost original authorization failure.'
@@ -113,8 +114,10 @@ Assert-Archive (($sent | Where-Object runId -eq 102).status -eq 'rejected') 'Cur
 Assert-Archive (($sent | Where-Object runId -eq 203).failedStep -eq 'verify / Verify detached signer') 'Lost the downstream verification failure.'
 Assert-Archive (($sent | Where-Object runId -eq 201).status -eq 'cancelled') 'Cancellation was mistaken for rejection.'
 Assert-Archive (($sent | Where-Object runId -eq 202).reference -eq 'v2.0.1') 'Valid release outside retry retention was omitted.'
+Assert-Archive ($fail.finishedAt -eq $first.updated_at -and !$fail.approvedAt -and
+    ($sent | Where-Object runId -eq 202).finishedAt -eq $tag.updated_at) 'Final timing must use the terminal attempt timestamp and never infer an approval from submission or queue time.'
 Assert-Archive (!($sent | Where-Object { $_.files -or $_.type -cne 'archived' })) 'Archive inferred historical file names from current policy.'
-Assert-Archive (!($calls | Where-Object { $_ -match '/artifacts|/pulls|/pending_deployments|/runs/(104|105|106|107|108|204)/' })) 'Contacted an untrusted run or queried live signing state.'
+Assert-Archive (!($calls | Where-Object { $_ -match '/artifacts|/pulls|/pending_deployments|/runs/(105|106|107|108|204)/' })) 'Contacted an untrusted run or queried live signing state.'
 
 $cached = $sent.ToArray()
 $sent.Clear(); $calls.Clear()
@@ -130,7 +133,7 @@ Write-SigningArchive $projects 90 120 $cached ('2'*40) $nonSigning
 Assert-Archive ($sent.Count -eq 2) 'Changed private configuration reused stale qualification results.'
 $sent.Clear(); $calls.Clear()
 Write-SigningArchive $projects 90 1 @()
-Assert-Archive ($sent.Count -eq 1 -and $sent[0].runId -eq 201) 'The count limit did not retain the newest signing attempt across sources.'
+Assert-Archive ($sent.Count -eq 6 -and !($sent | Where-Object runId -eq 104)) 'An old record outside the newest count survived, or an in-window attempt was removed.'
 
 $sent.Clear(); $calls.Clear(); $paged = $true; $failListing = $true
 try { Write-SigningArchive $projects 90 120 @(); throw 'Unexpected successful refresh.' }
@@ -139,7 +142,7 @@ Assert-Archive ($sent.Count -eq 2 -and ($calls | Where-Object { $_ -match 'page=
 $sent.Clear(); $calls.Clear(); $paged = $false; $failListing = $false; $failBuildDetail = $true
 try { Write-SigningArchive $projects 90 120 @(); throw 'Unexpected successful attempt lookup.' }
 catch { if ($_.Exception.Message -notmatch 'Archive refresh was partial.*fixture job inaccessible') { throw } }
-Assert-Archive ($sent.Count -eq 5 -and ($sent | Where-Object { $_.runId -eq 101 -and $_.attempt -eq 1 })) 'An unavailable attempt starved later attempts.'
+Assert-Archive ($sent.Count -eq 6 -and ($sent | Where-Object { $_.runId -eq 101 -and $_.attempt -eq 1 })) 'An unavailable attempt starved later attempts.'
 $failBuildDetail = $false
 $listed = @(foreach ($i in 1..52) {
     $run = New-Run $one (500 + $i) 1 1 'failure'
@@ -157,4 +160,44 @@ $sent.Clear(); $calls.Clear()
 Write-SigningArchive $projects 90 1 @() ('3'*40) $skipped
 Assert-Archive (($sent | Where-Object type -eq archived).runId -eq 552 -and
     ($calls | Where-Object { $_ -match '/attempts/' }).Count -eq 2) 'A long sequence of compile-only runs starved the next signing attempt.'
-Write-Host 'Read-only signing history, setup failures, attempts, exclusions, cache, pagination, partial and retention fixtures passed.'
+$listed = @(foreach ($i in 1..121) {
+    $run = New-Run $one (900+$i) 1 1 'success'
+    $jobs["$($run.id)/1"] = @(New-Jobs $run success)
+    $run
+})
+$sent.Clear(); $calls.Clear()
+Write-SigningArchive $projects 90 120 @()
+Assert-Archive ($sent.Count -eq 121) 'A busy day incorrectly removed the 121st signing attempt.'
+
+# 1,110 unrelated runs between the first page and a trusted old signing attempt. The coordinator
+# exposes only bounded page groups per refresh, and no filtered GitHub search imposes a 1,000-result cap.
+$listed = @(@($fork) * 1110) + @($ancient)
+$hints = @{}
+$sent.Clear(); $calls.Clear()
+foreach ($i in 1..5) {
+    try { Write-SigningArchive $projects 90 120 @() ('4'*40) @() $hints }
+    catch { if ($_.Exception.Message -notmatch 'Older workflow pages') { throw } }
+    foreach ($page in ($sent | Where-Object type -eq archivePage)) { $hints[$page.key] = $page.page }
+    if ($sent | Where-Object runId -eq 104) { break }
+}
+Assert-Archive (($sent | Where-Object runId -eq 104) -and ($calls | Where-Object { $_ -match 'page=12$' })) 'Unfiltered continuation did not reach a sparse signing attempt after 1,000 runs.'
+
+# A legacy row with a GitHub run number can still carry a job failure time rather than the final workflow time.
+$savedLocal = $env:LOCALAPPDATA
+$testDir = [IO.Directory]::CreateTempSubdirectory('signbouncer-archive-fixture-')
+try {
+    $env:LOCALAPPDATA = $testDir.FullName
+    $store = [IO.Directory]::CreateDirectory((Join-Path $testDir.FullName SignBouncer))
+    $old = @{number=104; repository=$one; runId=104; attempt=1; updatedAt=$ancient.created_at}
+    $complete = @{number=202; repository=$two; runId=202; attempt=1; updatedAt=$tag.updated_at; finishedAt=$tag.updated_at}
+    @{entries=@($old,$complete)} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $store.FullName archive.json)
+    $listed = @($ancient,$tag)
+    $sent.Clear(); $calls.Clear()
+    Write-SigningArchive $projects 90 120 @() -UseLocalArchive
+    Assert-Archive ($sent.Count -eq 1 -and $sent[0].runId -eq 104 -and $sent[0].finishedAt -eq $ancient.updated_at -and !$sent[0].approvedAt) 'Backfill must repair the final endpoint without fabricating a legacy approval.'
+    Assert-Archive (!($calls | Where-Object { $_ -match '/runs/202/' })) 'Disk cache reread completed modern rows.'
+} finally {
+    $env:LOCALAPPDATA = $savedLocal
+    $testDir.Delete($true)
+}
+Write-Host 'Read-only signing history, setup failures, elapsed endpoints, attempts, cache, partial scans, paging and retention passed.'

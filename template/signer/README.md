@@ -65,6 +65,14 @@ When the signing digests are ready on the worker, a desktop dialog shows the sou
 
 The source's GitHub-hosted runner retains its original executables and unsigned Authenticode templates. Private hosted intake checks the source project, producer job, immutable artifact ID, checksum, exact file names, commit and attempt. It validates the certificate and signed attributes in each template, then supplies only the validated digests to the selected worker. The YubiKey signs those digests and the worker verifies the RSA signatures. The source receives only detached signatures, applies them to its own binaries, timestamps and verifies before publishing. During installer builds the listener waits while the source packages the signed application.
 
+## Shared dismissals
+
+In the desktop app, **Dismiss from Waiting** hides one already failed signing attempt for every worker using this coordinator. **Retry failed job** instead starts a new attempt that waits for approval. **Reject** sends a rejection to a currently open GitHub environment approval. Dismiss leaves the source workflow and its failed result intact. A later attempt has its own identity.
+
+The first dismissal or change to the default retention settings creates the private `signbouncer-state` branch automatically. Its only file is `dismissals.json`. Reading it uses the coordinator's existing Contents read access. An operator who dismisses a request or changes retention needs Contents write access and permission to create and fast-forward this branch. Use your ordinary review and protection rules for `main`. Each dismissal commit records its author, time, source run and attempt.
+
+**Setup → Archive retention** controls history and shared dismissal retention. The defaults keep every dismissal from the last 90 days and at least the most recent 120 dismissals. An entry is removed only when both limits are exceeded. The minimum of 31 days covers the queue's 30-day retry window for every dismissed attempt. This works across desktops even when one PC loses its local Archive. Dismissal age starts at dismissal. On each read the worker ignores expired, excess markers. The next change compacts the shared JSON file, and the branch's Git history preserves the audit record.
+
 ## Add another project
 
 Add an entry in `signing-projects.json` on private `main` using the same structure as the first. Set `repository` to its exact GitHub slug, `workflow` to its release workflow filename, and `batches.app` and optional `batches.setup` to flat executable names. Each project needs the compatible source workflow and protected environment. List public source repositories only. The hardware step reads public source state without a GitHub reader credential.

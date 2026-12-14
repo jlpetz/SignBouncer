@@ -1,5 +1,6 @@
 #Requires -Version 7.6
 # Runs in the interactive hardware job after the verified inputs are on this PC. Each invocation starts at most one SignTool process.
+. "$PSScriptRoot/SigningProgress.ps1"
 function Start-ConfirmedSigningProcess([Diagnostics.ProcessStartInfo]$StartInfo, $Certificate, $Policy,
     [long]$Deadline, [string]$Receipts, [string]$Batch) {
     $files = @(Get-BatchNames $Batch)
@@ -31,7 +32,11 @@ function Start-ConfirmedSigningProcess([Diagnostics.ProcessStartInfo]$StartInfo,
         $seconds = [int][Math]::Floor(($limit - [DateTimeOffset]::UtcNow).TotalSeconds)
         if ($seconds -lt 1) { throw 'The signing request or certificate expired before the local confirmation.' }
         Write-Host "Ready for local confirmation: $identity · $($files -join ', ')."
-        if (!(Show-SigningReadyDialog $message $seconds)) { throw 'Local signing confirmation cancelled or timed out.' }
+        Set-LocalSigningProgress $Batch ready
+        try {
+            if (!(Show-SigningReadyDialog $message $seconds)) { throw 'Local signing confirmation cancelled or timed out.' }
+        } catch { Set-LocalSigningProgress $Batch stopping; throw }
+        Set-LocalSigningProgress $Batch recheck
         Write-Host "Local signing confirmation received. Rechecking $identity."
         Assert-RequestTime $Deadline
         Confirm-LiveRequest
@@ -40,5 +45,7 @@ function Start-ConfirmedSigningProcess([Diagnostics.ProcessStartInfo]$StartInfo,
         Assert-CurrentCertificate $atSigning
     } while (($status.Reasons -join '|') -cne ($atSigning.Reasons -join '|'))
     Assert-RequestTime $Deadline
-    return [Diagnostics.Process]::Start($StartInfo)
+    $process = [Diagnostics.Process]::Start($StartInfo)
+    Set-LocalSigningProgress $Batch sign
+    return $process
 }
