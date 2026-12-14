@@ -1,0 +1,123 @@
+name: Test WinGet manifest
+
+on:
+  pull_request:
+    paths:
+      - 'packaging/winget/**'
+      - '.github/workflows/winget.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/winget/**'
+      - '.github/workflows/winget.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  install:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare WinGet on the hosted VM
+        run: |
+          $manifest = Get-ChildItem -Directory -LiteralPath packaging/winget |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$manifest) { throw 'Missing a versioned WinGet manifest.' }
+          "MANIFEST_PATH=$($manifest.FullName)" >> $env:GITHUB_ENV
+          "PACKAGE_VERSION=$($manifest.Name)" >> $env:GITHUB_ENV
+          $cli = Get-Command winget.exe -ErrorAction SilentlyContinue
+          if (!$cli -or [version]((& $cli --version).TrimStart('v')) -lt [version]'1.28.0') {
+            Install-Module Microsoft.WinGet.Client -Repository PSGallery -Scope CurrentUser -Force
+            Repair-WinGetPackageManager -Latest
+            $installDir = (Get-AppxPackage Microsoft.DesktopAppInstaller).InstallLocation
+            $env:PATH = "$installDir;$env:PATH"
+            $installDir >> $env:GITHUB_PATH
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          winget --version
+          winget settings --enable LocalManifestFiles
+
+      - name: Validate the manifest and download the signed installer with its dependencies
+        timeout-minutes: 8
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          winget validate --manifest $env:MANIFEST_PATH
+          $downloads = Join-Path $env:RUNNER_TEMP 'manifest-download'
+          winget download --manifest $env:MANIFEST_PATH --download-directory $downloads --accept-source-agreements --accept-package-agreements --disable-interactivity
+          $installer = @(Get-ChildItem -LiteralPath $downloads -Filter '*.exe' -File)
+          if ($installer.Count -ne 1) { throw 'Expected one root SignBouncer installer.' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer[0].FullName
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw 'Installer signature or timestamp failed verification.' }
+          "INSTALLER_SHA256=$((Get-FileHash -LiteralPath $installer[0].FullName).Hash)" >> $env:GITHUB_ENV
+
+      - name: Check whether the official WinGet source contains this release
+        id: catalog
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $details = winget show --id Petz.SignBouncer --exact --version $env:PACKAGE_VERSION --source winget --accept-source-agreements --disable-interactivity
+          $result = $LASTEXITCODE
+          # These are WinGet's "no package found" and "no version found" results.
+          if ($result -in -1978335212,-1978335209) {
+            $message = "WinGet verified the proposed installer download. Catalog install and uninstall are pending indexing of Petz.SignBouncer $env:PACKAGE_VERSION. Run this workflow again once the version is indexed."
+            Write-Host $message
+            $message >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          if ($result -ne 0) { throw "WinGet catalog lookup failed with $result." }
+          if (!(($details -join ' ').Contains($env:INSTALLER_SHA256,[StringComparison]::OrdinalIgnoreCase))) {
+            throw 'The catalog installer hash differs from the proposed package.'
+          }
+          'indexed=true' >> $env:GITHUB_OUTPUT
+
+      - name: Silently install the indexed package and its dependencies
+        if: steps.catalog.outputs.indexed == 'true'
+        timeout-minutes: 8
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Use the catalog source so Windows applies its normal reputation policy for published packages.
+          winget install --id Petz.SignBouncer --exact --version $env:PACKAGE_VERSION --source winget --silent --log "$env:RUNNER_TEMP/SignBouncer-install.log" --accept-source-agreements --accept-package-agreements --disable-interactivity
+
+      - name: Verify the installed app and uninstall through WinGet
+        if: steps.catalog.outputs.indexed == 'true'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{C18567D9-5EA0-43BE-9FC1-8B2BD8F1F4F7}_is1'
+          $entry = Get-ItemProperty -LiteralPath $arp
+          if ($entry.DisplayName -cne "SignBouncer $env:PACKAGE_VERSION" -or $entry.DisplayVersion -cne $env:PACKAGE_VERSION) {
+            throw 'Add/Remove Programs did not register the expected name and version.'
+          }
+          $exe = Join-Path $entry.InstallLocation 'SignBouncer.exe'
+          $signature = Get-AuthenticodeSignature -LiteralPath $exe
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -cne $env:PACKAGE_VERSION) {
+            throw 'Installed executable failed its signature, timestamp or version check.'
+          }
+          winget uninstall --id Petz.SignBouncer --exact --version $env:PACKAGE_VERSION --source winget --scope user --silent --accept-source-agreements --disable-interactivity
+          if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $arp)) {
+            throw 'Uninstall left the application or its registration behind.'
+          }
+
+      - name: Report WinGet and installer diagnostics
+        if: failure() || cancelled()
+        timeout-minutes: 2
+        run: |
+          $diagnostics = Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState/DiagOutputDir'
+          $latest = Get-ChildItem -LiteralPath $diagnostics -Filter 'WinGet-*.log' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+          foreach ($file in $latest.FullName, "$env:RUNNER_TEMP/SignBouncer-install.log") {
+            if ($file -and (Test-Path -LiteralPath $file -PathType Leaf)) {
+              Write-Output ([IO.Path]::GetFileName($file))
+              Get-Content -LiteralPath $file -Tail 50 |
+                Where-Object { $_ -notmatch 'authorization|cookie|credential|password|secret|token' } |
+                ForEach-Object { Write-Output ('  ' + ($_ -replace 'https?://\S+', '[URL]')) }
+            }
+          }
