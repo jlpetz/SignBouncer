@@ -85,6 +85,16 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>, worker: View) -> View
             cx.callback(|i: Option<usize>| Msg::Onboarding(Message::Task(i.unwrap_or(usize::MAX)))),
         );
     let mut panels = vec![chooser.into()];
+    if !f.busy && !f.outcome.is_empty() {
+        panels.push(
+            card(
+                StackPanel::new()
+                    .spacing(6.)
+                    .children((bold("Setup result", 16.), instructions(&f.outcome))),
+            )
+            .into(),
+        );
+    }
     if f.busy {
         panels.push(card(muted("Waiting for setup to finish…")).into());
     } else if let Some(action) = f.pending {
@@ -135,16 +145,6 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>, worker: View) -> View
         ))).into());
     } else {
         panels.push(project_task(s, cx));
-    }
-    if !f.busy && !f.outcome.is_empty() {
-        panels.push(
-            card(
-                StackPanel::new()
-                    .spacing(6.)
-                    .children((bold("Setup result", 16.), instructions(&f.outcome))),
-            )
-            .into(),
-        );
     }
     StackPanel::new().spacing(12.).children(panels).into()
 }

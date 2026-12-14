@@ -3,7 +3,10 @@
 param([Parameter(Mandatory)][string]$Directory)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Source-Request.ps1"
+# Keep the temporary policy reader in this PowerShell session. Native SDK tools and PIN dialogs never inherit it.
+$coordinatorPolicyToken = Read-CoordinatorPolicyToken
 Assert-OperatorSelection
+Assert-LiveSigningProject $env:BATCH
 
 $expected = @(Get-HardwareInputNames $env:BATCH)
 $inputHashes = $env:INPUT_HASHES | ConvertFrom-Json -AsHashtable
@@ -39,4 +42,6 @@ foreach ($name in $expected) {
     [IO.File]::Move($file.FullName, (Join-Path $result $name))
 }
 Confirm-LiveRequest
+Assert-LiveSigningProject $env:BATCH
+Assert-RequestTime $env:REQUEST_DEADLINE
 Write-Host "Returning $($expected.Count) verified $signingFormat result file(s), $totalBytes bytes."

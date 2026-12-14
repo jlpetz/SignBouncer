@@ -20,10 +20,14 @@ try {
     }
     ConvertTo-Json -InputObject @($project) -Depth 6 | Set-Content -LiteralPath (Join-Path $fixture.FullName 'signing-projects.json')
     Set-FixtureEnvironment SOURCE_REPOSITORY $project.repository
+    Set-FixtureEnvironment GITHUB_REPOSITORY 'example-owner/private-signer'
+    Set-FixtureEnvironment COORDINATOR_POLICY_TOKEN 'fixture-policy-reader'
     Set-FixtureEnvironment ("${selection}REPOSITORY") $project.repository
     Set-FixtureEnvironment SOURCE_SHA ('a' * 40)
     Set-FixtureEnvironment SIGNING_FORMAT 'digest-v1'
     . (Join-Path $fixture.FullName 'Source-Request.ps1')
+    $coordinatorPolicyToken = Read-CoordinatorPolicyToken
+    Assert-Result (!$env:COORDINATOR_POLICY_TOKEN) 'The private job credential remained in the native process environment.'
     . (Join-Path $SignerRoot 'SigningTools.ps1')
     . (Join-Path $SignerRoot 'SigningConfirmation.ps1')
 
@@ -37,6 +41,29 @@ try {
             return @{ ref = "refs/tags/$($runData.head_branch)"; object = @{ type = 'commit'; sha = $env:SOURCE_SHA } }
         }
         throw "Unexpected fixture API request $Resource."
+    }
+    function Invoke-RestMethod($Uri, $Headers, $Authentication, $Token, $MaximumRedirection, $ConnectionTimeoutSeconds, $OperationTimeoutSeconds, $ErrorAction) {
+        $events.Add('policy')
+        Assert-Result ($Uri -ceq 'https://api.github.com/repos/example-owner/private-signer/contents/signing-projects.json?ref=refs%2Fheads%2Fmain' -and
+            $Authentication -ceq 'Bearer' -and (ConvertFrom-SecureString $Token -AsPlainText) -ceq 'fixture-policy-reader' -and
+            $MaximumRedirection -eq 0) 'Wrong endpoint or authorization for the private policy.'
+        if ($Scenario -eq 'policy-unavailable') { throw 'Simulated unavailable private repository.' }
+        $current = $project | ConvertTo-Json -Depth 6 | ConvertFrom-Json -AsHashtable
+        $other = $current.Clone()
+        $other.repository = 'other-owner/unrelated'
+        $other.displayName = 'Unrelated project'
+        $projects = @($other, $current)
+        switch ($Scenario) {
+            'policy-revoked' { $projects = @($other) }
+            'policy-empty' { $projects = @() }
+            'policy-files' { $current.batches.app = @('different.exe') }
+            'policy-workflow' { $current.workflow = 'another.yml' }
+            'policy-environment' { $current.environment = 'another-environment' }
+            'policy-reader' { $current.sourceTokenSecret = 'SIGNING_SOURCE_READ_TOKEN_OTHER' }
+        }
+        $content = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $projects -Depth 6))
+        if ($Scenario -eq 'policy-bom') { $content = [Text.UTF8Encoding]::new($true).GetPreamble() + $content }
+        return @{ type='file'; path='signing-projects.json'; encoding='base64'; sha='a'*40; size=$content.Length; content=[Convert]::ToBase64String($content) }
     }
     function Show-RenewalDialog { throw 'Unexpected renewal acknowledgement.' }
     function Show-SigningReadyDialog([string]$Message, [int]$Seconds) {
@@ -90,7 +117,7 @@ try {
         $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
         $start.UseShellExecute = $false
         $start.Environment['SIGNING_TEST_MARKER'] = $marker
-        foreach ($arg in '-NoLogo','-NoProfile','-NonInteractive','-Command','[IO.File]::WriteAllText($env:SIGNING_TEST_MARKER, "started")') {
+        foreach ($arg in '-NoLogo','-NoProfile','-NonInteractive','-Command','if ($env:COORDINATOR_POLICY_TOKEN) { exit 9 }; [IO.File]::WriteAllText($env:SIGNING_TEST_MARKER, "started")') {
             $start.ArgumentList.Add($arg)
         }
         $events.Clear()
@@ -123,7 +150,7 @@ try {
             Assert-Result ($events.Contains('ready')) "The $Scenario fixture never reached the dialog."
         } else {
             Assert-Result (!$caught) "Consent failed for $Batch on run $Run attempt $Attempt ($caught)."
-            Assert-Result (($events -join ',') -ceq 'ready,run') 'Expected one live check after the hosted identity was confirmed locally.'
+            Assert-Result (($events -join ',') -ceq 'ready,run,policy') 'Expected public identity and current private policy checks after local consent.'
             Assert-Result ($process -and [IO.File]::ReadAllText($marker) -ceq 'started') 'No real child launched after consent.'
         }
     }
@@ -138,6 +165,13 @@ try {
     Test-Confirmation app 141 1 different-run-number 'identity changed'
     Test-Confirmation app 141 1 request-expired 'expired'
     Test-Confirmation app 141 1 certificate-expired 'expired'
+    Test-Confirmation app 141 1 policy-revoked 'no longer authorized'
+    Test-Confirmation app 141 1 policy-empty 'no longer authorized'
+    Test-Confirmation app 141 1 policy-unavailable 'Could not verify'
+    Test-Confirmation app 141 1 policy-bom
+    foreach ($scenario in 'policy-files','policy-workflow','policy-environment','policy-reader') {
+        Test-Confirmation app 141 1 $scenario 'project authorization changed'
+    }
     Write-Host 'Attended signing confirmation, launch ordering and invalidation checks passed.'
 } finally {
     foreach ($pair in $originalEnvironment.GetEnumerator()) { [Environment]::SetEnvironmentVariable($pair.Key, $pair.Value) }

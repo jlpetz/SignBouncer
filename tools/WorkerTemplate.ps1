@@ -153,12 +153,14 @@ function Get-WorkerTemplateStatus {
     }
     # These stock releases share feature contracts. An unrecognized implementation can remain in the
     # coordinator, but a staged stock consumer must have its reviewed prerequisites in the resulting tree.
+    # The live checks and their job-scoped policy credential must roll out together, including on a customized coordinator.
+    $liveChecks = @('.github/workflows/sign.yml','Source-Request.ps1','Invoke-SigningBatch.ps1','SigningConfirmation.ps1')
     $requirements = [ordered]@{
         'SigningQueue.ps1' = @('SigningHost.ps1')
-        'SigningConfirmation.ps1' = @('SigningProgress.ps1')
         'WaitingConsole.ps1' = @('SigningProgress.ps1','SigningQueue.ps1')
         'SigningWorker.ps1' = @($markerName,'SigningHost.ps1','SigningTools.ps1','SigningProjects.ps1','SigningQueue.ps1','WaitingConsole.ps1')
     }
+    foreach ($path in $liveChecks) { $requirements[$path] = $liveChecks + 'SigningProjects.ps1' + 'SigningProgress.ps1' }
     foreach ($path in $requirements.Keys) {
         if ($path -cin ($groups.outdated + $groups.missing) -and ($requirements[$path] | Where-Object { $_ -cin $groups.customized })) {
             $groups.outdated = @($groups.outdated | Where-Object { $_ -cne $path })

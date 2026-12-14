@@ -237,7 +237,7 @@ pub(crate) fn after_poll(s: &mut Console, ok: bool, cx: &ComponentContext<Consol
     let Some(op) = s.onboarding.updates.queued.take() else {
         return false;
     };
-    if ok && s.signing_enabled() && s.onboarding.updates.can_run(op) {
+    if ok && s.connected && s.compatibility_error.is_none() && s.onboarding.updates.can_run(op) {
         begin(s, op, cx);
         return true;
     }
@@ -275,6 +275,7 @@ pub(crate) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
         }
         Message::Run(op) => {
             if !s.connected
+                || s.projects.locked()
                 || (op != Operation::Check && s.compatibility_error.is_some())
                 || s.onboarding.busy
                 || s.review.is_some()

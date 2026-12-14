@@ -65,49 +65,155 @@ function Get-SetupProjectFiles($Form) {
     return $project
 }
 
-function Write-SetupPolicy([string]$Path, [array]$Projects) {
-    [IO.File]::WriteAllText($Path, ((ConvertTo-Json -InputObject $Projects -Depth 6) + [Environment]::NewLine))
-    $null = Get-SigningProjects $Path
-}
-
 function Assert-SetupProject($Form) {
     $project = Get-SetupProjectFiles $Form
-    $testFile = [IO.Path]::GetTempFileName()
-    try { Write-SetupPolicy $testFile @($project) } finally { [IO.File]::Delete($testFile) }
+    $null = ConvertFrom-SigningProjectPolicy (ConvertTo-Json -InputObject @($project) -Depth 6)
 }
 
-function Add-SetupPolicyProject([string]$Path, $Form) {
-    $projects = @(Get-SigningProjects $Path)
+function Edit-SetupPolicy($Policy, [string]$RemoveRepository, $Append) {
+    # Keep each independent project's JSON intact, including fields used by customized coordinators.
+    $options = [Text.Json.JsonDocumentOptions]@{AllowTrailingCommas=$true; CommentHandling='Skip'; MaxDepth=1024}
+    $document = [Text.Json.JsonDocument]::Parse([string]$Policy.json, $options)
+    try {
+        $entries = @(foreach ($item in $document.RootElement.EnumerateArray()) {
+            if ($item.GetProperty('repository').GetString() -cne $RemoveRepository) { $item.GetRawText() }
+        })
+    } finally { $document.Dispose() }
+    if ($Append) { $entries += (ConvertTo-Json -InputObject $Append -Depth 6) }
+    if ($entries.Count) { return "[`n  " + ($entries -join ",`n  ") + "`n]`n" }
+    return "[]`n"
+}
+
+function Get-RemoteSetupPolicy([string]$Coordinator) {
+    $resource = "repos/$Coordinator/contents/signing-projects.json"
+    $file = Get-Resource "${resource}?ref=refs%2Fheads%2Fmain"
+    if ($file.type -cne 'file' -or $file.path -cne 'signing-projects.json' -or $file.encoding -cne 'base64' -or $file.sha -cnotmatch '\A[0-9a-f]{40}\z' -or
+        $file.size -lt 2 -or $file.size -gt 1MB) {
+        throw 'Expected an ordinary tracked signing-projects.json policy on the private main branch.'
+    }
+    $bytes = [Convert]::FromBase64String($file.content)
+    if ($bytes.Length -ne $file.size) { throw 'Incomplete signing-projects.json received from GitHub.' }
+    $json = [Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
+    return @{resource=$resource; sha=$file.sha; json=$json; projects=@(ConvertFrom-SigningProjectPolicy $json)}
+}
+
+function Publish-SetupProject($Form) {
+    $policy = Get-RemoteSetupPolicy $Form.coordinator
     $new = Get-SetupProjectFiles $Form
-    $current = $projects | Where-Object repository -IEQ $Form.project
+    $current = $policy.projects | Where-Object repository -IEQ $Form.project
     if ($current) {
         if ($current.repository -cne $new.repository -or $current.workflow -cne $new.workflow -or $current.environment -cne $new.environment -or
             ($current.sourceTokenSecret ?? 'SIGNING_SOURCE_READ_TOKEN') -cne $new.sourceTokenSecret -or
             ($current.batches.app -join ',') -cne ($new.batches.app -join ',') -or ($current.batches.setup -join ',') -cne ($new.batches.setup -join ',')) {
             throw 'This project already has a different private policy. Review the existing entry before changing its approved files, workflow or reader.'
         }
-        return $false
+        return
     }
-    Write-SetupPolicy $Path @($projects + $new)
-    return $true
+    $json = Edit-SetupPolicy $policy -Append $new
+    $null = ConvertFrom-SigningProjectPolicy $json
+    $null = Set-RemoteSetupPolicy $policy $json "Allow $($Form.project) release signing"
 }
 
-function Publish-SetupProject($Form) {
-    $resource = "repos/$($Form.coordinator)/contents/signing-projects.json"
-    $file = Get-Resource "${resource}?ref=main"
-    if ($file.type -cne 'file' -or $file.encoding -cne 'base64' -or $file.sha -cnotmatch '\A[0-9a-f]{40}\z' -or $file.size -gt 1MB) {
-        throw 'Expected an ordinary tracked signing-projects.json policy on the private main branch.'
-    }
-    $temporary = [IO.Path]::GetTempFileName()
+function Set-RemoteSetupPolicy($Policy, [string]$Json, [string]$Message) {
+    # GitHub rejects this main-branch commit if another maintainer changed the reviewed policy blob.
+    $body = @{message=$Message; branch='main'; sha=$Policy.sha
+        content=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Json))} | ConvertTo-Json -Compress
+    Invoke-GitHub @('api','--method','PUT',$Policy.resource,'--input','-') $body
+}
+
+function Get-ProjectsSnapshot($Repo, [string]$Sha, [array]$Projects) {
+    $entries = @(foreach ($project in $Projects) {
+        @{repository=$project.repository; displayName=$project.displayName; workflow=$project.workflow
+            environment=$project.environment; batches=$project.batches}
+    })
+    @{coordinator=$Repo.full_name; policySha=$Sha; canRevoke=($Repo.permissions.push -eq $true); projects=$entries}
+}
+
+function Get-ProjectOutstandingRuns([string]$Repository, [string]$Workflow, $ProjectFilter, [array]$Projects) {
+    $result = @{check='unavailable'; runs=@(); unidentified=0}
     try {
-        [IO.File]::WriteAllBytes($temporary, [Convert]::FromBase64String($file.content))
-        if (Add-SetupPolicyProject $temporary $Form) {
-            # GitHub rejects the write if another maintainer changed this file after it was read.
-            $body = @{message="Allow $($Form.project) release signing"; branch='main'; sha=$file.sha
-                content=[Convert]::ToBase64String([IO.File]::ReadAllBytes($temporary))} | ConvertTo-Json -Compress
-            $null = Invoke-GitHub @('api','--method','PUT',$resource,'--input','-') $body
+        $page = Get-Resource "repos/$Repository/actions/workflows/$Workflow/runs?per_page=100"
+        if ($page.workflow_runs -isnot [array] -or $null -eq $page.total_count) { return $result }
+        $runs = @(foreach ($run in $page.workflow_runs) {
+            if ($run.status -ceq 'completed') { continue }
+            if ($run.status -cnotmatch '\A[a-z_]+\z' -or [string]$run.id -cnotmatch '\A[1-9][0-9]*\z' -or
+                [string]$run.run_number -cnotmatch '\A[1-9][0-9]*\z') { throw 'Incomplete GitHub run metadata.' }
+            if ($ProjectFilter) {
+                # Old coordinators can use a project display name where the stock workflow uses owner/repository.
+                if ($run.display_title -notmatch '\A(.+) [1-9][0-9]*/[1-9][0-9]* (?:app|setup)\z') {
+                    $result.unidentified++
+                    continue
+                }
+                $prefix = $Matches[1]
+                # A custom title can coincide with another project's display name or slug.
+                $owners = @($Projects | Where-Object { $_.displayName -ceq $prefix -or $_.repository -ieq $prefix })
+                if ($owners.Count -ne 1) { $result.unidentified++; continue }
+                if ($owners[0].repository -cne $ProjectFilter.repository) { continue }
+            }
+            @{id=$run.id; number=$run.run_number; status=$run.status; url="https://github.com/$Repository/actions/runs/$($run.id)"}
+        })
+        $result.runs = $runs
+        $result.check = if ($page.total_count -gt $page.workflow_runs.Count -or $result.unidentified) { 'recent' } else { 'complete' }
+    } catch {
+        # Source and coordinator can have different owners and different Actions read permissions.
+        $result.check = 'unavailable'
+    }
+    return $result
+}
+
+function Remove-RemoteSetupProject($Form, $Repo, $Policy, $Project) {
+    if (!$Repo.permissions.push) { throw 'Revoking a project requires write access to the private coordinator.' }
+    $json = Edit-SetupPolicy $Policy -RemoveRepository $Project.repository
+    $remaining = @(ConvertFrom-SigningProjectPolicy $json)
+    if ($remaining.Count -ne $Policy.projects.Count - 1 -or $Project.repository -iin $remaining.repository) {
+        throw 'Could not remove exactly the reviewed project from signing-projects.json.'
+    }
+    $reply = Set-RemoteSetupPolicy $Policy $json "Revoke release signing for $($Project.repository)" | ConvertFrom-Json
+    if ($reply.commit.sha -cnotmatch '\A[0-9a-f]{40}\z' -or $reply.content.sha -cnotmatch '\A[0-9a-f]{40}\z') {
+        throw "GitHub accepted the policy write but its commit could not be verified. Refresh Projects and check $($Repo.full_name)'s main history."
+    }
+    $result = Get-ProjectsSnapshot $Repo $reply.content.sha $remaining
+    $result.revoked = $Project.repository
+    $result.commitSha = $reply.commit.sha
+    $result.message = "Revoked $($Project.repository) in $($Repo.full_name) main."
+    $result.localSynced = $false
+    if ($Form.checkout) {
+        try {
+            if ($reply.commit.parents.Count -ne 1 -or $reply.commit.parents[0].sha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Unknown parent.' }
+            # Only fast-forward from the direct parent of our own policy-only commit. Other changes need their own review.
+            $sync = @{action='update-worker'; coordinator=$Repo.full_name; checkout=$Form.checkout; appVersion=$Form.appVersion
+                checkoutHead=$reply.commit.parents[0].sha; coordinatorHead=$reply.commit.sha}
+            $null = Invoke-WorkerMaintenance $sync
+            $result.localSynced = $true
+            $result.message += ' The local worker checkout is current.'
+        } catch {
+            $result.message += ' The local worker could not fast-forward to the revocation commit. Review and update the checkout in Setup.'
         }
-    } finally { [IO.File]::Delete($temporary) }
+    } else { $result.message += ' Refresh the signing host checkout in Setup.' }
+    return $result
+}
+
+function Invoke-ProjectsAction($Form) {
+    $repo = Get-SetupRepository $Form.coordinator -Private
+    if ($repo.default_branch -cne 'main') { throw 'The private coordinator must use main as its default branch.' }
+    $policy = Get-RemoteSetupPolicy $repo.full_name
+    if ($Form.action -ceq 'list-projects') {
+        $result = Get-ProjectsSnapshot $repo $policy.sha $policy.projects
+    } else {
+        if ($Form.policySha -cne $policy.sha) { throw 'The private project policy has changed. Refresh Projects and review the current authorization.' }
+        $project = $policy.projects | Where-Object repository -CEQ $Form.project
+        if (!$project) { throw 'The selected project is absent from this policy. Refresh Projects.' }
+        if ($Form.action -ceq 'review-revocation') {
+            $source = Get-ProjectOutstandingRuns $project.repository $project.workflow
+            $coordinator = Get-ProjectOutstandingRuns $repo.full_name 'sign.yml' $project $policy.projects
+            $result = @{coordinator=$repo.full_name; project=$project.repository; policySha=$policy.sha
+                sourceWorkflowUrl="https://github.com/$($project.repository)/actions/workflows/$($project.workflow)"
+                coordinatorWorkflowUrl="https://github.com/$($repo.full_name)/actions/workflows/sign.yml"
+                sourceCheck=$source.check; sourceRuns=$source.runs; coordinatorCheck=$coordinator.check
+                coordinatorRuns=$coordinator.runs; unidentifiedCoordinatorRuns=$coordinator.unidentified}
+        } else { $result = Remove-RemoteSetupProject $Form $repo $policy $project }
+    }
+    $result | ConvertTo-Json -Depth 8 -Compress
 }
 
 function Test-CoordinatorPolicy([string]$Directory, [string]$Name) {
@@ -453,6 +559,10 @@ function Invoke-ProjectSetup($Form) {
     }
     if ($Form.action -cin 'update-worker','check-template','propose-template') {
         Invoke-WorkerMaintenance $Form
+        return
+    }
+    if ($Form.action -cin 'list-projects','review-revocation','revoke-project') {
+        Invoke-ProjectsAction $Form
         return
     }
     if (!$Form.sourceTokenSecret) { $Form.sourceTokenSecret = 'SIGNING_SOURCE_READ_TOKEN' }

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "templateVersion": "0.2.1",
-  "minimumAppVersion": "0.2.1",
+  "templateVersion": "0.2.3",
+  "minimumAppVersion": "0.2.3",
   "workerProtocol": 1
 }

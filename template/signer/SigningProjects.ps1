@@ -1,7 +1,12 @@
 #requires -Version 7.6
 function Get-SigningProjects([string]$Path = (Join-Path $PSScriptRoot 'signing-projects.json')) {
-    $projects = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
-    if ($projects -isnot [array] -or !$projects.Count) { throw 'Expected a nonempty project list in signing-projects.json.' }
+    ConvertFrom-SigningProjectPolicy -Json (Get-Content -LiteralPath $Path -Raw)
+}
+
+function ConvertFrom-SigningProjectPolicy([string]$Json) {
+    try { $projects = ConvertFrom-Json -InputObject $Json -AsHashtable -DateKind String -NoEnumerate -ErrorAction Stop }
+    catch { throw 'Invalid JSON in signing-projects.json.' }
+    if ($projects -isnot [array]) { throw 'Expected a JSON array in signing-projects.json. An empty array authorizes no projects.' }
     $repositories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($project in $projects) {
         if ($project.repository -isnot [string] -or $project.repository -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\z' -or

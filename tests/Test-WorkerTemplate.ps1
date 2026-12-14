@@ -143,6 +143,25 @@ try {
     Assert ($status.current.Count -eq $paths.Count + 1 -and !$status.customized.Count -and !$status.missing.Count) 'Identical semantic declaration marked pending.'
     $patchStatus = Get-WorkerTemplateStatus $checkout $repo $head -AppVersion $nextPatch
     Assert ($patchStatus.current.Count -eq $status.current.Count) 'Template comparison failed for a newer compatible GUI patch.'
+    # An older SignBouncer workflow does not supply a private policy reader to the hardware job.
+    # No part of that upgrade can be proposed automatically when one piece has unreviewed private changes.
+    $liveFiles = @('.github/workflows/sign.yml','Source-Request.ps1','Invoke-SigningBatch.ps1','SigningConfirmation.ps1')
+    foreach ($path in $liveFiles) {
+        $old = "# fixture previous version of $path"
+        $history['v0.2.1'][$path] = Get-TemplateBlobId $old
+        [IO.File]::WriteAllText((Join-Path $checkout $path), $old)
+    }
+    [IO.File]::WriteAllText($historyPath, ($history | ConvertTo-Json -Depth 4))
+    $null = Test-Git @('add','.')
+    $previous = Test-Git @('commit-tree',(Test-Git @('write-tree')),'-p',$head,'-m','Pre-live-policy worker')
+    $previousStatus = Get-WorkerTemplateStatus $checkout $repo $previous
+    Assert (($liveFiles | Where-Object { $_ -cnotin $previousStatus.outdated }).Count -eq 0) 'Clean coordinator cannot propose the complete live-policy upgrade.'
+    [IO.File]::WriteAllText((Join-Path $checkout $liveFiles[0]), '# customized coordinator workflow')
+    $null = Test-Git @('add','.')
+    $mixed = Test-Git @('commit-tree',(Test-Git @('write-tree')),'-p',$previous,'-m','Private workflow customization')
+    $mixedStatus = Get-WorkerTemplateStatus $checkout $repo $mixed
+    Assert (($liveFiles | Where-Object { $_ -cnotin $mixedStatus.customized }).Count -eq 0) 'Proposed partial live-policy integration without the private workflow credential.'
+    $null = Test-Git (@('restore','--source=HEAD','--staged','--worktree','--') + $liveFiles)
     $futureTemplate = $marker.Clone()
     $futureTemplate.templateVersion = $nextPatch
     [IO.File]::WriteAllText($markerPath, ($futureTemplate | ConvertTo-Json -Compress))
