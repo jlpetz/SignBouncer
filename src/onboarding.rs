@@ -258,7 +258,7 @@ impl State {
     }
 }
 
-fn valid_repo(input: &str) -> bool {
+pub(super) fn valid_repo(input: &str) -> bool {
     input.split_once('/').is_some_and(|(owner, name)| {
         owner
             .as_bytes()
@@ -277,7 +277,7 @@ fn valid_repo(input: &str) -> bool {
     })
 }
 
-fn configured_coordinator(checkout: &str) -> Option<String> {
+pub(super) fn configured_coordinator(checkout: &str) -> Option<String> {
     if checkout.is_empty() {
         return None;
     }
@@ -290,9 +290,18 @@ fn configured_coordinator(checkout: &str) -> Option<String> {
 }
 
 #[derive(Clone)]
+pub(super) enum ProjectTask {
+    Add,
+    Check,
+    Environment,
+    Rehearse,
+}
+
+#[derive(Clone)]
 pub(super) enum Message {
     Updates(updates::Message),
     Project(String),
+    ProjectTask(ProjectTask, String, String),
     CoordinatorSetup,
     Task(usize),
     Edit(Field, String),
@@ -335,11 +344,38 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
         }
         _ => {}
     }
-    if s.onboarding.busy() || s.review.is_some() {
+    if s.onboarding.busy() || s.review.is_some() || s.projects.locked() {
         return;
     }
     let form = &mut s.onboarding;
     let op = match msg {
+        Message::ProjectTask(task, coordinator, project) => {
+            s.page = Page::Setup;
+            form.task = match task {
+                ProjectTask::Add => Task::Policy,
+                ProjectTask::Check => Task::Project,
+                ProjectTask::Environment => Task::Source,
+                ProjectTask::Rehearse => Task::Workflow,
+            };
+            form.checkout = s.config.worker_checkout.clone();
+            form.coordinator = coordinator;
+            if form.project != project {
+                form.client_id.clear();
+                form.reviewer.clear();
+                form.certificate.clear();
+            }
+            form.project = project;
+            form.pending = None;
+            form.outcome.clear();
+            form.reader_token.clear();
+            form.key_path.clear();
+            if matches!(task, ProjectTask::Add) {
+                form.app_files.clear();
+                form.installer.clear();
+                form.reader_name = "SIGNING_SOURCE_READ_TOKEN".into();
+            }
+            return;
+        }
         Message::Project(project) => {
             s.page = Page::Setup;
             form.task = Task::Project;
@@ -351,6 +387,7 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
             return;
         }
         Message::CoordinatorSetup => {
+            s.page = Page::Setup;
             form.task = Task::Coordinator;
             form.pending = None;
             form.outcome.clear();
@@ -460,7 +497,7 @@ fn powershell() -> Command {
     p
 }
 
-fn run(payload: Value) -> Result<String, String> {
+pub(super) fn run(payload: Value) -> Result<String, String> {
     let bundle = setup_bundle::prepare()
         .map_err(|e| format!("Could not prepare the bundled setup tools. {e}"))?;
     let mut process = powershell()

@@ -32,7 +32,7 @@ pub(crate) fn card(body: impl Into<View>) -> Border {
         .padding(16.)
         .content(body)
 }
-fn button(label: impl AsRef<str>, msg: Msg, cx: &ViewContext<Console>) -> Button {
+pub(crate) fn button(label: impl AsRef<str>, msg: Msg, cx: &ViewContext<Console>) -> Button {
     Button::new()
         .content(label.as_ref())
         .on_click(cx.message(msg))
@@ -73,6 +73,7 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
     for (page, label, icon) in [
         (Page::Waiting, "Waiting", "\u{e8b5}"),
         (Page::Archive, "Archive", "\u{e81c}"),
+        (Page::Projects, "Projects", "\u{e8b7}"),
         (Page::Trace, "Trace", "\u{e9d5}"),
         (Page::Setup, "Setup", "\u{e713}"),
     ] {
@@ -713,6 +714,10 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
             "Review completed signing requests and their outcomes.",
         ),
         Page::Trace => ("Trace", "Follow the timing of worker and GitHub events."),
+        Page::Projects => (
+            "Projects",
+            "Manage the repositories and files authorized to use this signing coordinator.",
+        ),
         Page::Setup => (
             "Setup",
             "Connect a worker or configure a release project on GitHub.",
@@ -764,11 +769,16 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
     let body = match s.page {
         Page::Waiting => waiting(s, cx),
         Page::Archive => archive_page::view(s, cx),
+        Page::Projects => projects::view(s, cx),
         Page::Trace => trace_controls(s, cx),
         Page::Setup => setup(s, cx),
     };
     let mut parts: Vec<View> = vec![header.into()];
-    if s.page != Page::Setup || s.active.is_some() {
+    if !matches!(s.page, Page::Setup | Page::Projects)
+        || s.active
+            .as_ref()
+            .is_some_and(|(mode, _)| !matches!(mode, Mode::Status | Mode::Queue))
+    {
         parts.push(state.into());
     }
     if !s.notice.is_empty() {
@@ -784,6 +794,9 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
             )))
             .into(),
         );
+    }
+    if s.page == Page::Waiting && s.projects.needs_worker_update {
+        parts.push(card(txt("The signing policy changed on private main. Update this worker checkout to resume signing.", 14.)).into());
     }
     if s.page == Page::Waiting
         && s.connected

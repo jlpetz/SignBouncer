@@ -62,10 +62,12 @@ function Invoke-GitHub([string[]]$Arguments, [string]$InputText, [switch]$AllowM
             $tempClone = Join-Path $fixture.FullName ("policy-" + [guid]::NewGuid())
             $null = Run-TestGit @('clone',$bare,$tempClone)
             [IO.File]::WriteAllBytes((Join-Path $tempClone 'signing-projects.json'),[Convert]::FromBase64String($payload.content))
-            $null = Run-TestGit @('-C',$tempClone,'commit','-am','Fixture policy update')
+            $null = Run-TestGit @('-C',$tempClone,'commit','-am',$payload.message)
             $null = Run-TestGit @('-C',$tempClone,'push','origin','main')
             $state.saves++
-            return
+            $state.lastCommitMessage = $payload.message
+            return (@{content=@{sha=(Run-TestGit @('-C',$tempClone,'rev-parse','HEAD:signing-projects.json'))}
+                commit=@{sha=(Run-TestGit @('-C',$tempClone,'rev-parse','HEAD'));parents=@(@{sha=(Run-TestGit @('-C',$tempClone,'rev-parse','HEAD^'))})}} | ConvertTo-Json -Depth 5)
         }
         secret {
             Assert (($Arguments -join ' ') -ceq 'secret set SIGNING_SOURCE_READ_TOKEN_EXAMPLE --repo owner/signer') 'Wrong reader destination'
@@ -103,13 +105,25 @@ function Get-Resource([string]$Path, [switch]$AllowMissing) {
             if (Run-TestGit @("--git-dir=$bare",'for-each-ref','--format=%(refname)','refs/heads/')) { return @{name='main'} }
             return
         }
-        '\Arepos/owner/signer/contents/signing-projects.json\?ref=main\z' {
+        '\Arepos/owner/signer/contents/signing-projects.json\?ref=refs%2Fheads%2Fmain\z' {
             $policy = Run-TestGit @("--git-dir=$bare",'show','main:signing-projects.json')
-            return @{type='file';encoding='base64';size=$policy.Length;sha=(Run-TestGit @("--git-dir=$bare",'rev-parse','main:signing-projects.json'))
-                content=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($policy))}
+            $bytes = [Text.Encoding]::UTF8.GetBytes($policy)
+            return @{type='file';path='signing-projects.json';encoding='base64';size=$bytes.Length;sha=(Run-TestGit @("--git-dir=$bare",'rev-parse','main:signing-projects.json'))
+                content=[Convert]::ToBase64String($bytes)}
         }
         '\Arepos/owner/signer/actions/secrets/SIGNING_SOURCE_READ_TOKEN_EXAMPLE\z' { if ($state.reader) { return @{name='SIGNING_SOURCE_READ_TOKEN_EXAMPLE'} } }
         '\Arepos/source/next/actions/workflows/release\.yml\z' { return @{state='active'} }
+        '\Arepos/source/next/actions/workflows/release\.yml/runs\?per_page=100\z' {
+            if ($state.unreadableRuns) { throw 'Fixture Actions read access refused.' }
+            return @{total_count=101;workflow_runs=@(@{id=12;run_number=2;status='waiting'},@{id=11;run_number=1;status='completed'})}
+        }
+        '\Arepos/owner/signer/actions/workflows/sign\.yml/runs\?per_page=100\z' {
+            return @{total_count=4;workflow_runs=@(
+                @{id=33;run_number=3;status='queued';display_title='source/next 12/1 app'}
+                @{id=32;run_number=2;status='in_progress';display_title='next 12/1 setup'}
+                @{id=31;run_number=1;status='waiting';display_title='source/demo 11/1 app'}
+                @{id=30;run_number=4;status='waiting';display_title='customized run name'})}
+        }
         '\Arepos/source/next/environments/signing\z' { return @{deployment_branch_policy=@{custom_branch_policies=$true};protection_rules=@(@{type='required_reviewers';reviewers=@(1)})} }
         '\Arepos/source/next/environments/signing/deployment-branch-policies\?per_page=100&page=1\z' { return @{branch_policies=@(@{type='branch';name='main'},@{type='tag';name='v*.*.*'})} }
         'SIGNING_APP_PRIVATE_KEY\z' { return }
@@ -371,7 +385,65 @@ function Invoke-GitHub([string[]]$Arguments,[string]$InputText) {
     Assert ($src.effects.Count -eq 4) 'Rejected key setup changed state'
     $log = (& $sourceTool @key 6>&1) -join ' '
     Assert ($src.effects.Count -eq 5 -and $src.effects[-1] -ceq 'SIGNING_APP_PRIVATE_KEY' -and !$log.Contains('synthetic-pem-input')) 'PEM-only verification or write isolation failed'
-    Write-Host 'Coordinator bootstrap, reviewed fast-forward, worker lock, policy update, source onboarding, PEM-only repair and reader tests passed.'
+    # Exercise remote-first administration with a stale/dirty checkout, including revoking the final project and granting again.
+    $state.readOnly = $false
+    [IO.File]::WriteAllText($markerPath,$stock)
+    $policyPath = Join-Path $maker 'signing-projects.json'
+    $policy = @(Get-SigningProjects $policyPath)
+    $policy[0].custom = [ordered]@{issued='2025-01-02T03:04:05Z';nested=@{a=@{b=@{c=@{d=@('preserve this')}}}}}
+    [IO.File]::WriteAllText($policyPath, (ConvertTo-Json -InputObject $policy -Depth 16))
+    $null = Run-TestGit @('-C',$maker,'commit','-am','Set valid policy with custom metadata')
+    $null = Run-TestGit @('-C',$maker,'push','origin','main')
+    $adminCheckout = Join-Path $fixture.FullName 'project administrator'
+    $null = Invoke-GitHub @('repo','clone','owner/signer',$adminCheckout)
+    $state.readOnly = $true
+    $admin = @{action='list-projects';coordinator='owner/signer';checkout=$adminCheckout;appVersion=$appVersion}
+    $snapshot = Invoke-ProjectSetup $admin | ConvertFrom-Json
+    Assert (!$snapshot.canRevoke -and $snapshot.projects.Count -eq 2 -and $snapshot.policySha -ceq (Run-TestGit @('-C',$maker,'rev-parse','HEAD:signing-projects.json'))) 'List must use remote main with read-only access.'
+    $shown = $snapshot.projects[1]
+    Assert ($shown.repository -ceq 'source/next' -and $shown.displayName -ceq 'next' -and $shown.workflow -ceq 'release.yml' -and
+        $shown.environment -ceq 'signing' -and ($shown.batches.app -join ',') -ceq 'app.exe,uninstaller.exe' -and
+        [string]$shown.batches.setup -ceq 'setup.exe' -and !$shown.sourceTokenSecret) 'Projects returned the wrong signing policy.'
+    $admin.action='revoke-project'; $admin.project='source/next'; $admin.policySha=$snapshot.policySha
+    Expect-Failure { Invoke-ProjectSetup $admin } 'write access'
+    $admin.action='review-revocation'
+    $review = Invoke-ProjectSetup $admin | ConvertFrom-Json
+    Assert ($review.sourceCheck -ceq 'recent' -and $review.sourceRuns.Count -eq 1 -and $review.sourceRuns[0].url -ceq 'https://github.com/source/next/actions/runs/12' -and
+        ($review.coordinatorRuns.id -join ',') -ceq '33,32' -and $review.unidentifiedCoordinatorRuns -eq 1 -and $review.coordinatorCheck -ceq 'recent') 'Wrong outstanding run review.'
+    $otherAlias = @{repository='source/other';displayName=$shown.displayName}
+    $ambiguous = Get-ProjectOutstandingRuns 'owner/signer' 'sign.yml' $shown (@($snapshot.projects) + $otherAlias)
+    Assert ($ambiguous.unidentified -eq 2 -and ($ambiguous.runs.id -join ',') -ceq '33') 'A shared display name misattributed an active private run.'
+    $state.unreadableRuns = $true
+    $review = Invoke-ProjectSetup $admin | ConvertFrom-Json
+    Assert ($review.sourceCheck -ceq 'unavailable' -and $review.sourceWorkflowUrl -ceq 'https://github.com/source/next/actions/workflows/release.yml') 'Failed lookup reported a clean source workflow.'
+    $state.readOnly=$false; $admin.action='revoke-project'; $admin.policySha='0' * 40
+    Expect-Failure { Invoke-ProjectSetup $admin } 'policy has changed'
+    $admin.policySha=$snapshot.policySha; $admin.project='source/Next'
+    Expect-Failure { Invoke-ProjectSetup $admin } 'absent'
+    $admin.project='source/next'; $state.rejectWrite=$true
+    Expect-Failure { Invoke-ProjectSetup $admin } 'policy changed'
+    $state.rejectWrite=$false
+    $removed = Invoke-ProjectSetup $admin | ConvertFrom-Json
+    Assert ($removed.revoked -ceq $admin.project -and $removed.localSynced -and $removed.commitSha -ceq (Run-TestGit @('-C',$adminCheckout,'rev-parse','HEAD')) -and
+        $removed.projects.Count -eq 1 -and $state.lastCommitMessage -ceq 'Revoke release signing for source/next') 'Conditional removal did not commit and sync only the selected project.'
+    $unchanged = @(Get-SigningProjects (Join-Path $adminCheckout 'signing-projects.json'))[0]
+    Assert ($unchanged.custom.issued -ceq '2025-01-02T03:04:05Z' -and $unchanged.custom.nested.a.b.c.d[0] -ceq 'preserve this') 'Revocation damaged independent private metadata.'
+    Expect-Failure { Invoke-ProjectSetup $admin } 'policy has changed'
+    $admin.project='source/demo'; $admin.policySha=$removed.policySha
+    $dirty = Join-Path $adminCheckout 'operator-edit'
+    [IO.File]::WriteAllText($dirty,'operator edit')
+    $empty = Invoke-ProjectSetup $admin | ConvertFrom-Json
+    Assert (!$empty.localSynced -and $empty.message -match 'update the checkout' -and $empty.projects.Count -eq 0 -and
+        $empty.projects -is [array] -and (Test-Path -LiteralPath $dirty) -and (Run-TestGit @('-C',$adminCheckout,'rev-parse','HEAD')) -ceq $removed.commitSha) 'Failed local sync hid the remote outcome or changed a dirty checkout.'
+    $admin.action='list-projects'
+    $listed = Invoke-ProjectSetup $admin | ConvertFrom-Json
+    Assert ($listed.projects.Count -eq 0 -and $listed.policySha -ceq $empty.policySha -and $listed.canRevoke) 'Empty coordinator must be readable from stale hosts.'
+    [IO.File]::Delete($dirty)
+    $grant = $form.Clone(); $grant.action='allowlist'; $grant.checkout=$adminCheckout; $grant.project='source/next'; $grant.installerFile='setup.exe'
+    Invoke-ProjectSetup $grant
+    $restored = Invoke-ProjectSetup $admin | ConvertFrom-Json
+    Assert ($restored.projects.Count -eq 1 -and $restored.projects[0].repository -ceq 'source/next') 'Failed to grant access after revoking the last project.'
+    Write-Host 'Coordinator setup, worker maintenance, source onboarding, project review, conditional revocation, and empty policy tests passed.'
 } finally {
     foreach ($name in $oldAuthor.Keys) { [Environment]::SetEnvironmentVariable($name,$oldAuthor[$name]) }
     if ($fixture.Parent.FullName -ne [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -or !$fixture.Name.StartsWith('signbouncer-admin-test-')) { throw 'Unexpected fixture directory.' }

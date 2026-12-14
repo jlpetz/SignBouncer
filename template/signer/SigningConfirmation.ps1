@@ -40,6 +40,7 @@ function Start-ConfirmedSigningProcess([Diagnostics.ProcessStartInfo]$StartInfo,
         Write-Host "Local signing confirmation received. Rechecking $identity."
         Assert-RequestTime $Deadline
         Confirm-LiveRequest
+        Assert-LiveSigningProject $Batch
         # If a new renewal threshold was crossed while the dialog was open, present the reminder and the file list again.
         $atSigning = Get-CertificateStatus $Certificate $Policy
         Assert-CurrentCertificate $atSigning

@@ -83,6 +83,41 @@ function Get-HardwareInputNames([string]$Batch) {
     }
 }
 
+function Read-CoordinatorPolicyToken {
+    $token = $env:COORDINATOR_POLICY_TOKEN
+    [Environment]::SetEnvironmentVariable('COORDINATOR_POLICY_TOKEN', $null)
+    if ([string]::IsNullOrWhiteSpace($token)) { throw 'The signing job is missing its private coordinator policy reader.' }
+    return ConvertTo-SecureString $token -AsPlainText -Force
+}
+
+function Assert-LiveSigningProject([string]$Batch) {
+    # The workflow checkout is pinned at dispatch. Only data from the private coordinator's current main can renew its authorization.
+    $coordinator = $env:GITHUB_REPOSITORY
+    if ($coordinator -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\z' -or !$coordinatorPolicyToken) {
+        throw 'The signing job is missing its private coordinator identity or policy reader.'
+    }
+    $headers = @{ Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2026-03-10'; 'Cache-Control' = 'no-cache' }
+    try {
+        $url = "https://api.github.com/repos/$coordinator/contents/signing-projects.json?ref=refs%2Fheads%2Fmain"
+        $file = Invoke-RestMethod -Uri $url -Headers $headers -Authentication Bearer -Token $coordinatorPolicyToken -MaximumRedirection 0 `
+            -ConnectionTimeoutSeconds 15 -OperationTimeoutSeconds 30 -ErrorAction Stop
+        if ($file.type -cne 'file' -or $file.path -cne 'signing-projects.json' -or $file.encoding -cne 'base64' -or
+            $file.sha -cnotmatch '\A[0-9a-f]{40}\z' -or $file.size -lt 2 -or $file.size -gt 1MB) { throw 'Invalid policy file.' }
+        $bytes = [Convert]::FromBase64String($file.content)
+        if ($bytes.Length -ne $file.size) { throw 'Incomplete policy file.' }
+        $json = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)
+        $current = ConvertFrom-SigningProjectPolicy -Json $json | Where-Object repository -CEQ $sourceRepository
+    } catch { throw 'Could not verify signing-projects.json on private coordinator main. Signing has stopped.' }
+    if (!$current) { throw 'This project is no longer authorized on private coordinator main.' }
+    $names = @(Get-BatchNames $Batch)
+    if ($current.workflow -cne $sourceProject.workflow -or $current.environment -cne $sourceProject.environment -or
+        ($current.sourceTokenSecret ?? 'SIGNING_SOURCE_READ_TOKEN') -cne ($sourceProject.sourceTokenSecret ?? 'SIGNING_SOURCE_READ_TOKEN') -or
+        $Batch -cnotin $current.batches.Keys -or $current.batches[$Batch].Count -ne $names.Count -or
+        ($names | Where-Object { $_ -cnotin $current.batches[$Batch] })) {
+        throw 'The project authorization changed for this signing batch. Start a new request under the current policy.'
+    }
+}
+
 function Assert-OperatorSelection {
     if ($env:SOURCE_RUN -cnotmatch '\A[1-9][0-9]{0,18}\z' -or $env:SIGNING_SELECTED_RUN -cne $env:SOURCE_RUN -or
         $env:SOURCE_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,8}\z' -or $env:SIGNING_SELECTED_ATTEMPT -cne $env:SOURCE_ATTEMPT -or

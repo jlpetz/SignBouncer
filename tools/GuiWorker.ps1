@@ -80,12 +80,18 @@ function Get-TrustedCheckout {
     return $checkout
 }
 
-function Read-WorkerMainMarker {
+function Read-WorkerMainMarker([string]$Checkout) {
     # The tree is addressed by the same immutable commit shown in Setup. A missing entry is legacy;
     # an API failure, unexpected object mode or unreadable blob cannot establish compatibility.
     $rootTree = Read-GitHub "repos/$coordinatorName/git/trees/$coordinatorHead"
     if ($rootTree.truncated -ne $false -or $rootTree.tree -isnot [array]) { throw 'Could not verify the private main compatibility declaration.' }
     $entry = @($rootTree.tree | Where-Object path -IEQ 'signbouncer-worker.json')
+    $projectPolicy = @($rootTree.tree | Where-Object path -IEQ 'signing-projects.json')
+    if ($projectPolicy.Count -ne 1 -or $projectPolicy[0].mode -cne '100644' -or $projectPolicy[0].path -cne 'signing-projects.json' -or
+        $projectPolicy[0].type -cne 'blob' -or $projectPolicy[0].sha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Could not verify the project policy on private main.' }
+    $localPolicy = & git --no-replace-objects -C $checkout rev-parse "${checkoutHead}:signing-projects.json" 2>$null
+    if ($LASTEXITCODE -ne 0 -or $localPolicy -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Could not identify the project policy in the worker checkout.' }
+    $script:policyUpdateRequired = $localPolicy -cne $projectPolicy[0].sha
     if (!$entry.Count) { return }
     if ($entry.Count -ne 1 -or $entry[0].path -cne 'signbouncer-worker.json' -or $entry[0].type -cne 'blob' -or $entry[0].mode -cne '100644' -or
         $entry[0].size -lt 2 -or $entry[0].size -gt 4096 -or $entry[0].sha -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid private main worker compatibility declaration.' }
@@ -99,7 +105,7 @@ function Test-CurrentWorkerCompatibility([string]$Checkout) {
         $local = Get-WorkerMarkerAtCommit $Checkout $checkoutHead
         $check = Get-WorkerCompatibility $local $AppVersion
         if (!$check.Compatible -or $checkoutHead -ceq $coordinatorHead) { return $check }
-        $target = Read-WorkerMainMarker
+        $target = Read-WorkerMainMarker $Checkout
         $check = Get-WorkerCompatibility $target $AppVersion
         if ($check.Compatible -and $null -ne $local -and ($null -eq $target -or
             [version]$target.templateVersion -lt [version]$local.templateVersion -or [version]$target.minimumAppVersion -lt [version]$local.minimumAppVersion)) {
@@ -138,6 +144,9 @@ try {
         }
         throw $compatibility.Reason
     }
+    if ($policyUpdateRequired -and $Mode -cin 'Queue','Sign','Reject','Retry','Dismiss') {
+        throw 'The project signing policy changed on private main. Use Setup → Worker script updates to update this checkout.'
+    }
     # Parameter discovery can execute dynamicparam. Check compatibility before loading any checkout code.
     $workerParameters = (Get-Command (Join-Path $checkout 'SigningWorker.ps1')).Parameters
     if ($workerParameters.ContainsKey('ProgressSink') -and !(Test-Path -LiteralPath (Join-Path $checkout 'SigningProgress.ps1') -PathType Leaf)) {
@@ -156,7 +165,7 @@ try {
             $message = "Connected to $($settings.Coordinator). Worker registered. The hardware listener starts when you approve a release."
         }
         Send-Record @{ type = 'status'; connected = $true; account = $account; worker = $WorkerName; message = $message
-            coordinator = $coordinatorName; checkoutHead = $checkoutHead; coordinatorHead = $coordinatorHead }
+            coordinator = $coordinatorName; checkoutHead = $checkoutHead; coordinatorHead = $coordinatorHead; policyUpdateRequired = [bool]$policyUpdateRequired }
         return
     }
     if ($Mode -in 'Queue','Retry','Dismiss','Retention','Archive') {

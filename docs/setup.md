@@ -37,13 +37,25 @@ Open **Setup** and choose a **Setup task**. You can do administration on the com
 
 ![Project setup with source and coordinator fields, a project check and a file picker for the GitHub App PEM](screenshots/project-setup.png)
 
-For additional projects in the same signing team, choose **Allow a release project**. Enter the exact public repository, application executable names, optional installer and artifact reader secret name. Update the private checkout on any other signing PCs, grant the reader access to the source, then configure that source environment and workflow. One private coordinator and one worker can serve multiple trusted projects. The current worker verifies the source through GitHub's public repository endpoints, so the source projects must be public.
+For additional projects in the same signing team, open **Projects → Add project**. Enter the exact public repository, application executable names, optional installer and artifact reader secret name. Choose **Add project to policy → Confirm** and look for **Setup result** near the top of the form. Update the private checkout on other signing PCs. Configure the source environment and add its release workflow. One private coordinator and one worker can serve multiple trusted public source projects.
+
+The hosted signing job uses the saved artifact reader to download build inputs. Fine-grained tokens include read access to public repositories, so an existing reader can already work for a new public source. Test a real artifact download or run a rehearsal before changing the token. If the reader lacks access, add the source to its repository selection with **Actions → Read-only**. Editing that selection keeps the token value. [GitHub token permissions](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) · [Artifact downloads](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact)
 
 The GitHub App PEM authorizes the workflow to dispatch a private signing job. The artifact reader token grants download access to a build. Your GitHub CLI login identifies the person configuring or approving the release. The code-signing private key stays on the YubiKey. A successful rehearsal checks the saved GitHub credentials and the signing pipeline together.
 
 **Save the PEM as soon as GitHub downloads it.** Move it out of Downloads to a restricted, encrypted location, such as your team's password manager with secure file storage, and keep a protected backup. GitHub offers the private key download once. You will need a PEM when you authorize another source repository or replace a source's stored credential. Keep the file out of repository checkouts, issues, logs and chat. If it is lost, an App administrator can generate a replacement, update each source environment through **Save verified App key**, verify a rehearsal, then revoke the old key. Revoke a suspected exposed key immediately in the App's settings.
 
 The remaining account actions take place on GitHub. Register/install the GitHub App, download its PEM, issue the artifact reader token, and complete any organisation approvals using the appropriate owner's login. The GUI provides links and instructions. The source owner reviews the project's release workflow and tag rules. [GitHub setup details](#connect-github) · [Separate owners](#when-the-two-owners-differ) · [Release workflow example](../template/source/README.md)
+
+## Review or revoke a project
+
+Open **Projects** on a PC connected to your private coordinator. **Refresh** reads the project list from the coordinator’s `main` branch. Check the repository and its allowed application and installer filenames. A project can appear in this list before its owner has configured the source environment. A successful rehearsal verifies that both sides can sign together.
+
+Shortcuts on a project open the corresponding **Setup** form with that repository selected. Use **Project setup** to check the source or supply its GitHub App key, **Signing environment** to update the reviewer or credentials, and **Rehearse…** to open the manual workflow form. Review the form and confirm the change or rehearsal there. To change the exact permitted filenames, choose **View policy**, edit the coordinator’s `signing-projects.json` through your team’s normal review process, then choose **Refresh**.
+
+To withdraw signing permission, select **Revoke…**, review the repository and confirm. SignBouncer records a commit in the private coordinator and refreshes the list. Existing signatures remain valid. A run created before the coordinator’s v0.2.3 worker update can still use the policy saved with that run. Cancel outstanding signing runs for that project if they should stop. The updated worker checks the current policy before signing and before returning signatures. A signature already issued by the key cannot be withdrawn.
+
+Revoking a project removes its entry from the signing policy. When retiring the integration, the source administrator can also remove its dispatch key from the source repo’s **Settings → Environments → signing** and review the artifact reader’s repository access. Other projects may share the same GitHub App or token.
 
 ## First coordinator from PowerShell
 
@@ -174,4 +186,4 @@ One SignTool process handles the files in a batch. After GitHub packages the ins
 
 ## Screenshot credits
 
-The SignBouncer desktop screenshots here and in the README use the local demo, including its illustrative v0.2.2 update. The GitHub settings and workflow screenshots are unmodified images from GitHub Docs, © GitHub and its contributors, used under CC BY 4.0. [Original images](https://github.com/github/docs/tree/9fb65586695730468eb620cc391d312f00094793/assets/images/help/actions) · [License](https://creativecommons.org/licenses/by/4.0/)
+The SignBouncer desktop screenshots here and in the README use the local demo, including its sample update notices. The GitHub settings and workflow screenshots are unmodified images from GitHub Docs, © GitHub and its contributors, used under CC BY 4.0. [Original images](https://github.com/github/docs/tree/9fb65586695730468eb620cc391d312f00094793/assets/images/help/actions) · [License](https://creativecommons.org/licenses/by/4.0/)

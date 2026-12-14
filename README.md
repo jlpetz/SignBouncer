@@ -23,13 +23,23 @@ To explore the real interface with sample data, open PowerShell in the extracted
 .\SignBouncer.exe --demo
 ```
 
-The screenshots show the v0.2.1 desktop demo with an example update to v0.2.2.
+The screenshots use sample projects and illustrative update notices from the desktop demo.
 
 ## Connect a worker
 
 Open **Setup**. A new signing team starts with **Create or reuse a private coordinator**. If yours is already set up, choose **Register this worker**, select the trusted local checkout and keep the suggested computer name or enter your own. Setup also lets you add a public release project, configure its GitHub environment, supply the GitHub App PEM on the PC where you keep it, and start a rehearsal. [Illustrated setup guide](docs/setup.md#set-up-signing-in-the-app)
 
 ![SignBouncer Setup showing the private checkout path and editable worker name](docs/screenshots/setup.png)
+
+## Manage signing projects
+
+Open **Projects** to see which repositories may request signatures from your coordinator. Each entry lists the exact application and installer filenames it can submit. **Add project** opens the existing setup form. For a listed project, you can check its GitHub setup, configure its signing environment or start a rehearsal with the repository already filled in.
+
+**Revoke…** lets a maintainer review the project and remove its signing permission. The change is recorded on the private coordinator. [Project permissions and outstanding runs](docs/setup.md#review-or-revoke-a-project)
+
+![Projects showing the permitted files and setup shortcuts for two example repositories](docs/screenshots/projects.png)
+
+## Use the worker
 
 **App updates.** The running version appears at the bottom left, below the worker and connection status. SignBouncer checks GitHub’s latest stable release at startup and every 24 hours. Use **Setup → Register this worker → Check for app updates** to check immediately. If a newer release is available, the title bar shows its version and the sidebar opens its GitHub release page. Download and install the signed update from that page.
 

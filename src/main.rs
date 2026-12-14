@@ -8,6 +8,7 @@ mod journal;
 mod model;
 mod onboarding;
 mod progress;
+mod projects;
 mod release_filter;
 mod setup_bundle;
 mod views;
@@ -24,6 +25,7 @@ use windows_reactor::*;
 enum Page {
     Waiting,
     Archive,
+    Projects,
     Trace,
     Setup,
 }
@@ -40,6 +42,7 @@ enum Msg {
     OpenCompatibleReleases,
     Refresh,
     Archive(archive_page::Message),
+    Projects(projects::Message),
     Onboarding(onboarding::Message),
     Tick,
     Page(Page),
@@ -68,6 +71,7 @@ struct Console {
     app_update: app_update::Status,
     app_update_timer: Option<ComponentTimer>,
     history: archive_page::History,
+    projects: projects::State,
     onboarding: onboarding::State,
     demo: bool,
     page: Page,
@@ -122,7 +126,10 @@ fn selected_for_review<'a>(
 
 impl Console {
     fn signing_enabled(&self) -> bool {
-        self.connected && self.compatibility_error.is_none()
+        self.connected
+            && self.compatibility_error.is_none()
+            && !self.projects.locked()
+            && !self.projects.needs_worker_update
     }
     fn retain_visible_selection(&mut self) {
         if !self.selected.is_empty() {
@@ -169,6 +176,7 @@ impl Console {
             && self.listening
             && self.active.is_none()
             && self.review.is_none()
+            && !self.projects.locked()
             && self.config.validate().is_ok()
         {
             self.timer = Some(cx.set_timeout(Duration::from_secs(30), Msg::Tick));
@@ -176,7 +184,7 @@ impl Console {
     }
 
     fn start(&mut self, mode: Mode, item: Option<Release>, cx: &ComponentContext<Self>) {
-        if self.active.is_some() || self.onboarding.busy() {
+        if self.active.is_some() || self.onboarding.busy() || self.projects.locked() {
             return;
         }
         if matches!(
@@ -191,6 +199,7 @@ impl Console {
         self.timer = None;
         self.active = Some((mode, item.clone()));
         if mode == Mode::Queue {
+            self.projects.begin_queue();
             self.queue_retention = None;
             self.queue_policy_generation = self.history.policy_generation();
         }
@@ -299,6 +308,16 @@ impl Console {
         let Some((mode, item)) = self.active.take() else {
             return;
         };
+        if self.projects.locked() && matches!(mode, Mode::Status | Mode::Queue) {
+            self.incoming.clear();
+            self.status = if self.listening {
+                "Listening"
+            } else {
+                "Paused"
+            }
+            .into();
+            return;
+        }
         if matches!(mode, Mode::Status | Mode::Queue)
             && onboarding::updates::after_poll(self, result.is_ok() && !self.stopped, cx)
         {
@@ -332,7 +351,10 @@ impl Console {
         } else {
             match mode {
                 Mode::Status => {
-                    if self.connected && self.compatibility_error.is_some() {
+                    if self.connected && self.projects.needs_worker_update {
+                        self.releases.clear();
+                        self.status = "Waiting for worker policy update".into();
+                    } else if self.connected && self.compatibility_error.is_some() {
                         self.releases.clear();
                         self.status = "Signing paused for a compatibility update".into();
                     } else if self.connected {
@@ -428,6 +450,7 @@ impl Component for Console {
             app_update: app_update::Status::Checking,
             app_update_timer: None,
             history: archive_page::History::new(input.demo),
+            projects: projects::State::new(input.demo, &config.worker_checkout),
             onboarding: onboarding::State::from_checkout(&config.worker_checkout),
             demo: input.demo,
             page: input.page.unwrap_or(default_page),
@@ -496,6 +519,9 @@ impl Component for Console {
         if !input.demo && !console.config.worker_checkout.is_empty() {
             let _ = cx.sender().send(Msg::Refresh);
         }
+        if console.page == Page::Projects {
+            let _ = cx.sender().send(Msg::Projects(projects::Message::Refresh));
+        }
         console
     }
 
@@ -531,9 +557,16 @@ impl Component for Console {
                 }
             }
             Msg::Archive(message) => archive_page::update(self, message, cx),
+            Msg::Projects(message) => projects::update(self, message, cx),
             Msg::Onboarding(action) => onboarding::update(self, action, cx),
             Msg::Page(page) => {
+                if self.page == Page::Projects && page != Page::Projects {
+                    projects::leave(self, cx);
+                }
                 self.page = page;
+                if page == Page::Projects {
+                    projects::update(self, projects::Message::Refresh, cx);
+                }
                 if page == Page::Archive && !self.onboarding.updates.mutating() {
                     self.history.sync(&self.config, self.demo, false, cx);
                 }
@@ -580,7 +613,11 @@ impl Component for Console {
             Msg::Checkout(value) => self.draft.worker_checkout = value,
             Msg::Name(value) => self.draft.worker_name = value,
             Msg::Setup => {
-                if self.active.is_some() || self.review.is_some() || self.onboarding.busy() {
+                if self.active.is_some()
+                    || self.review.is_some()
+                    || self.onboarding.busy()
+                    || self.projects.locked()
+                {
                     return;
                 }
                 if let Err(e) = self.draft.validate() {
@@ -594,6 +631,7 @@ impl Component for Console {
                     return;
                 }
                 if self.config.worker_checkout != self.draft.worker_checkout {
+                    self.projects.reset(&self.draft.worker_checkout);
                     self.history.reset_coordinator();
                     onboarding::updates::set_revisions(self, None, cx);
                     self.compatibility_error = None;
@@ -826,6 +864,7 @@ impl Component for Console {
                     checkout_head,
                     coordinator_head,
                     compatibility_error,
+                    policy_update_required,
                     required_app_version,
                 },
             ) => {
@@ -847,8 +886,9 @@ impl Component for Console {
                 self.account = account;
                 if connected && matches!(self.active, Some((Mode::Status, _))) {
                     self.compatibility_error = compatibility_error;
+                    self.projects.needs_worker_update = policy_update_required;
                     self.required_app_version = required_app_version;
-                    if self.compatibility_error.is_some() {
+                    if self.compatibility_error.is_some() || policy_update_required {
                         self.review = None;
                         self.selected.clear();
                         self.batch.clear();
@@ -871,10 +911,11 @@ impl Component for Console {
                 }
             }
             Msg::Event(_, Event::Item(item)) => {
-                if !self
-                    .incoming
-                    .iter()
-                    .any(|r| r.identity() == item.identity())
+                if self.projects.queue_allows(&item.repository)
+                    && !self
+                        .incoming
+                        .iter()
+                        .any(|r| r.identity() == item.identity())
                 {
                     self.incoming.push(*item);
                 }
@@ -899,6 +940,7 @@ fn main() {
             .and_then(|p| match p[1].as_str() {
                 "waiting" => Some(Page::Waiting),
                 "archive" => Some(Page::Archive),
+                "projects" => Some(Page::Projects),
                 "trace" => Some(Page::Trace),
                 "setup" => Some(Page::Setup),
                 _ => None,

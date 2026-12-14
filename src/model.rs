@@ -196,6 +196,8 @@ pub enum Event {
         coordinator_head: Option<String>,
         #[serde(rename = "compatibilityError")]
         compatibility_error: Option<String>,
+        #[serde(default, rename = "policyUpdateRequired")]
+        policy_update_required: bool,
         #[serde(rename = "requiredAppVersion")]
         required_app_version: Option<String>,
     },

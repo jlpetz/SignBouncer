@@ -74,6 +74,7 @@ param([string]$Adapter,[string]$Checkout,[string]$Action,[int]$SelectedAttempt,[
 function git {
     $global:LASTEXITCODE = 0
     if ($args[0] -ceq '--no-replace-objects' -and $args[3] -ceq 'ls-tree') { return }
+    if ($args[0] -ceq '--no-replace-objects' -and $args[3] -ceq 'rev-parse' -and $args[4] -like '*:signing-projects.json') { return '4' * 40 }
     switch ($args[2]) {
         'rev-parse' { if ($args[3] -eq '--show-toplevel') { $Checkout } else { '1' * 40 } }
         'remote' { 'https://github.com/fixture-owner/signer.git' }
@@ -90,8 +91,9 @@ function gh {
         'repos/fixture-owner/signer' { '{"full_name":"fixture-owner/signer","private":true,"default_branch":"main","permissions":{"push":true}}' }
         'repos/fixture-owner/signer/compare/main...*' { @{ status='behind'; base_commit=@{sha='2'*40}; merge_base_commit=@{sha='1'*40} } | ConvertTo-Json -Compress }
         'repos/fixture-owner/signer/git/trees/*' {
-            $tree = @()
-            if ($env:SIGNBOUNCER_TEST_COMPAT) { $tree = @(@{path='signbouncer-worker.json';type='blob';mode='100644';sha='3'*40;size=100}) }
+            $policySha = if ($env:SIGNBOUNCER_TEST_STALE_POLICY) { '5' * 40 } else { '4' * 40 }
+            $tree = @(@{path='signing-projects.json';type='blob';mode='100644';sha=$policySha;size=100})
+            if ($env:SIGNBOUNCER_TEST_COMPAT) { $tree += @{path='signbouncer-worker.json';type='blob';mode='100644';sha='3'*40;size=100} }
             @{truncated=$false; tree=$tree} | ConvertTo-Json -Compress -Depth 4
         }
         'repos/fixture-owner/signer/git/blobs/*' {
@@ -167,6 +169,13 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
     Assert-Result ((Invoke-AdapterFixture Dismiss).message -match 'Dismissed other-owner/app run 777 attempt 2') 'Missing dismissal confirmation.'
     Assert-Result ((Invoke-AdapterFixture Dismiss 1 1).message -eq 'Stale dismissal.') 'A stale dismissal was accepted.'
     Assert-Result ($retry.type -ceq 'trace' -and $retry.message -match 'accepted the retry') 'Setup recovery did not stop at a new approval.'
+    try {
+        $env:SIGNBOUNCER_TEST_STALE_POLICY = '1'
+        Assert-Result ((Invoke-AdapterFixture Status).policyUpdateRequired -eq $true) 'A changed remote project policy was missed.'
+        foreach ($action in 'Queue','Sign','Reject','Retry','Dismiss') {
+            Assert-Result ((Invoke-AdapterFixture $action 2 1).message -match 'project signing policy changed') "Stale policy accepted in $action."
+        }
+    } finally { Remove-Item Env:SIGNBOUNCER_TEST_STALE_POLICY -ErrorAction SilentlyContinue }
     $oldRetry = @(Invoke-AdapterFixture Retry 1 1)
     Assert-Result ($oldRetry[-1].message -match 'Stale setup failure') 'Stale setup failure was retried.'
     Assert-Result ($item.type -ceq 'item' -and $item.runId -eq 777 -and $item.sha -ceq ('a' * 40) -and $item.attempt -eq 2 -and $item.files.Count -eq 3 -and

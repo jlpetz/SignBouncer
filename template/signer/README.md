@@ -83,7 +83,13 @@ The first dismissal or change to the default retention settings creates the priv
 
 **Setup → Archive retention** controls history and shared dismissal retention. The defaults keep every dismissal from the last 90 days and at least the most recent 120 dismissals. An entry is removed only when both limits are exceeded. The minimum of 31 days covers the queue's 30-day retry window for every dismissed attempt. This works across desktops even when one PC loses its local Archive. Dismissal age starts at dismissal. On each read the worker ignores expired, excess markers. The next change compacts the shared JSON file, and the branch's Git history preserves the audit record.
 
-## Add another project
+## Manage signing projects
+
+Open **Projects** in SignBouncer to review which repositories and filenames the coordinator authorizes. **Revoke** removes one project from private `main` and preserves its signing history. The v0.2.3 worker checks this policy when it picks up a batch, after the operator confirms the files, and before it returns the signatures. The private job uses its own short-lived, read-only GitHub token for these checks.
+
+When upgrading an existing coordinator, cancel any outstanding private signing runs dispatched under the previous workflow before revoking a project. GitHub runs the workflow version recorded at dispatch. A signature produced by an operation that already started cannot be withdrawn.
+
+### Add another project
 
 Add an entry in `signing-projects.json` on private `main` using the same structure as the first. Set `repository` to its exact GitHub slug, `workflow` to its release workflow filename, and `batches.app` and optional `batches.setup` to flat executable names. Each project needs the compatible source workflow and protected environment. List public source repositories only. The hardware step reads public source state without a GitHub reader credential.
 
