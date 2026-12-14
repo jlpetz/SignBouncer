@@ -31,10 +31,11 @@ function New-ProductStage {
     Copy-Item -LiteralPath $Executable -Destination (Join-Path $stage 'signbouncer.exe')
     Copy-Item -LiteralPath (Join-Path $root 'assets/signbouncer.ico') -Destination (Join-Path $stage 'signbouncer.ico')
     # Only tracked distribution inputs are eligible. This keeps local checkouts, configuration and key material out of packages.
-    $files = @(git -C $root -c core.quotepath=false ls-files -- 'README.md' 'LICENSE*' 'docs' 'tools/*.ps1' 'template' '.github/workflows/request-signatures.yml')
+    $files = @(git -C $root -c core.quotepath=false ls-files -- 'README.md' 'LICENSE*' 'docs' 'tools/*.ps1' 'tools/worker-template-history.json' 'template' '.github/workflows/request-signatures.yml')
     if ($LASTEXITCODE -ne 0) { throw 'Unable to list tracked support files.' }
     foreach ($required in 'README.md','LICENSE-APACHE','LICENSE-MIT','docs/setup.md','tools/GuiWorker.ps1','tools/Configure-Source.ps1',
-        'tools/Initialize-Signer.ps1','tools/ProjectSetup.ps1','tools/SetupGitHub.ps1','tools/SigningArchive.ps1','template/signer/.github/workflows/sign.yml',
+        'tools/Initialize-Signer.ps1','tools/ProjectSetup.ps1','tools/SetupGitHub.ps1','tools/SigningArchive.ps1','tools/WorkerTemplate.ps1',
+        'tools/WorkerCompatibility.ps1','tools/worker-template-history.json','template/signer/signbouncer-worker.json','template/signer/.github/workflows/sign.yml',
         'template/source/SigningRequest.ps1','.github/workflows/request-signatures.yml') {
         if ($required -cnotin $files) { throw "Missing tracked distribution input $required." }
     }

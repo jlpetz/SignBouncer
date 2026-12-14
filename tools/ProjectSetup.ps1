@@ -4,6 +4,7 @@
 param()
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/SetupGitHub.ps1"
+. "$PSScriptRoot/WorkerCompatibility.ps1"
 . "$PSScriptRoot/../template/signer/SigningProjects.ps1"
 . "$PSScriptRoot/../template/signer/SigningHost.ps1"
 
@@ -22,9 +23,9 @@ function Get-SetupRepository([string]$Name, [switch]$Private, [switch]$AllowMiss
 }
 
 function Invoke-SetupGit([string]$Directory, [string[]]$Arguments) {
-    $out = & git -C $Directory @Arguments 2>$null
+    $out = & git --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -C $Directory @Arguments 2>$null
     if ($LASTEXITCODE) { throw "Git $($Arguments[0]) failed in $Directory. Check your git identity, github.com credentials, branch protection and any pending changes." }
-    ($out -join [Environment]::NewLine).Trim()
+    $out -join [Environment]::NewLine
 }
 
 function Get-CheckoutTarget([string]$Directory, [string]$Coordinator) {
@@ -51,7 +52,7 @@ function Get-CheckoutTarget([string]$Directory, [string]$Coordinator) {
 
 function Assert-OrdinaryPath([string]$Path) {
     for ($entry = [IO.FileInfo]::new($Path); $null -ne $entry; $entry = [IO.Directory]::GetParent($entry.FullName)) {
-        if ([IO.Path]::Exists($entry.FullName) -and [IO.File]::GetAttributes($entry.FullName) -band [IO.FileAttributes]::ReparsePoint) {
+        if ($entry.Attributes -ne -1 -and $entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw 'Choose an ordinary local checkout without junctions or symbolic links.'
         }
     }
@@ -115,6 +116,172 @@ function Test-CoordinatorPolicy([string]$Directory, [string]$Name) {
     if ($hostPolicy.Coordinator -cne $Name) { throw 'The checkout has a different configured coordinator. Review signing-host.json.' }
 }
 
+function Assert-WorkerCheckoutState([string]$Path, [string]$Head) {
+    if ((Invoke-SetupGit $Path @('branch','--show-current')) -cne 'main' -or (Invoke-SetupGit $Path @('rev-parse','HEAD')) -cne $Head) {
+        throw 'The checkout revision or branch has changed. Refresh the worker status and review the update again.'
+    }
+    if (Invoke-SetupGit $Path @('status','--porcelain=v1','--untracked-files=all','--ignore-submodules=none')) {
+        throw 'The private checkout has pending changes. Review them before updating the worker.'
+    }
+    foreach ($marker in 'MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer','BISECT_START') {
+        if (Test-Path -LiteralPath (Join-Path $Path ".git/$marker")) { throw 'Complete the ongoing Git operation before updating the worker.' }
+    }
+}
+
+function Assert-WorkerRevisions($Form) {
+    $local = $Form.checkoutHead
+    $remote = $Form.coordinatorHead
+    if ($local -cnotmatch '\A[0-9a-f]{40}\z' -or $remote -cnotmatch '\A[0-9a-f]{40}\z') {
+        throw 'Refresh the worker status before choosing a coordinator update.'
+    }
+    $ancestry = Get-Resource "repos/$($Form.coordinator)/compare/main...${local}?per_page=1"
+    if ($ancestry.status -cnotin 'identical','behind' -or $ancestry.merge_base_commit.sha -cne $local -or $ancestry.base_commit.sha -cne $remote) {
+        throw 'Private main has changed or diverged. Refresh the worker status and review the new revisions.'
+    }
+}
+
+function Get-BundledWorkerVersion {
+    (Get-Content -LiteralPath "$PSScriptRoot/../template/signer/signbouncer-worker.json" -Raw | ConvertFrom-Json).templateVersion
+}
+
+function Assert-BundledWorkerCompatibility([string]$AppVersion) {
+    $marker = Read-WorkerMarker (Get-Content -LiteralPath "$PSScriptRoot/../template/signer/signbouncer-worker.json" -Raw)
+    $check = Get-WorkerCompatibility -Marker $marker -AppVersion $AppVersion
+    if (!$check.Compatible) { throw "A compatible SignBouncer application version is required. $($check.Reason)" }
+}
+
+function Get-CompatibleWorkerMarker([string]$Path, [string]$Revision, [string]$AppVersion) {
+    $marker = Get-WorkerMarkerAtCommit -Checkout $Path -Commit $Revision
+    $check = Get-WorkerCompatibility -Marker $marker -AppVersion $AppVersion
+    if (!$check.Compatible) { throw "Update SignBouncer before using this worker revision. $($check.Reason)" }
+    return $marker
+}
+
+function Open-WorkerUpdateLock($Settings) {
+    $lockPath = Join-Path $Settings.Root 'worker.lock'
+    Assert-OrdinaryPath $lockPath
+    $null = [IO.Directory]::CreateDirectory($Settings.Root)
+    try { return [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [IO.IOException] { throw 'Another worker is active or the signing account cannot lock its worker folder. Finish local work and try again.' }
+}
+
+function Read-CommittedSigningHost([string]$Path, [string]$Revision, [string]$Name) {
+    $entry = Invoke-SetupGit $Path @('ls-tree','-l',$Revision,'--','signing-host.json')
+    if ($entry -cnotmatch '\A100644 blob ([0-9a-f]{40})\s+([0-9]+)\tsigning-host\.json\z' -or [long]$Matches[2] -gt 1MB) {
+        throw 'The coordinator must have an ordinary committed signing-host.json.'
+    }
+    $content = Invoke-SetupGit $Path @('cat-file','blob',$Matches[1])
+    $temporary = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($temporary,$content)
+        $settings = Get-SigningHost $temporary
+    } finally { [IO.File]::Delete($temporary) }
+    if ($settings.Coordinator -cne $Name) { throw 'The checkout policy names a different private coordinator.' }
+    return $settings
+}
+
+function Update-WorkerCheckout($Form, [string]$Path, $Settings, $CurrentMarker) {
+    $head = $Form.checkoutHead
+    $tip = $Form.coordinatorHead
+    $lock = Open-WorkerUpdateLock $Settings
+    $nextLock = $null
+    try {
+        if ($head -cne $tip) {
+            $null = Invoke-SetupGit $Path @('fetch','--no-tags','--no-recurse-submodules','--no-auto-maintenance','--refmap=','origin','refs/heads/main')
+            if ((Invoke-SetupGit $Path @('rev-parse','FETCH_HEAD')) -cne $tip -or (Invoke-SetupGit $Path @('merge-base',$head,$tip)) -cne $head) {
+                throw 'Fetched private main no longer matches the reviewed fast-forward. Refresh and review again.'
+            }
+            $nextMarker = Get-CompatibleWorkerMarker $Path $tip $Form.appVersion
+            if ($CurrentMarker -and (!$nextMarker -or
+                [version]$nextMarker.templateVersion -lt [version]$CurrentMarker.templateVersion -or
+                [version]$nextMarker.minimumAppVersion -lt [version]$CurrentMarker.minimumAppVersion)) {
+                throw 'The update removes or lowers the worker compatibility declaration. Review this change in the private coordinator.'
+            }
+            $nextSettings = Read-CommittedSigningHost $Path $tip $Form.coordinator
+            if ($nextSettings.Root -ine $Settings.Root) { $nextLock = Open-WorkerUpdateLock $nextSettings }
+            # Use NUL-delimited paths so a legitimate leading space or Unicode name remains part of the checked path.
+            $changes = [string](Invoke-SetupGit $Path @('diff','--no-ext-diff','--no-renames','--raw','-z',$head,$tip,'--'))
+            $parts = $changes.Split([char]0)
+            for ($i = 0; $i + 1 -lt $parts.Length; $i += 2) {
+                if ($parts[$i] -notmatch '^:(?:000000|100644|100755) (?:000000|100644|100755) ') {
+                    throw 'The update changes a link or submodule. Review it in Git.'
+                }
+                $relative = $parts[$i + 1]
+                if ($relative -imatch '[\x00-\x1f"\\:<>|?*]|(?:\A|/)(?:\.\.?|\.git)(?:/|\z)' -or [IO.Path]::IsPathRooted($relative)) {
+                    throw 'The update includes an unsupported Windows checkout path. Review it in Git.'
+                }
+                Assert-OrdinaryPath (Join-Path $Path $relative)
+            }
+        }
+        Assert-WorkerCheckoutState $Path $head
+        Assert-WorkerRevisions $Form
+        if ($head -cne $tip) {
+            $null = Invoke-SetupGit $Path @('-c','submodule.recurse=false','merge','--ff-only','--no-autostash','--no-overwrite-ignore',$tip)
+        }
+        Assert-WorkerCheckoutState $Path $tip
+        return @{message="The local worker checkout is current with $($Form.coordinator) main at $($tip.Substring(0,7))."}
+    } finally {
+        if ($nextLock) { $nextLock.Dispose() }
+        $lock.Dispose()
+    }
+}
+
+function Invoke-WorkerMaintenance($Form) {
+    Assert-BundledWorkerCompatibility $Form.appVersion
+    $repo = Get-SetupRepository $Form.coordinator -Private
+    if ($repo.default_branch -cne 'main') { throw 'The private coordinator must use main as its default branch.' }
+    $target = Get-CheckoutTarget $Form.checkout $Form.coordinator
+    $gitDirectory = Join-Path $target '.git'
+    if (!(Test-Path -LiteralPath $gitDirectory -PathType Container)) { throw 'Choose the existing private coordinator checkout on main.' }
+    if ([IO.Path]::GetFullPath((Invoke-SetupGit $target @('rev-parse','--absolute-git-dir'))) -ine $gitDirectory) {
+        throw 'The private checkout must use its own Git directory.'
+    }
+    Assert-WorkerRevisions $Form
+    Assert-WorkerCheckoutState $target $Form.checkoutHead
+    $currentMarker = Get-CompatibleWorkerMarker $target $Form.checkoutHead $Form.appVersion
+    Assert-OrdinaryPath (Join-Path $target 'signing-host.json')
+    $settings = Read-CommittedSigningHost $target $Form.checkoutHead $Form.coordinator
+    if ($Form.action -ceq 'update-worker') { $result = Update-WorkerCheckout $Form $target $settings $currentMarker }
+    else {
+        if ($Form.action -ceq 'propose-template') {
+            if ($Form.checkoutHead -cne $Form.coordinatorHead) { throw 'Update the local checkout to private main before proposing template changes.' }
+            if (!$repo.permissions.push) { throw 'Proposing a template update requires write access to the private coordinator.' }
+        }
+        . "$PSScriptRoot/WorkerTemplate.ps1"
+        $options = @{Checkout=$target; Repository=$Form.coordinator; Head=$Form.checkoutHead; AppVersion=$Form.appVersion}
+        if ($Form.action -ceq 'propose-template') {
+            $url = New-WorkerTemplateProposal @options
+            $pattern = '\Ahttps://github\.com/' + [regex]::Escape($Form.coordinator) + '/pull/[1-9][0-9]*\z'
+            if ($url -cnotmatch $pattern) { throw 'GitHub did not confirm a pull request in the private coordinator.' }
+            $result = @{message="Review the worker template pull request in $($Form.coordinator)."; pullRequest=$url}
+        } else {
+            $status = Get-WorkerTemplateStatus @options
+            $safe = @($status.outdated) + @($status.missing)
+            $kind = if ($safe.Count) { 'available' } elseif ($status.customized.Count) { 'customized' } else { 'current' }
+            $message = "Compared local checkout $($Form.checkoutHead.Substring(0,7)) with this app's worker template."
+            if ($safe.Count) { $message += " Available to update: $($safe -join ', ')." }
+            if ($status.customized.Count) { $message += " Review customized files manually: $($status.customized -join ', ')." }
+            if ('signbouncer-worker.json' -cin $status.customized) {
+                $message += ' After reviewing your customized worker, declare its minimum supported SignBouncer version in signbouncer-worker.json.'
+            }
+            if ($kind -ceq 'current') { $message += ' All managed files are current.' }
+            $result = @{message=$message; templateStatus=$kind}
+        }
+    }
+    $result | ConvertTo-Json -Depth 4 -Compress
+}
+
+function Sync-SetupWorker($Form, [string]$Path) {
+    $main = Get-Resource "repos/$($Form.coordinator)/git/ref/heads/main"
+    if ($main.ref -cne 'refs/heads/main' -or $main.object.type -cne 'commit' -or $main.object.sha -cnotmatch '\A[0-9a-f]{40}\z') {
+        throw 'GitHub did not identify the private coordinator main commit.'
+    }
+    $sync = @{action='update-worker'; checkout=$Path; coordinator=$Form.coordinator
+        checkoutHead=(Invoke-SetupGit $Path @('rev-parse','HEAD')); coordinatorHead=$main.object.sha
+        appVersion=($Form.appVersion ?? (Get-BundledWorkerVersion))}
+    $null = Invoke-WorkerMaintenance $sync
+}
+
 function Connect-Coordinator($Form, [bool]$AddProject) {
     $name = $Form.coordinator
     $target = Get-CheckoutTarget $Form.checkout $name
@@ -128,6 +295,7 @@ function Connect-Coordinator($Form, [bool]$AddProject) {
         if (!$first -and $repo.default_branch -cne 'main') { throw 'The existing private coordinator must use main as its default branch.' }
         if (($first -or $AddProject) -and !$repo.permissions.push) { throw 'GitHub write access to the private coordinator is required to publish this change.' }
     }
+    Assert-BundledWorkerCompatibility ($Form.appVersion ?? (Get-BundledWorkerVersion))
     if ($AddProject -and $first) { throw 'Initialize the private coordinator before adding another project.' }
     if ($first -or $AddProject) {
         $null = Get-SetupRepository $Form.project
@@ -200,23 +368,39 @@ function Connect-Coordinator($Form, [bool]$AddProject) {
             Remove-Item -LiteralPath $staging.FullName -Recurse -Force
         }
     } else {
-        if (!$existsLocally) { $null = Invoke-GitHub @('repo','clone',$name,$target) }
-        $null = Get-CheckoutTarget $target $name
-        if ((Invoke-SetupGit $target @('branch','--show-current')) -cne 'main' -or (Invoke-SetupGit $target @('status','--porcelain'))) {
-            throw 'Select a clean private main checkout. Review any pending changes first.'
+        if (!$existsLocally) {
+            # Validate the remote revision in a fresh temporary clone before installing any worker scripts.
+            # Stage beside the chosen path so its final move stays on the same filesystem.
+            $parent = [IO.Path]::GetDirectoryName($target)
+            $pending = Join-Path $parent ("signbouncer-connect-" + [guid]::NewGuid().ToString('N'))
+            if ([IO.Path]::Exists($pending)) { throw 'The temporary coordinator staging path already exists.' }
+            $null = [IO.Directory]::CreateDirectory($pending)
+            try {
+                $null = Invoke-GitHub @('repo','clone',$name,$pending,'--','--no-checkout','--single-branch','--branch','main')
+                $null = Get-CheckoutTarget $pending $name
+                $revision = Invoke-SetupGit $pending @('rev-parse','HEAD')
+                $null = Get-CompatibleWorkerMarker $pending $revision ($Form.appVersion ?? (Get-BundledWorkerVersion))
+                $null = Invoke-SetupGit $pending @('restore','--source=HEAD','--staged','--worktree','--','.')
+                Assert-WorkerCheckoutState $pending $revision
+                Test-CoordinatorPolicy $pending $name
+                Assert-OrdinaryPath $target
+                if ([IO.Directory]::Exists($target)) { [IO.Directory]::Delete($target) }
+                [IO.Directory]::Move($pending,$target)
+            } finally {
+                if ([IO.Directory]::Exists($pending)) {
+                    $cleanup = [IO.Path]::GetFullPath($pending)
+                    if ([IO.Path]::GetDirectoryName($cleanup) -ine $parent -or [IO.Path]::GetFileName($cleanup) -cnotmatch '\Asignbouncer-connect-[a-f0-9]{32}\z') {
+                        throw 'Unexpected coordinator staging path.'
+                    }
+                    Remove-Item -LiteralPath $cleanup -Recurse -Force
+                }
+            }
         }
-        $null = Invoke-SetupGit $target @('fetch','origin','refs/heads/main:refs/remotes/origin/main')
-        $head = Invoke-SetupGit $target @('rev-parse','HEAD')
-        $tip = Invoke-SetupGit $target @('rev-parse','refs/remotes/origin/main')
-        if ($head -cne $tip) {
-            $base = Invoke-SetupGit $target @('merge-base','HEAD','refs/remotes/origin/main')
-            if ($base -cne $head) { throw 'Private main contains unpublished changes. Review and push or resolve them in the checkout first.' }
-            $null = Invoke-SetupGit $target @('merge','--ff-only','refs/remotes/origin/main')
-        }
+        Sync-SetupWorker $Form $target
         Test-CoordinatorPolicy $target $name
         if ($AddProject) {
             Publish-SetupProject $Form
-            $null = Invoke-SetupGit $target @('pull','--ff-only','origin','main')
+            Sync-SetupWorker $Form $target
             Write-Host "Confirmed $($Form.project) in the private signing policy."
         }
     }
@@ -266,6 +450,10 @@ function Invoke-ProjectSetup($Form) {
                 throw 'A setup field contains credential text. Use the masked artifact reader field or select the GitHub App PEM file.'
             }
         }
+    }
+    if ($Form.action -cin 'update-worker','check-template','propose-template') {
+        Invoke-WorkerMaintenance $Form
+        return
     }
     if (!$Form.sourceTokenSecret) { $Form.sourceTokenSecret = 'SIGNING_SOURCE_READ_TOKEN' }
     if ($Form.sourceTokenSecret -cnotmatch '\ASIGNING_SOURCE_READ_TOKEN(?:_[A-Z0-9_]+)?\z') { throw 'Choose a SIGNING_SOURCE_READ_TOKEN secret name.' }

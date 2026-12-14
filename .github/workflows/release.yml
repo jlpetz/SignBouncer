@@ -46,6 +46,8 @@ jobs:
         run: ./tests/Test-WorkerBackend.ps1
       - name: Test project administration with an offline GitHub fixture
         run: ./tests/Test-ProjectSetup.ps1
+      - name: Test worker template upgrades
+        run: ./tests/Test-WorkerTemplate.ps1
       - name: Test read-only signing archive discovery
         run: ./tests/Test-SigningArchive.ps1
       - name: Test the local signing confirmation

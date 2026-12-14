@@ -73,6 +73,7 @@ try {
 param([string]$Adapter,[string]$Checkout,[string]$Action,[int]$SelectedAttempt,[switch]$WithRetention)
 function git {
     $global:LASTEXITCODE = 0
+    if ($args[0] -ceq '--no-replace-objects' -and $args[3] -ceq 'ls-tree') { return }
     switch ($args[2]) {
         'rev-parse' { if ($args[3] -eq '--show-toplevel') { $Checkout } else { '1' * 40 } }
         'remote' { 'https://github.com/fixture-owner/signer.git' }
@@ -87,7 +88,16 @@ function gh {
     switch -wildcard ($args[-1]) {
         'user' { '{"login":"fixture-operator"}' }
         'repos/fixture-owner/signer' { '{"full_name":"fixture-owner/signer","private":true,"default_branch":"main","permissions":{"push":true}}' }
-        'repos/fixture-owner/signer/compare/*' { @{ status='identical'; merge_base_commit=@{sha='1'*40} } | ConvertTo-Json -Compress }
+        'repos/fixture-owner/signer/compare/main...*' { @{ status='behind'; base_commit=@{sha='2'*40}; merge_base_commit=@{sha='1'*40} } | ConvertTo-Json -Compress }
+        'repos/fixture-owner/signer/git/trees/*' {
+            $tree = @()
+            if ($env:SIGNBOUNCER_TEST_COMPAT) { $tree = @(@{path='signbouncer-worker.json';type='blob';mode='100644';sha='3'*40;size=100}) }
+            @{truncated=$false; tree=$tree} | ConvertTo-Json -Compress -Depth 4
+        }
+        'repos/fixture-owner/signer/git/blobs/*' {
+            $data = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"templateVersion":"88.0.0","minimumAppVersion":"88.0.0","workerProtocol":1}')
+            @{sha='3'*40;encoding='base64';content=[Convert]::ToBase64String($data)} | ConvertTo-Json -Compress
+        }
         'repos/other-owner/app/releases*' { '[{"draft":false,"tag_name":"v1.0.0","published_at":"2025-01-01T00:00:00Z"}]' }
         default { throw "Unexpected GitHub operation: $($args[-1])" }
     }
@@ -134,7 +144,15 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
         foreach ($line in $output) { $line | ConvertFrom-Json -DateKind String }
     }
     $status = Invoke-AdapterFixture Status
+    Assert-Result ($status.coordinator -ceq 'fixture-owner/signer' -and $status.checkoutHead -ceq ('1'*40) -and $status.coordinatorHead -ceq ('2'*40)) 'Missing trusted private revision information.'
     Assert-Result ($status.type -ceq 'status' -and $status.connected -and $status.worker -ceq 'Custom-Worker') 'Invalid Status protocol.'
+    $env:SIGNBOUNCER_TEST_COMPAT = '1'
+    try {
+        $blocked = Invoke-AdapterFixture Status
+        Assert-Result ($blocked.connected -and $blocked.requiredAppVersion -ceq '88.0.0' -and $blocked.compatibilityError) 'Newer private main must pause signing even with an older local checkout.'
+        $refusal = Invoke-AdapterFixture Sign 2 1
+        Assert-Result ($refusal.message -match 'require SignBouncer v88.0.0') 'Selected signing bypassed the remote compatibility check.'
+    } finally { Remove-Item Env:/SIGNBOUNCER_TEST_COMPAT }
     $item = Invoke-AdapterFixture Queue
     $queueWithSettings = @(Invoke-AdapterFixture Queue -WithRetention)
     Assert-Result ($queueWithSettings.Count -eq 2 -and $queueWithSettings[0].type -ceq 'retention' -and $queueWithSettings[0].days -eq 90 -and

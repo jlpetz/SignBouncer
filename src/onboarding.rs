@@ -10,10 +10,13 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 #[path = "onboarding_view.rs"]
 mod controls;
 pub(super) use controls::view;
+#[path = "onboarding_updates.rs"]
+pub(super) mod updates;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Task {
     Worker,
+    Updates,
     Project,
     Coordinator,
     Policy,
@@ -23,7 +26,7 @@ enum Task {
     Archive,
 }
 
-const TASKS: [(Task, &str); 8] = [
+const TASKS: [(Task, &str); 9] = [
     (Task::Worker, "Register this worker"),
     (Task::Project, "Check a project or set its App key"),
     (Task::Coordinator, "Create or reuse a private coordinator"),
@@ -32,6 +35,7 @@ const TASKS: [(Task, &str); 8] = [
     (Task::Source, "Configure the source environment"),
     (Task::Workflow, "Connect a release workflow and rehearse"),
     (Task::Archive, "Archive retention"),
+    (Task::Updates, "Worker script updates"),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,6 +90,7 @@ impl Action {
 }
 
 pub(super) struct State {
+    pub(super) updates: updates::State,
     task: Task,
     project: String,
     coordinator: String,
@@ -113,6 +118,7 @@ impl State {
 
     pub(super) fn from_checkout(checkout: &str) -> Self {
         Self {
+            updates: updates::State::default(),
             task: Task::Worker,
             project: String::new(),
             coordinator: configured_coordinator(checkout).unwrap_or_default(),
@@ -132,7 +138,7 @@ impl State {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.busy
+        self.busy || self.updates.mutating()
     }
 
     fn value(&mut self, field: Field) -> &mut String {
@@ -195,7 +201,7 @@ impl State {
 
     fn request(&mut self, op: Action) -> Value {
         let mut p = json!({
-            "action":op.code(), "coordinator":self.coordinator.trim(), "project":self.project.trim(),
+              "action":op.code(), "appVersion":env!("CARGO_PKG_VERSION"), "coordinator":self.coordinator.trim(), "project":self.project.trim(),
             "checkout":self.checkout.trim(), "certificatePath":self.certificate.trim(),
             "appFiles":self.files(), "installerFile":self.installer.trim(), "sourceTokenSecret":self.reader_name.trim()
         });
@@ -285,6 +291,7 @@ fn configured_coordinator(checkout: &str) -> Option<String> {
 
 #[derive(Clone)]
 pub(super) enum Message {
+    Updates(updates::Message),
     Project(String),
     CoordinatorSetup,
     Task(usize),
@@ -303,6 +310,10 @@ pub(super) enum Message {
 
 pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Console>) {
     match msg {
+        Message::Updates(msg) => {
+            updates::update(s, msg, cx);
+            return;
+        }
         Message::Done(action, result) => {
             if result.is_ok() && action == Action::Coordinator && !s.demo {
                 s.draft.worker_checkout = s.onboarding.checkout.trim().to_owned();
@@ -324,7 +335,7 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
         }
         _ => {}
     }
-    if s.onboarding.busy || s.review.is_some() {
+    if s.onboarding.busy() || s.review.is_some() {
         return;
     }
     let form = &mut s.onboarding;
@@ -426,7 +437,7 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
             form.pending = None;
             return;
         }
-        Message::Done(_, _) | Message::Picked(_, _) => return,
+        Message::Updates(_) | Message::Done(_, _) | Message::Picked(_, _) => return,
     };
     form.busy = true;
     s.timer = None;

@@ -107,9 +107,21 @@ gh repo clone $coordinator $checkout
 & (Join-Path $checkout 'SigningWorker.ps1') -Mode Install
 ```
 
-On a workstation where the checkout already exists, run `git -C $checkout pull --ff-only`. Setup reuses a matching runner registration. You can check it in the **private coordinator's Settings → Actions → Runners**. If opening GitHub's manual registration page, select **Windows** and **x64**. SignBouncer expects an interactive desktop that can display the Windows smart-card prompt. Private coordinator workflows run as that Windows user and can access that user's GitHub CLI credential store. Choose a dedicated Windows login with the needed GitHub access if this account should be separate from your everyday desktop.
+On a workstation that already has the checkout, **Setup → Worker script updates** can bring it up to date. From PowerShell you can also run `git -C $checkout pull --ff-only`. Setup reuses a matching runner registration. You can check it in the **private coordinator's Settings → Actions → Runners**. If opening GitHub's manual registration page, select **Windows** and **x64**. SignBouncer expects an interactive desktop that can display the Windows smart-card prompt. Private coordinator workflows run as that Windows user and can access that user's GitHub CLI credential store. Choose a dedicated Windows login with the needed GitHub access if this account should be separate from your everyday desktop.
 
 ![GitHub runner registration operating system and architecture selectors](screenshots/github-runner.png)
+
+## Update the app and worker scripts
+
+**Install a desktop update.** The bottom-left corner shows the version running on this PC. At startup and every 24 hours while running, the app checks the latest stable public release. The title bar reports the result. To check immediately, open **Setup**, select **Register this worker** and choose **Check for app updates**. When the sidebar offers **Open v… release**, follow it, download the signed installer and install it on the signing PC. For a portable installation, extract the new ZIP into a fresh folder and launch its executable. [Signed releases](https://github.com/jlpetz/SignBouncer/releases)
+
+**Apply a team update on a signing PC.** The normal connection check compares the local private checkout with private `main`. When Waiting shows an update, choose **Review worker updates**. You can also choose **Worker script updates** from the Setup task list. **Review changes** opens the GitHub comparison between **This PC** and **Private main**. After reviewing the changes, choose **Update worker scripts**. The update fast-forwards the clean checkout on its local `main` branch to the commit you reviewed. Resolve pending edits or unfinished Git operations first. If the commits change while you are reviewing them, refresh and review the new comparison. Each signing PC has its own checkout.
+
+![Worker script updates shows this PC and private main, the GitHub comparison, the local update and the public template check](screenshots/worker-updates.png)
+
+**Bring public template changes into your private coordinator.** The app checks the bundled template the first time it sees a connected checkout and whenever the checked revisions change. To repeat the check, choose **Check template**. A desktop-only release may bundle the previous compatible template, so installing the GUI can leave the worker scripts current. If eligible stock files have updates, bring this PC up to private `main` and choose **Propose template update**, then **Open private pull request**. A maintainer with write access creates the draft PR. Review its file changes in the private repository, follow the team's approval rules and merge when ready. Then each signing PC can use **Update worker scripts**.
+
+The proposal covers recognized stock worker scripts, the signing workflow and eligible compatibility metadata. It lists customized files for manual review. Project allowlists, certificate pins, secrets and workstation settings stay under team control. If either checked revision declares a newer required app or an unsupported worker protocol, Waiting explains why signing is paused. Follow the release link to install a compatible app, or ask the coordinator maintainer to review the declaration. [Coordinator maintenance details](../template/signer/README.md#maintain-the-private-coordinator)
 
 ## Rehearse and release
 
@@ -162,4 +174,4 @@ One SignTool process handles the files in a batch. After GitHub packages the ins
 
 ## Screenshot credits
 
-The GitHub settings and workflow screenshots above are unmodified images from GitHub Docs, © GitHub and its contributors, used under CC BY 4.0. SignBouncer screenshots in the README show the app's local demo. [Original images](https://github.com/github/docs/tree/9fb65586695730468eb620cc391d312f00094793/assets/images/help/actions) · [License](https://creativecommons.org/licenses/by/4.0/)
+The SignBouncer desktop screenshots here and in the README use the local demo, including its illustrative v0.2.2 update. The GitHub settings and workflow screenshots are unmodified images from GitHub Docs, © GitHub and its contributors, used under CC BY 4.0. [Original images](https://github.com/github/docs/tree/9fb65586695730468eb620cc391d312f00094793/assets/images/help/actions) · [License](https://creativecommons.org/licenses/by/4.0/)

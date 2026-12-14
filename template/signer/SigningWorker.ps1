@@ -6,12 +6,22 @@ param(
     [ValidateSet('approved','rejected')][string]$Decision,
     [scriptblock]$EventSink,
     [scriptblock]$ProgressSink,
+    [string]$ClientVersion,
     [switch]$RequirePending,
     [string]$SelectedRepository,
     [long]$SelectedRun,
     [int]$SelectedAttempt
 )
 $ErrorActionPreference = 'Stop'
+# Earlier desktop adapters identify a GUI review through EventSink but cannot send a client version.
+if ($Mode -ceq 'Review' -and $EventSink) {
+    $marker = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'signbouncer-worker.json') -Raw | ConvertFrom-Json
+    $minimum = [version]$marker.minimumAppVersion
+    if ([version]$marker.templateVersion -gt $minimum) { $minimum = [version]$marker.templateVersion }
+    if ($marker.schema -ne 1 -or $marker.workerProtocol -ne 1 -or $ClientVersion -notmatch '\A\d+\.\d+\.\d+\z' -or [version]$ClientVersion -lt $minimum) {
+        throw "Update SignBouncer to a compatible release (v$minimum or later) before approving this request."
+    }
+}
 . (Join-Path $PSScriptRoot 'SigningTools.ps1')
 . (Join-Path $PSScriptRoot 'SigningHost.ps1')
 Assert-SigningPlatform

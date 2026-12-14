@@ -189,6 +189,15 @@ pub enum Event {
         account: Option<String>,
         worker: Option<String>,
         message: String,
+        coordinator: Option<String>,
+        #[serde(rename = "checkoutHead")]
+        checkout_head: Option<String>,
+        #[serde(rename = "coordinatorHead")]
+        coordinator_head: Option<String>,
+        #[serde(rename = "compatibilityError")]
+        compatibility_error: Option<String>,
+        #[serde(rename = "requiredAppVersion")]
+        required_app_version: Option<String>,
     },
     Item(Box<Release>),
     Progress(Box<crate::progress::Update>),
@@ -226,7 +235,7 @@ pub fn stamp(at: DateTime<Utc>) -> String {
 }
 
 pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
-    let releases: Vec<Release> = [
+    let mut releases: Vec<Release> = [
         (
             "northstar-labs/orbit",
             "Orbit Desktop 2.4.0",
@@ -273,6 +282,21 @@ pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
         ..Default::default()
     })
     .collect();
+    releases.push(Release {
+        repository: "northstar-labs/relay".into(),
+        run_id: 7764,
+        attempt: 1,
+        title: "Relay CLI 1.8.1".into(),
+        waiting_since: Some(now - Duration::days(1)),
+        submitted_at: Some(now - Duration::days(1) - Duration::minutes(4)),
+        url: "https://github.com/northstar-labs/relay/actions/runs/7764".into(),
+        changes_url: Some("https://github.com/northstar-labs/relay/compare/v1.8.0...v1.8.1".into()),
+        files: vec!["relay-cli.exe".into()],
+        failed_step: Some("Authorize the private signing request".into()),
+        kind: "SetupFailure".into(),
+        can_dismiss: true,
+        ..Default::default()
+    });
     let signed = Identity("northstar-labs/relay".into(), 7798, 1);
     let events = [
         (34, None, "Connected to GitHub as release-operator."),

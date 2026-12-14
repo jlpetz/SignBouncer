@@ -10,7 +10,7 @@ Keep this repository private, set its default branch to `main`, and limit write 
    .\tools\Initialize-Signer.ps1 -Destination ..\private-signer -Coordinator "example-owner/private-signer" -SourceRepository "example-owner/example-app" -AppFiles "example-app.exe" -InstallerFile "setup.exe" -CertificatePath .\public.cer
    ```
 
-   You can pass `-CertificateSha256` with the 64-digit SHA-256 fingerprint of the public RSA code-signing leaf instead of `-CertificatePath`. Review the generated settings, commit them and push to private `main`. Your repository should now contain this README, the PowerShell worker, three JSON files and `.github/workflows/sign.yml` at its root.
+   You can pass `-CertificateSha256` with the 64-digit SHA-256 fingerprint of the public RSA code-signing leaf instead of `-CertificatePath`. Review the generated settings, commit them and push to private `main`. Your repository contains the PowerShell worker, its signing policy and project settings, the `signbouncer-worker.json` compatibility declaration and `.github/workflows/sign.yml`.
 
 2. On GitHub, create a GitHub App with repository **Actions — Read and write** and **Contents — Read-only**. Leave webhooks disabled. Install the App only on the private coordinator. The source release job uses its short-lived installation token to dispatch a signing request, follow it and download the result. Each source owner should use an App dedicated to their trust relationship with the coordinator. The private signer owner authorizes its installation. [GitHub App settings](https://github.com/settings/apps)
 
@@ -55,7 +55,17 @@ In SignBouncer, open **Setup**, select the **private** local checkout and enter 
 
 The `storageDirectory` setting is the per-user folder name below `%LOCALAPPDATA%`. It contains the runner registration. Choose a distinct folder for each coordinator. Use the configured runner label in both `signing-host.json` and `.github/workflows/sign.yml`. Run one attended listener for a selected release at a time. SignBouncer launches it on demand after you select **Sign**. Open the app in the Windows account that owns the registration and token's certificate. A CLI session can also select requests with `.\SigningWorker.ps1`. Keep the worker's checkout, registration and desktop account under the operator's control.
 
-For a replacement PC, repeat the worker steps, select its new name or deregister the former PC before reusing a name, and insert the YubiKey. Runner credentials stay on the PC that registered them. To refresh the scripts from the private checkout, use `git pull --ff-only` before starting the app.
+For a replacement PC, repeat the worker steps, select its new name or deregister the former PC before reusing a name, and insert the YubiKey. Runner credentials stay on the PC that registered them.
+
+## Maintain the private coordinator
+
+**On a signing PC**, open **Setup → Worker script updates** or choose **Review worker updates** on Waiting. **Review changes** shows the difference between this checkout and private `main`. **Update worker scripts** fast-forwards the clean checkout on `main` to the reviewed commit. For a CLI-only worker, run `git pull --ff-only` from the checkout between signing sessions.
+
+**As a coordinator maintainer**, install the latest signed SignBouncer release and open **Worker script updates**. **Check template** compares the installed app's bundled public template with the tracked worker files on this checkout. A GUI-only release can carry the previous compatible template. Once local and private `main` match, choose **Propose template update** for eligible changes, then **Open private pull request**. Review the draft PR in the private repository. After merging, update each signing PC's checkout.
+
+Template proposals use a managed list of worker scripts and the signing workflow. The comparison recognizes files from known stock versions and eligible newly introduced files. It flags local customizations and intentional deletions for manual review. The team owns its repository settings, policy JSON, allowlisted projects, certificate fingerprints and secrets. Review workflow changes with the same care as code that runs on your signing host.
+
+`signbouncer-worker.json` declares the template version, minimum compatible app and worker protocol. A desktop at least as new as the declared template and minimum app can use the worker when it supports that protocol. Older coordinators created without a declaration can still connect. After adapting worker scripts by hand, review your declaration alongside the code. The app checks both the local revision and private `main` before signing. [SignBouncer setup and update guide](https://github.com/jlpetz/SignBouncer/blob/main/docs/setup.md#update-the-app-and-worker-scripts)
 
 ## Review and sign
 

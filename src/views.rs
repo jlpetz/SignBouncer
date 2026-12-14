@@ -112,26 +112,52 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
             .foreground(WHITE)
             .vertical_alignment(VerticalAlignment::Center),
     ));
-    let platform = StackPanel::new().spacing(4.).children((
-        txt("WORKER", 11.)
-            .foreground(MINT)
-            .font_weight(FontWeight::BOLD),
-        bold(worker, 14.).foreground(WHITE),
-        txt(
-            if s.demo {
-                "Demo session"
-            } else if s.connected {
-                "GitHub connected"
-            } else {
-                "GitHub disconnected"
-            },
-            12.,
-        )
-        .foreground(MUTED),
-        txt(concat!("SignBouncer v", env!("CARGO_PKG_VERSION")), 12.)
-            .foreground(MUTED)
-            .is_text_selection_enabled(true),
-    ));
+    let mut footer = Vec::<View>::new();
+    if let app_update::Status::Available(version) = &s.app_update
+        && (s.compatibility_error.is_none()
+            || s.required_app_version
+                .as_deref()
+                .is_some_and(|minimum| app_update::meets_minimum(version, minimum)))
+    {
+        footer.push(
+            button(format!("Open v{version} release"), Msg::OpenAppRelease, cx)
+                .automation_id("open-app-release")
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .into(),
+        );
+    } else if s.compatibility_error.is_some() {
+        footer.push(
+            button("View app releases", Msg::OpenCompatibleReleases, cx)
+                .automation_id("open-compatible-releases")
+                .into(),
+        );
+    }
+    footer.push(
+        StackPanel::new()
+            .spacing(4.)
+            .children((
+                txt("WORKER", 11.)
+                    .foreground(MINT)
+                    .font_weight(FontWeight::BOLD),
+                bold(worker, 14.).foreground(WHITE),
+                txt(
+                    if s.demo {
+                        "Demo session"
+                    } else if s.connected {
+                        "GitHub connected"
+                    } else {
+                        "GitHub disconnected"
+                    },
+                    12.,
+                )
+                .foreground(MUTED),
+                txt(concat!("SignBouncer v", env!("CARGO_PKG_VERSION")), 12.)
+                    .foreground(MUTED)
+                    .is_text_selection_enabled(true),
+            ))
+            .into(),
+    );
+    let platform = StackPanel::new().spacing(12.).children(footer);
     Border::new()
         .background(NAVY)
         .padding(Thickness::xy(16., 24.))
@@ -152,7 +178,9 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
     let checkbox = CheckBox::new()
         .is_checked(s.selected.contains(&id))
         .automation_name(format!("Select {} · {}", r.title, r.repository))
-        .is_enabled(!r.retryable() && s.active.is_none() && s.review.is_none())
+        .is_enabled(
+            s.signing_enabled() && !r.retryable() && s.active.is_none() && s.review.is_none(),
+        )
         .on_is_checked_changed(
             cx.callback(move |v: Option<bool>| Msg::Choose(choose.clone(), v.unwrap_or(false))),
         );
@@ -187,7 +215,6 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
     if let Some(at) = r.submitted_at {
         times.push(muted(format!("Submitted {} ago", model::age(Some(at), now))).into());
     }
-    times.push(links.into());
     let heading = running.map_or_else(
         || r.title.clone(),
         |p| format!("{} · {}", r.title, p.heading(r)),
@@ -261,6 +288,7 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
     } else {
         details.push(txt(r.files.join("   ·   "), 13.).into());
     }
+    let mut actions: Vec<View> = Vec::new();
     if r.retryable() {
         details.push(
             txt(
@@ -272,7 +300,6 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
             )
             .into(),
         );
-        let mut actions: Vec<View> = Vec::new();
         if r.failed_step.is_some() {
             actions.push(
                 button(
@@ -285,25 +312,37 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
         }
         actions.push(
             button("Retry failed job", Msg::Retry(id.clone()), cx)
-                .is_enabled(s.connected && idle)
+                .is_enabled(s.signing_enabled() && idle)
                 .into(),
         );
         actions.push(
             button("Dismiss from Waiting", Msg::Dismiss(id), cx)
-                .is_enabled(s.connected && idle && r.can_dismiss)
+                .is_enabled(s.signing_enabled() && idle && r.can_dismiss)
                 .into(),
         );
         if !r.can_dismiss {
             details.push(muted("Shared dismissal needs the updated coordinator and private repository write access.").into());
         }
-        details.push(
-            StackPanel::new()
-                .spacing(4.)
-                .children(actions)
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .into(),
-        );
     }
+    // Keep the two source links together when the full-width action row wraps.
+    actions.push(links.horizontal_alignment(HorizontalAlignment::Left).into());
+    let action_row = VariableSizedWrapGrid::new()
+        .orientation(Orientation::Horizontal)
+        .item_width(164.)
+        .grid_row(1)
+        .grid_column_span(3)
+        .children(
+            actions
+                .into_iter()
+                .map(|action| {
+                    Border::new()
+                        .padding(Thickness::new(0., 0., 6., 4.))
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .content(action)
+                        .into()
+                })
+                .collect::<Vec<View>>(),
+        );
     let text = StackPanel::new()
         .grid_column(1)
         .spacing(4.)
@@ -315,6 +354,7 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
             .grid_column(2)
             .children(times)
             .into(),
+        action_row.into(),
     ];
     if running.is_none() && !r.retryable() && !up_next {
         cells.push(checkbox.vertical_alignment(VerticalAlignment::Top).into());
@@ -322,6 +362,8 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
     card(
         Grid::new()
             .columns([GridLength::Auto, GridLength::STAR, GridLength::Pixel(150.)])
+            .rows([GridLength::Auto, GridLength::Auto])
+            .row_spacing(8.)
             .column_spacing(8.)
             .children(cells),
     )
@@ -385,7 +427,7 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
         format!("{} of {total} {noun}", visible.len())
     };
     let selected = s.selected.len();
-    let allowed = selected > 0 && s.connected && s.active.is_none() && !s.onboarding.busy();
+    let allowed = selected > 0 && s.signing_enabled() && s.active.is_none() && !s.onboarding.busy();
     let subhead = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .children((
@@ -466,7 +508,22 @@ fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
             .style(ButtonStyle::Accent)
             .is_enabled(edit),
     ));
-    onboarding::view(s, cx, card(fields).into())
+    let desktop = card(
+        horizontal().children((
+            button("Check for app updates", Msg::CheckAppUpdate, cx)
+                .automation_id("check-app-update")
+                .is_enabled(s.app_update != app_update::Status::Checking),
+            muted(s.app_update.title(s.demo)).vertical_alignment(VerticalAlignment::Center),
+        )),
+    );
+    onboarding::view(
+        s,
+        cx,
+        StackPanel::new()
+            .spacing(12.)
+            .children((card(fields), desktop))
+            .into(),
+    )
 }
 
 fn trace_controls(s: &Console, cx: &ViewContext<Console>) -> View {
@@ -629,11 +686,7 @@ fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
 }
 
 pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
-    cx.window_title(if s.demo {
-        "SignBouncer — Demo"
-    } else {
-        "SignBouncer"
-    });
+    cx.window_title(s.app_update.title(s.demo));
     let mut visuals = WindowVisuals::new()
         .client_size(1040., 740.)
         .constraints(WindowConstraints {
@@ -720,6 +773,39 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
     }
     if !s.notice.is_empty() {
         parts.push(card(txt(&s.notice, 14.).is_text_selection_enabled(true)).into());
+    }
+    if s.page == Page::Waiting
+        && let Some(reason) = &s.compatibility_error
+    {
+        parts.push(
+            card(StackPanel::new().spacing(5.).children((
+                bold("Signing paused for a compatibility update", 16.),
+                txt(reason, 14.).is_text_selection_enabled(true),
+            )))
+            .into(),
+        );
+    }
+    if s.page == Page::Waiting
+        && s.connected
+        && let Some(notice) = s.onboarding.updates.notice()
+    {
+        parts.push(
+            card(
+                horizontal().children((
+                    txt(notice, 14.).vertical_alignment(VerticalAlignment::Center),
+                    button(
+                        "Review worker updates",
+                        Msg::Onboarding(onboarding::Message::Updates(
+                            onboarding::updates::Message::Open,
+                        )),
+                        cx,
+                    )
+                    .style(ButtonStyle::TextLink)
+                    .is_enabled(!s.onboarding.busy() && s.review.is_none()),
+                )),
+            )
+            .into(),
+        );
     }
     parts.push(body);
     let work: View = if s.page == Page::Trace {
