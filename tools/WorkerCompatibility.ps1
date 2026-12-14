@@ -23,12 +23,12 @@ function Read-WorkerMarker([string]$Content) {
 }
 
 function Get-WorkerCompatibility($Marker, [string]$AppVersion) {
-    $stable = '\A(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})\z'
+    $stable = '\A(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\z'
     $result = @{ Compatible=$false; Reason='Invalid worker compatibility declaration. Review the coordinator file signbouncer-worker.json.'; RequiredAppVersion=$null }
     if ($AppVersion -cnotmatch $stable) { $result.Reason = 'Cannot determine the installed SignBouncer version.'; return $result }
     if ($null -ne $Marker) {
-        if ($Marker.schema -isnot [long] -and $Marker.schema -isnot [int] -or
-            $Marker.workerProtocol -isnot [long] -and $Marker.workerProtocol -isnot [int] -or
+        if (($Marker.schema -isnot [long] -and $Marker.schema -isnot [int]) -or
+            ($Marker.workerProtocol -isnot [long] -and $Marker.workerProtocol -isnot [int]) -or
             $Marker.minimumAppVersion -isnot [string] -or $Marker.minimumAppVersion -cnotmatch $stable -or
             $Marker.templateVersion -isnot [string] -or $Marker.templateVersion -cnotmatch $stable) { return $result }
         $required = [version]$Marker.minimumAppVersion

@@ -87,11 +87,17 @@ try {
     foreach ($old in '', '0.2.0') {
         $oldOptions = if ($old) { @{ClientVersion=$old} } else { @{} }
         Expect-Error { & "$gate/SigningWorker.ps1" -Mode Review -EventSink {} @oldOptions } 'Update SignBouncer'
+        Expect-Error { & "$gate/SigningWorker.ps1" -Mode review -EventSink {} @oldOptions } 'Update SignBouncer'
     }
     foreach ($accepted in $packageVersion,$nextPatch) {
         Expect-Error { & "$gate/SigningWorker.ps1" -Mode Review -EventSink {} -ClientVersion $accepted } 'Fixture reached worker startup'
     }
     Expect-Error { & "$gate/SigningWorker.ps1" -Mode Review } 'Fixture reached worker startup'
+    foreach ($badMarker in '{"schema":1,"workerProtocol":1}', '{"schema":"1","workerProtocol":1,"minimumAppVersion":"0.1.0","templateVersion":"0.1.0"}') {
+        [IO.File]::WriteAllText("$gate/signbouncer-worker.json", $badMarker)
+        Assert (!(Get-WorkerCompatibility (Read-WorkerMarker $badMarker) $packageVersion).Compatible) 'The GUI accepted an invalid declaration.'
+        Expect-Error { & "$gate/SigningWorker.ps1" -Mode Review -EventSink {} -ClientVersion $packageVersion } 'Unsupported worker compatibility declaration'
+    }
 
     $historyPath = "$bundle/tools/worker-template-history.json"
     $history = Get-Content -LiteralPath $historyPath -Raw | ConvertFrom-Json -AsHashtable

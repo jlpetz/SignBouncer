@@ -14,11 +14,18 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 # Earlier desktop adapters identify a GUI review through EventSink but cannot send a client version.
-if ($Mode -ceq 'Review' -and $EventSink) {
-    $marker = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'signbouncer-worker.json') -Raw | ConvertFrom-Json
+if ($Mode -eq 'Review' -and $EventSink) {
+    $marker = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'signbouncer-worker.json') -Raw | ConvertFrom-Json -AsHashtable
+    $versionPattern = '\A(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\z'
+    if ($marker -isnot [Collections.IDictionary] -or ($marker.schema -isnot [int] -and $marker.schema -isnot [long]) -or
+        ($marker.workerProtocol -isnot [int] -and $marker.workerProtocol -isnot [long]) -or $marker.schema -ne 1 -or $marker.workerProtocol -ne 1 -or
+        $marker.minimumAppVersion -isnot [string] -or $marker.minimumAppVersion -cnotmatch $versionPattern -or
+        $marker.templateVersion -isnot [string] -or $marker.templateVersion -cnotmatch $versionPattern) {
+        throw 'Unsupported worker compatibility declaration. Review signbouncer-worker.json before approving this request.'
+    }
     $minimum = [version]$marker.minimumAppVersion
     if ([version]$marker.templateVersion -gt $minimum) { $minimum = [version]$marker.templateVersion }
-    if ($marker.schema -ne 1 -or $marker.workerProtocol -ne 1 -or $ClientVersion -notmatch '\A\d+\.\d+\.\d+\z' -or [version]$ClientVersion -lt $minimum) {
+    if ($ClientVersion -cnotmatch $versionPattern -or [version]$ClientVersion -lt $minimum) {
         throw "Update SignBouncer to a compatible release (v$minimum or later) before approving this request."
     }
 }
