@@ -17,6 +17,8 @@ winget install --id Microsoft.VCRedist.2015+.x64 --exact --source winget
 
 Download the signed installer or portable ZIP from the latest release. Each release includes SHA-256 checksums. The **Build and test** workflow also publishes unsigned previews for testing. [Latest signed release](../../releases/latest) · [Windows preview builds](../../actions/workflows/ci.yml)
 
+SignBouncer stores history on your PC and sends signing decisions to GitHub. You can review what it records and how to delete it in the [privacy statement](docs/privacy.md).
+
 To explore the real interface with sample data, open PowerShell in the extracted directory.
 
 ```powershell
