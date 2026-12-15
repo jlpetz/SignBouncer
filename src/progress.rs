@@ -52,6 +52,7 @@ pub struct Update {
     pub approved_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub conclusion: Option<String>,
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +121,7 @@ pub struct State {
     pub approved: Option<DateTime<Utc>>,
     pub finished: Option<DateTime<Utc>>,
     pub last_trace: Option<String>,
+    pub diagnostic: Option<String>,
     last_event: Option<DateTime<Utc>>,
     pub outcome: Option<String>,
 }
@@ -169,6 +171,7 @@ impl State {
             approved: None,
             finished: None,
             last_trace: None,
+            diagnostic: None,
             last_event: None,
             outcome: None,
         }
@@ -222,7 +225,20 @@ impl State {
         {
             return false;
         }
-        let changed = self.cursor != index || self.phase != update.phase;
+        if update.phase == Phase::Stopping && update.batch != self.batch {
+            return false;
+        }
+        let mut changed = self.cursor != index || self.phase != update.phase;
+        if update.phase == Phase::Stopping
+            && self.diagnostic.is_none()
+            && let Some(detail) = &update.diagnostic
+            && !detail.trim().is_empty()
+            && detail.len() <= 1024
+            && !detail.chars().any(char::is_control)
+        {
+            self.diagnostic = Some(detail.clone());
+            changed = true;
+        }
         self.cursor = index;
         self.phase = update.phase;
         self.last_event = Some(update.at);
@@ -318,6 +334,7 @@ impl State {
             approved_at: self.approved.or(Some(now)),
             finished_at: (phase == Phase::Complete).then_some(now),
             conclusion: (phase == Phase::Complete).then(|| "success".into()),
+            diagnostic: None,
         }
     }
 }
@@ -392,6 +409,39 @@ mod tests {
         let state = State::new(&r, Utc::now());
         assert_eq!(state.round(&r), Some((2, 2)));
         assert!(state.next("host").unwrap().starts_with("11/20"));
+    }
+
+    #[test]
+    fn stopping_detail_belongs_to_one_attempt_and_round_and_survives_completion() {
+        let r = release();
+        let mut state = State::new(&r, Utc::now());
+        let mut e = state.demo_next(&r);
+        e.phase = Phase::Sign;
+        assert!(state.apply(&r, &e));
+        e.phase = Phase::Stopping;
+        e.diagnostic = Some("Windows reported 0x80100004.".into());
+        e.attempt -= 1;
+        assert!(!state.apply(&r, &e));
+        e.attempt = r.attempt;
+        e.batch = "setup".into();
+        assert!(!state.apply(&r, &e));
+        assert!(state.diagnostic.is_none());
+        e.batch = "app".into();
+        e.diagnostic = None;
+        assert!(state.apply(&r, &e));
+        assert!(state.diagnostic.is_none());
+        e.diagnostic = Some("Windows reported 0x80100004.".into());
+        assert!(state.apply(&r, &e));
+        assert!(!state.apply(&r, &e));
+        e.phase = Phase::Complete;
+        e.finished_at = Some(e.at);
+        e.conclusion = Some("failure".into());
+        e.diagnostic = None;
+        assert!(state.apply(&r, &e));
+        assert_eq!(
+            state.diagnostic.as_deref(),
+            Some("Windows reported 0x80100004.")
+        );
     }
 
     #[test]

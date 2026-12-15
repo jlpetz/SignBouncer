@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 Assert-OperatorSelection
 Assert-SigningPlatform
 Assert-SigningSession
+Assert-RdpYubicoMinidriver
 $policy = Get-SigningPolicy
 $cert = Get-WorkerCertificate $policy.Sha256
 $signTool = Find-WindowsSignTool
@@ -41,6 +42,7 @@ if ($env:REQUEST_DEADLINE) {
 if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $deadline) { throw 'The signing request has expired.' }
 $info = [Diagnostics.ProcessStartInfo]::new($signTool)
 $info.UseShellExecute = $false
+$info.RedirectStandardOutput = $info.RedirectStandardError = $true
 foreach ($argument in (@('sign', '/s', 'My', '/sha1', $cert.Thumbprint, '/fd', 'SHA256', '/ds') + $paths)) {
     $info.ArgumentList.Add($argument)
 }
@@ -49,11 +51,7 @@ $expires = $cert.NotAfter.ToUniversalTime()
 $process = Start-ConfirmedSigningProcess $info $cert $policy $deadline $receipts $Batch
 try {
     Write-Host "SignTool PID $($process.Id)"
-    while (-not $process.WaitForExit(250)) {
-        $now = [DateTimeOffset]::UtcNow
-        if ($now.ToUnixTimeSeconds() -ge $deadline -or $now.UtcDateTime -ge $expires) { throw 'The signing window or certificate expired. Discard this batch.' }
-    }
-    if ($process.ExitCode -ne 0) { throw "Signing failed (SignTool exit $($process.ExitCode)). No automatic retry." }
+    Wait-ConfirmedSigningProcess $process $Batch $deadline $expires
 } finally {
     if (-not $process.HasExited) { $process.Kill($true); $process.WaitForExit() }
     $process.Dispose()

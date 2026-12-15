@@ -250,6 +250,9 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
                         .into(),
                 );
             }
+            if let Some(detail) = &p.diagnostic {
+                details.push(txt(detail, 14.).is_text_selection_enabled(true).into());
+            }
         } else {
             details.push(
                 txt(
@@ -301,6 +304,11 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
             )
             .into(),
         );
+        if let Some((failed, detail)) = &s.last_signing_failure
+            && *failed == id
+        {
+            details.push(txt(detail, 14.).is_text_selection_enabled(true).into());
+        }
         if r.failed_step.is_some() {
             actions.push(
                 button(

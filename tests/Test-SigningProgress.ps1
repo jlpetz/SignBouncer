@@ -3,12 +3,14 @@
 param([string]$SignerRoot = "$PSScriptRoot/../template/signer")
 $ErrorActionPreference = 'Stop'
 . (Join-Path $SignerRoot 'WaitingConsole.ps1')
+. (Join-Path $SignerRoot 'SigningConfirmation.ps1')
 
 function Assert-Progress($Condition, [string]$Message) { if (!$Condition) { throw $Message } }
 $events = [Collections.Generic.List[hashtable]]::new()
 $frames = [Collections.Generic.Queue[hashtable]]::new()
 $ProgressSink = { param($record) $events.Add($record) }
-$EventSink = { }
+$traceLines = [Collections.Generic.List[string]]::new()
+$EventSink = { param($message, $at) $traceLines.Add($message) }
 function Start-Sleep { if (!$frames.Count) { throw 'Worker kept polling after the final fixture.' } }
 function Restart-SigningQueueItem {}
 function Submit-SigningGate {}
@@ -56,5 +58,100 @@ try {
         Invoke-SigningSelection $selected approved $startRunner
         Assert-Progress (([bool]$events[-1].approvedAt) -eq $firstGate) 'Installer resume claimed an unobserved app approval.'
     }
+
+    # GitHub may report stopping before the local HRESULT arrives. Send the new detail to the same round once.
+    $events.Clear(); $traceLines.Clear()
+    $channel = New-SigningProgressChannel
+    try {
+        $env:SIGNBOUNCER_PROGRESS_CHANNEL = $channel.Name
+        $state = @{ lastRank=-1; channel=$channel }
+        Send-SigningProgress $state $selected stopping
+        Set-LocalSigningProgress $selected.Batch stopping -DiagnosticCode 0x80100004u
+        Read-LocalSigningProgress $state $selected
+        Read-LocalSigningProgress $state $selected
+        Assert-Progress (($events.phase -join ',') -ceq 'stopping,stopping' -and !$events[0].diagnostic -and $events[1].diagnostic -match '0x80100004' -and $traceLines.Count -eq 1) 'Initial stopping update masked a later diagnostic.'
+    } finally { $channel.View.Dispose(); $channel.Map.Dispose() }
+
+    # An old desktop creates a 64-byte map. It can still see a newer hardware job stop at its original offset.
+    $name = 'SignBouncer-Progress-' + [guid]::NewGuid().ToString('N')
+    $legacyMap = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew($name, 64)
+    $legacyView = $legacyMap.CreateViewAccessor(0, 64)
+    try {
+        $env:SIGNBOUNCER_PROGRESS_CHANNEL = $name
+        Set-LocalSigningProgress setup stopping -DiagnosticCode 0x80100004u
+        Assert-Progress ($legacyView.ReadInt64(56) -gt 0 -and !$legacyView.ReadInt64(24)) 'A newer hardware job missed the legacy stopping slot.'
+    } finally { $legacyView.Dispose(); $legacyMap.Dispose() }
+
+    # A runner exits just before the next local poll. The exit reason and final diagnostic must both survive.
+    $events.Clear(); $traceLines.Clear()
+    $frames.Enqueue(@{run_attempt=1; status='waiting'; Gate='setup'})
+    $failure = $null
+    try {
+        Invoke-SigningSelection $selected approved {
+            param($s)
+            $env:SIGNBOUNCER_PROGRESS_CHANNEL = $s.ProgressChannelName
+            Set-LocalSigningProgress $s.Batch sign
+            Set-LocalSigningProgress $s.Batch stopping -DiagnosticCode 0x80100004u
+            $exited = [pscustomobject]@{ HasExited=$true }
+            $exited | Add-Member ScriptMethod Dispose { }
+            return $exited
+        }
+    } catch { $failure = $_.Exception.Message }
+    Assert-Progress ($failure -like '*runner could not start*' -and $events[-1].diagnostic -match '0x80100004' -and $traceLines[-1] -ceq $events[-1].diagnostic) 'Lost the diagnostic or the original listener error during cleanup.'
+
+    # A harmless child emits the native error format seen in SignTool. The IPC & JSON must never carry private output.
+    $fixtures = @(
+        @{ Native='Error information: "Error: Digest sign." (-2146435068/0x80100004)'; Expected='invalid smart-card parameter'; Batch='app' }
+        @{ Native='Error information: "Error: Digest sign." (-2146434965/0x8010006B)'; Expected='incorrect smart-card PIN'; Batch='setup'; Stderr=$true }
+        @{ Native='Fehlerinformationen: "Fixture." (-2146434964/0x8010006C)'; Expected='PIN is blocked'; Batch='app' }
+        @{ Native='unrelated filename 0x8010006B.exe'; Expected='private coordinator'; Batch='setup' }
+        @{ Native='Error information: "Error: Digest sign." (-2146435068/0x80100004)'; Success=$true; Batch='app' }
+    )
+    foreach ($fixture in $fixtures) {
+        $channel = New-SigningProgressChannel
+        try {
+            $env:SIGNBOUNCER_PROGRESS_CHANNEL = $channel.Name
+            $batch = $fixture.Batch
+            $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+            $start.UseShellExecute = $false
+            $start.RedirectStandardError = $start.RedirectStandardOutput = $true
+            $start.Environment['FIXTURE_STDERR'] = if ($fixture.Stderr) { '1' } else { '0' }
+            $start.Environment['FIXTURE_OUTPUT'] = $fixture.Native
+            $start.Environment['FIXTURE_EXIT'] = if ($fixture.Success) { '0' } else { '1' }
+            $script = '[Console]::Out.WriteLine("private-fixture-data"); [Console]::Error.WriteLine("private-fixture-data");' +
+                'if ($env:FIXTURE_STDERR -eq "1") { [Console]::Error.WriteLine($env:FIXTURE_OUTPUT) } else { [Console]::Out.WriteLine($env:FIXTURE_OUTPUT) }; exit $env:FIXTURE_EXIT'
+            foreach ($arg in '-NoProfile','-NonInteractive','-Command',$script) { $start.ArgumentList.Add($arg) }
+            $process = [Diagnostics.Process]::Start($start)
+            $failure = $null
+            try {
+                Set-LocalSigningProgress $batch sign
+                $limit = [DateTimeOffset]::UtcNow.AddSeconds(15)
+                Wait-ConfirmedSigningProcess $process $batch $limit.ToUnixTimeSeconds() $limit.UtcDateTime
+            } catch { $failure = $_.Exception.Message }
+            finally {
+                if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
+                $process.Dispose()
+            }
+            $events.Clear(); $traceLines.Clear()
+            $state = @{ lastRank=-1; channel=$channel }
+            $selected.Batch = if ($batch -ceq 'app') { 'setup' } else { 'app' }
+            Read-LocalSigningProgress $state $selected
+            Assert-Progress (!$events.Count -and !$traceLines.Count) 'A diagnostic crossed between batches.'
+            $selected.Batch = $batch
+            Read-LocalSigningProgress $state $selected
+            Read-LocalSigningProgress $state $selected
+            if ($fixture.Success) {
+                Assert-Progress (!$failure -and ($events.phase -join ',') -ceq 'sign' -and !$traceLines.Count) 'Success was misreported as a smart-card failure.'
+                continue
+            }
+            Assert-Progress ($failure -like '*No automatic retry*' -and ($events.phase -join ',') -ceq 'sign,stopping') 'Unexpected failure handling.'
+            $detail = $events[-1].diagnostic
+            Assert-Progress ($detail -match $fixture.Expected -and $traceLines.Count -eq 1 -and $traceLines[0] -ceq $detail) 'Missing diagnostic in progress or trace.'
+            if ($fixture.Expected -ceq 'invalid smart-card parameter') {
+                Assert-Progress ($detail -match '0x80100004' -and $detail -match 'RDP' -and $detail -notmatch 'incorrect.*PIN') 'Diagnosed the wrong cause for an invalid parameter.'
+            }
+            Assert-Progress (($events | ConvertTo-Json) -notmatch 'private-fixture|Error information|\.exe' -and $failure -notmatch 'private-fixture|Error information') 'Raw native output escaped the private job.'
+        } finally { $channel.View.Dispose(); $channel.Map.Dispose() }
+    }
 } finally { $env:SIGNBOUNCER_PROGRESS_CHANNEL=$oldChannel }
-Write-Host 'Numbered-stage events, local readiness, attempt-bound approval and terminal publication passed.'
+Write-Host 'Numbered stages, local readiness, attempt identity, terminal results and sanitized SignTool diagnostics passed.'

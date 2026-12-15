@@ -50,3 +50,29 @@ function Start-ConfirmedSigningProcess([Diagnostics.ProcessStartInfo]$StartInfo,
     Set-LocalSigningProgress $Batch sign
     return $process
 }
+
+function Wait-ConfirmedSigningProcess([Diagnostics.Process]$Process, [string]$Batch, [long]$Deadline, [DateTime]$Expires) {
+    # Drain both streams concurrently. SignTool can report the HRESULT on stdout and the final error on stderr.
+    $stdout = $Process.StandardOutput.ReadToEndAsync()
+    $stderr = $Process.StandardError.ReadToEndAsync()
+    while (-not $Process.WaitForExit(250)) {
+        $now = [DateTimeOffset]::UtcNow
+        if ($now.ToUnixTimeSeconds() -ge $Deadline -or $now.UtcDateTime -ge $Expires) { throw 'The signing window or certificate expired. Discard this batch.' }
+    }
+    $output = $stdout.GetAwaiter().GetResult()
+    $errors = $stderr.GetAwaiter().GetResult()
+    # Preserve native output only inside the private signing job. The operator channel accepts a fixed diagnostic ID.
+    if ($output) { [Console]::Out.Write($output) }
+    if ($errors) { [Console]::Error.Write($errors) }
+    if ($Process.ExitCode -eq 0) { return }
+
+    $code = 1u
+    foreach ($stream in $output, $errors) {
+        if ($stream -match '(?im)^[^"\r\n]+:[ \t]*"[^"\r\n]*"[ \t]*\(-?\d+/(0x801000(?:04|6b|6c))\)[ \t]*\r?$') {
+            $code = [Convert]::ToUInt32($Matches[1], 16)
+            break
+        }
+    }
+    Set-LocalSigningProgress $Batch stopping -DiagnosticCode $code
+    throw "Signing failed (SignTool exit $($Process.ExitCode)). $(Get-SigningDiagnosticMessage $code) No automatic retry."
+}
