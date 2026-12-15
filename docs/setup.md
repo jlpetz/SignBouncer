@@ -22,6 +22,8 @@ gh auth login --hostname github.com --git-protocol https --web
 
 Insert the token. Windows needs the YubiKey **Smart Card Minidriver** and a Microsoft-signed x64 **Windows SDK SignTool**. The setup script checks both, including installed SDKs supplied with Visual Studio. YubiKey Manager CLI and Authenticator are optional administration tools. [Yubico minidriver](https://www.yubico.com/support/download/smart-card-drivers-tools/) · [Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
 
+If the key is plugged into your local PC and SignBouncer runs on a Remote Desktop host, configure smart-card redirection and the host’s minidriver before registering the worker. [Use a YubiKey over Remote Desktop](../README.md#use-a-yubikey-over-remote-desktop)
+
 ## Set up signing in the app
 
 Open **Setup** and choose a **Setup task**. You can do administration on the computer that holds the GitHub App PEM and register the signing worker separately on the computer holding the YubiKey. Each computer uses its own signed-in GitHub CLI account.

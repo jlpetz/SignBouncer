@@ -33,6 +33,26 @@ Open **Setup**. A new signing team starts with **Create or reuse a private coord
 
 ![SignBouncer Setup showing the private checkout path and editable worker name](docs/screenshots/setup.png)
 
+### Use a YubiKey over Remote Desktop
+
+On the **client PC**, install the YubiKey Smart Card Minidriver and plug in the key. Before connecting, open **Remote Desktop Connection → Show Options → Local Resources → More…** and select **Smart cards or Windows Hello for Business**.
+
+On the **remote Windows host** where SignBouncer runs, open PowerShell as administrator and install the minidriver with Yubico’s Remote Desktop option.
+
+```powershell
+winget install Yubico.YubiKeySmartCardMinidriver --custom "INSTALL_LEGACY_NODE=1"
+```
+
+This creates the Windows device entry that loads Yubico’s driver for the forwarded key. With a default installation, Windows can show the certificate and accept the PIN through its generic driver, yet SignTool can still fail at **Digest sign** with `0x80100004`. If you already installed the package with its defaults, one way to apply the option is to run `winget uninstall Yubico.YubiKeySmartCardMinidriver` on the remote host, then run the install command above. [Yubico’s remote installation instructions](https://docs.yubico.com/software/yubikey/tools/minidriver/md_manual_install.html#md-command-line-msi-install-label)
+
+Check which driver Windows registered on the remote host.
+
+```powershell
+Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography\Calais\SmartCards\YubiKey Smart Card' -Name '80000001'
+```
+
+The expected value is `ykmd.dll`. Open SignBouncer normally in your RDP session to register the worker or retry a signing request.
+
 ## Manage signing projects
 
 Open **Projects** to see which repositories may request signatures from your coordinator. Each entry lists the exact application and installer filenames it can submit. **Add project** opens the existing setup form. For a listed project, you can check its GitHub setup, configure its signing environment or start a rehearsal with the repository already filled in.
