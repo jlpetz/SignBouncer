@@ -30,9 +30,10 @@ function Send-Record([hashtable]$Record) {
     [Console]::Out.WriteLine(($Record | ConvertTo-Json -Depth 5 -Compress))
     [Console]::Out.Flush()
 }
-function Send-Trace([string]$Message, $GitHubAt) {
+function Send-Trace([string]$Message, $GitHubAt, [switch]$Terminal) {
     $event = @{ type = 'trace'; message = $Message; at = [DateTimeOffset]::UtcNow.ToString('o') }
     if ($GitHubAt) { $event.githubAt = ([DateTimeOffset]$GitHubAt).ToUniversalTime().ToString('o') }
+    if ($Terminal) { $event.terminal = $true }
     Send-Record $event
 }
 function Read-GitHub([string]$Endpoint) {
@@ -257,6 +258,6 @@ try {
 } catch {
     if ($Mode -eq 'Status') {
         Send-Record @{ type = 'status'; connected = $false; account = $account; worker = $WorkerName; message = $_.Exception.Message }
-    } else { Send-Trace $_.Exception.Message }
+    } else { Send-Trace $_.Exception.Message -Terminal }
     exit 1
 }

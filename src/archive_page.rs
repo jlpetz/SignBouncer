@@ -884,6 +884,7 @@ mod tests {
             approved_at: Some(now),
             finished_at: None,
             conclusion: None,
+            diagnostic: None,
         };
         assert!(
             history

@@ -86,6 +86,7 @@ struct Console {
     listening: bool,
     timer: Option<ComponentTimer>,
     progress: Option<progress::State>,
+    last_signing_failure: Option<(Identity, String)>,
     progress_timer: Option<ComponentTimer>,
     releases: Vec<Release>,
     incoming: Vec<Release>,
@@ -303,7 +304,10 @@ impl Console {
 
     fn finish(&mut self, result: Result<(), String>, cx: &ComponentContext<Self>) {
         self.job = None;
-        self.progress = None;
+        let signing_diagnostic = self
+            .progress
+            .take()
+            .and_then(|progress| progress.diagnostic);
         self.progress_timer = None;
         let Some((mode, item)) = self.active.take() else {
             return;
@@ -340,13 +344,20 @@ impl Console {
         } else if let Err(err) = result {
             self.batch.clear();
             self.incoming.clear();
+            if let (Some(r), Some(detail)) = (&item, &signing_diagnostic) {
+                self.last_signing_failure = Some((r.identity(), detail.clone()));
+            }
             if matches!(mode, Mode::Status | Mode::Queue | Mode::Setup) {
                 self.connected = false;
             }
             self.status = "Needs attention".into();
             self.issue_for(
                 item.as_ref().map(Release::identity),
-                format!("{} failed. {err}", mode.name()),
+                format!(
+                    "{} failed. {}",
+                    mode.name(),
+                    signing_diagnostic.unwrap_or(err)
+                ),
             );
         } else {
             match mode {
@@ -473,6 +484,7 @@ impl Component for Console {
             listening: true,
             timer: None,
             progress: None,
+            last_signing_failure: None,
             progress_timer: None,
             releases,
             incoming: Vec::new(),
@@ -631,6 +643,7 @@ impl Component for Console {
                     return;
                 }
                 if self.config.worker_checkout != self.draft.worker_checkout {
+                    self.last_signing_failure = None;
                     self.projects.reset(&self.draft.worker_checkout);
                     self.history.reset_coordinator();
                     onboarding::updates::set_revisions(self, None, cx);
@@ -768,6 +781,7 @@ impl Component for Console {
                     message,
                     at,
                     github_at,
+                    ..
                 },
             ) => {
                 let at = at.unwrap_or_else(Utc::now);

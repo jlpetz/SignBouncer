@@ -203,12 +203,10 @@ function Invoke-SigningSelection($Item, [ValidateSet('approved', 'rejected')][st
                 # Bring up the local listener before consuming approval, including any separate-account password prompt.
                 if ($Decision -eq 'approved' -and !$runner) {
                     Write-SigningEvent 'Starting the local GitHub Actions runner for this release.'
-                    if ($ProgressSink) {
-                        try {
-                            $progressState.channel = New-SigningProgressChannel
-                            $selected | Add-Member -NotePropertyName ProgressChannelName -NotePropertyValue $progressState.channel.Name
-                        } catch { Write-SigningEvent 'Desktop signing readiness updates unavailable. Watching GitHub stages.' }
-                    }
+                    try {
+                        $progressState.channel = New-SigningProgressChannel
+                        $selected | Add-Member -NotePropertyName ProgressChannelName -NotePropertyValue $progressState.channel.Name
+                    } catch { Write-SigningEvent 'Local signing updates unavailable. Watching GitHub stages.' }
                     $runner = & $RunnerFactory $selected
                     if (!$runner -or $runner.HasExited) { throw "The signing runner could not start for $label." }
                 }
@@ -276,7 +274,14 @@ function Invoke-SigningSelection($Item, [ValidateSet('approved', 'rejected')][st
         }
     } finally {
         try { if ($runner) { Stop-SelectedSigningRunner $runner } }
-        finally { if ($progressState.channel) { $progressState.channel.View.Dispose(); $progressState.channel.Map.Dispose() } }
+        finally {
+            if ($progressState.channel) {
+                # A final native error can arrive between the last poll and an unexpected listener exit.
+                try { Read-LocalSigningProgress $progressState $selected }
+                catch { Write-Verbose 'The final local signing update was unavailable.' }
+                finally { $progressState.channel.View.Dispose(); $progressState.channel.Map.Dispose() }
+            }
+        }
     }
 }
 

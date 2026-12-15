@@ -161,6 +161,15 @@ try {
     $mixed = Test-Git @('commit-tree',(Test-Git @('write-tree')),'-p',$previous,'-m','Private workflow customization')
     $mixedStatus = Get-WorkerTemplateStatus $checkout $repo $mixed
     Assert (($liveFiles | Where-Object { $_ -cnotin $mixedStatus.customized }).Count -eq 0) 'Proposed partial live-policy integration without the private workflow credential.'
+    $oldSigner = '# fixture signer before smart-card diagnostics'
+    [IO.File]::WriteAllText((Join-Path $checkout 'Sign-Files.ps1'), $oldSigner)
+    $history['v0.2.3']['Sign-Files.ps1'] = Get-TemplateBlobId $oldSigner
+    [IO.File]::WriteAllText($historyPath, ($history | ConvertTo-Json -Depth 4))
+    $null = Test-Git @('add','Sign-Files.ps1')
+    $partial = Test-Git @('commit-tree',(Test-Git @('write-tree')),'-p',$mixed,'-m','Historical signer without an upgradable confirmation helper')
+    $partialStatus = Get-WorkerTemplateStatus $checkout $repo $partial
+    Assert ('Sign-Files.ps1' -cin $partialStatus.customized) 'Offered a Sign-Files upgrade without its matching confirmation helper.'
+    $null = Test-Git @('restore','--source=HEAD','--staged','--worktree','--','Sign-Files.ps1')
     $null = Test-Git (@('restore','--source=HEAD','--staged','--worktree','--') + $liveFiles)
     $futureTemplate = $marker.Clone()
     $futureTemplate.templateVersion = $nextPatch

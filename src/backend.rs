@@ -258,7 +258,7 @@ fn run_command(
             last
         });
         let mut status_seen = false;
-        let mut archive_diagnostic = None;
+        let mut failure_detail = None;
         for line in BufReader::new(out).lines() {
             let line = line.map_err(|e| e.to_string())?;
             if line.trim().is_empty() {
@@ -323,15 +323,27 @@ fn run_command(
                 return Err("Invalid signing archive response.".into());
             }
             status_seen |= matches!(event, Event::Status { .. });
-            if archive && let Event::Trace { message, .. } = &event {
-                archive_diagnostic = Some(message.clone());
+            match &event {
+                Event::Trace {
+                    message, terminal, ..
+                } if *terminal || archive => {
+                    failure_detail = Some(message.clone());
+                }
+                Event::Status {
+                    connected: false,
+                    message,
+                    ..
+                } if require_status => {
+                    failure_detail = Some(message.clone());
+                }
+                _ => {}
             }
             emit(event);
         }
         let status = child.wait().map_err(|e| e.to_string())?;
         let error = error_reader.join().unwrap_or_default();
         if !status.success() {
-            return Err(if let Some(message) = archive_diagnostic {
+            return Err(if let Some(message) = failure_detail {
                 message
             } else if error.is_empty() {
                 format!("Worker exited with {status}. See the trace for the failed stage.")
@@ -470,5 +482,14 @@ mod tests {
         };
         assert_eq!(worker, &config.worker_name);
         assert!(message.contains(&missing), "{message}");
+        assert_eq!(result.unwrap_err(), *message);
+        let mut traces = Vec::new();
+        let failure = run(Mode::Setup, &config, None, &Job::new().unwrap(), |event| {
+            traces.push(event)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(traces.last(), Some(Event::Trace { message, terminal: true, .. }) if message == &failure && message.contains(&missing))
+        );
     }
 }

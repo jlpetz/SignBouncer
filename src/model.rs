@@ -206,6 +206,8 @@ pub enum Event {
     Archived(Box<crate::archive::Entry>),
     Trace {
         message: String,
+        #[serde(default)]
+        terminal: bool,
         at: Option<DateTime<Utc>>,
         #[serde(rename = "githubAt")]
         github_at: Option<DateTime<Utc>>,

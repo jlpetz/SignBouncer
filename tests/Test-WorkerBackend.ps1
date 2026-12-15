@@ -185,7 +185,7 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
         Assert-Result ($trace.Count -eq 1 -and $trace[0].type -ceq 'trace' -and $trace[0].message -match 'other-owner/app 777 2') "Missing $action selection event."
     }
     $stale = @(Invoke-AdapterFixture Sign 1 1)
-    Assert-Result ($stale[-1].message -match 'Attempt changed') 'Stale selection failed silently.'
+    Assert-Result ($stale[-1].message -match 'Attempt changed' -and $stale[-1].terminal) 'The failure banner lost the reason the worker stopped.'
     $setup = @(Invoke-AdapterFixture Setup)
     Assert-Result (($setup.message -contains 'Registration checked') -and ($setup[-1].message -match 'complete')) 'Setup trace lost preflight output.'
     Write-Host 'Private signer scaffold, GUI worker modes and signing selection checks passed.'

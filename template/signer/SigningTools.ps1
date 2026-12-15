@@ -16,6 +16,70 @@ function Assert-SigningSession {
     }
 }
 
+function Test-RdpSigningSession {
+    # Query the protocol of this process's session. SESSIONNAME can be absent in a runner or after Run as.
+    if (-not ('SignBouncer.DesktopSession' -as [type])) {
+        Add-Type -Namespace SignBouncer -Name DesktopSession -MemberDefinition @'
+[DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW", ExactSpelling = true, SetLastError = true)]
+[DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+private static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+[DllImport("wtsapi32.dll", ExactSpelling = true)]
+[DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+private static extern void WTSFreeMemory(IntPtr buffer);
+
+public static bool IsRdp() {
+    // WTS_CURRENT_SESSION = -1. WTSClientProtocolType (16) returns a USHORT, where 2 means RDP.
+    if (!WTSQuerySessionInformation(IntPtr.Zero, -1, 16, out var buffer, out var bytes)) {
+        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+    try {
+        if (buffer == IntPtr.Zero || bytes < sizeof(ushort)) throw new InvalidOperationException("Windows returned no session protocol.");
+        return Marshal.ReadInt16(buffer) == 2;
+    } finally {
+        WTSFreeMemory(buffer);
+    }
+}
+'@
+    }
+    try { [SignBouncer.DesktopSession]::IsRdp() }
+    catch { throw "Windows could not check whether this is a Remote Desktop session. Reopen the worker in your signed-in desktop and retry. $($_.Exception.GetBaseException().Message)" }
+}
+
+function Find-YubicoMinidriver {
+    # The x64 installer maps ykmd64.dll to System32\ykmd.dll. Plug and Play can stage the INF before first insertion.
+    $installed = Get-Item -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'ykmd.dll') -ErrorAction SilentlyContinue
+    if ($installed -is [IO.FileInfo]) { return $installed.FullName }
+    $driverStore = Join-Path ([Environment]::SystemDirectory) 'DriverStore\FileRepository'
+    $staged = Get-Item -Path (Join-Path $driverStore 'ykmd.inf_*\ykmd.inf') -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($staged) { return $staged.FullName }
+}
+
+function Assert-RdpYubicoMinidriver([string]$Driver = (Find-YubicoMinidriver)) {
+    if (-not (Test-RdpSigningSession)) { return }
+    $nativeDll = Join-Path ([Environment]::SystemDirectory) 'ykmd.dll'
+    if ($Driver -ieq $nativeDll) {
+        $registrations = 'HKLM:\SOFTWARE\Microsoft\Cryptography\Calais\SmartCards'
+        foreach ($card in (Get-ChildItem -LiteralPath $registrations -ErrorAction SilentlyContinue)) {
+            $provider = $card.GetValue('80000001') # Windows smart-card module (minidriver) DLL
+            if ($provider -in 'ykmd.dll', $nativeDll) { return }
+        }
+        $reason = 'The YubiKey driver file is installed, but Windows has no smart-card registration pointing to it.'
+    } elseif ($Driver) {
+        $reason = 'Windows has staged the YubiKey driver files, but the driver for a forwarded key is missing from System32.'
+    } else {
+        $reason = 'The YubiKey Smart Card Minidriver is missing.'
+    }
+    $instructions = @("Remote Desktop signing needs setup. $reason Open PowerShell as administrator on the remote host.")
+    if ($Driver) {
+        $instructions += 'If the default package is installed, remove it first.'
+        $instructions += 'winget uninstall Yubico.YubiKeySmartCardMinidriver'
+    }
+    $instructions += 'Install the driver with Remote Desktop support.'
+    $instructions += 'winget install Yubico.YubiKeySmartCardMinidriver --custom "INSTALL_LEGACY_NODE=1"'
+    throw (($instructions -join [Environment]::NewLine) + [Environment]::NewLine + 'Retry from your normal signing session. ' +
+        'https://github.com/jlpetz/SignBouncer#use-a-yubikey-over-remote-desktop')
+}
+
 function Test-TrustedPublisher([string]$Path, [string]$Publisher) {
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     $publisherPattern = '(?:^|,\s*)O=' + [regex]::Escape($Publisher) + '(?:,|$)'

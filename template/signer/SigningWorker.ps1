@@ -56,15 +56,6 @@ function Get-CheckedDownload([string]$Uri, [string]$Path, [string]$Sha256, [stri
     }
 }
 
-function Find-YubicoMinidriver {
-    # The x64 installer maps ykmd64.dll to System32\ykmd.dll. A staged package also appears in the driver store before first insertion.
-    $installed = Get-Item -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'ykmd.dll') -ErrorAction SilentlyContinue
-    if ($installed) { return $installed.FullName }
-    $driverStore = Join-Path ([Environment]::SystemDirectory) 'DriverStore\FileRepository'
-    $staged = Get-Item -Path (Join-Path $driverStore 'ykmd.inf_*\ykmd.inf') -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($staged) { return $staged.FullName }
-}
-
 function Install-MissingPrerequisites([bool]$NeedSdk, [bool]$NeedDriver) {
     if (-not ($NeedSdk -or $NeedDriver)) { Write-Host 'The Windows signing prerequisites are installed.'; return }
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -86,7 +77,9 @@ function Install-MissingPrerequisites([bool]$NeedSdk, [bool]$NeedDriver) {
             Get-CheckedDownload 'https://downloads.yubico.com/support/YubiKey-Minidriver-5.0.4.273-x64.msi' `
                 $msi '4c657c148c6da60127094f8a64345317906a49df25c3aad0898c0fefa6e07fb3' 'Yubico AB'
             $msiexec = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
-            $process = Start-Process -FilePath $msiexec -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru -WindowStyle Hidden
+            $arguments = "/i `"$msi`" /qn /norestart"
+            if (Test-RdpSigningSession) { $arguments += ' INSTALL_LEGACY_NODE=1' }
+            $process = Start-Process -FilePath $msiexec -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
             if ($process.ExitCode -notin 0, 3010) { throw "Yubico minidriver installer failed ($($process.ExitCode))." }
             if ($process.ExitCode -eq 3010) { Write-Warning 'Yubico setup requested a restart.' }
         }
@@ -217,6 +210,7 @@ $signTool = Find-WindowsSignTool
 $driver = Find-YubicoMinidriver
 Write-Host "Windows SDK SignTool   $($signTool ?? 'missing')"
 Write-Host "YubiKey Minidriver     $($driver ?? 'missing')"
+if ($Mode -ne 'Install' -or $driver) { Assert-RdpYubicoMinidriver $driver }
 if ($Mode -eq 'Install') {
     Install-MissingPrerequisites (-not $signTool) (-not $driver)
     return
