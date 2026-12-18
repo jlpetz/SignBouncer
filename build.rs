@@ -9,6 +9,7 @@ fn embed_project_setup(out: &Path) {
         "tools/ProjectSetup.ps1",
         "tools/QueueCertificate.ps1",
         "tools/WorkerTemplate.ps1",
+        "tools/WorkerSettings.ps1",
         "tools/WorkerCompatibility.ps1",
         "tools/worker-template-history.json",
         "tools/Configure-Source.ps1",

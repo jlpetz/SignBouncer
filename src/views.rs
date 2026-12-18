@@ -953,26 +953,24 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
             .into(),
         );
     }
-    if s.page == Page::Waiting && s.projects.needs_worker_update {
-        parts.push(card(txt("The signing policy changed on private main. Update this worker checkout to resume signing.", 14.)).into());
-    }
     if s.page == Page::Waiting
         && s.connected
-        && let Some(notice) = s.onboarding.updates.notice()
+        && s.compatibility_error.is_none()
+        && let Some(notice) = s.onboarding.updates.notice(s.projects.needs_worker_update)
     {
         parts.push(
             card(
                 horizontal().children((
                     txt(notice, 14.).vertical_alignment(VerticalAlignment::Center),
                     button(
-                        "Review worker updates",
+                        "Worker updates",
                         Msg::Onboarding(onboarding::Message::Updates(
                             onboarding::updates::Message::Open,
                         )),
                         cx,
                     )
                     .style(ButtonStyle::TextLink)
-                    .is_enabled(!s.onboarding.busy() && s.review.is_none()),
+                    .is_enabled(s.review.is_none()),
                 )),
             )
             .into(),

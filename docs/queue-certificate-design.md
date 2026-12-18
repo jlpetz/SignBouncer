@@ -14,7 +14,7 @@ Windows keeps certificates after a card is removed. SignBouncer polls each reade
 | Cert unknown · Couldn’t read certificate | The Windows smart-card service or provider could not complete the check. Open **Signing Key/Cert** for details. |
 | Ready to sign for queue | An inserted card matches the active certificate and its validity dates. The worker checks its registration, tools, local policy, Windows certificate association and connection. A managed queue also checks the published certificate. |
 
-The ready status shows the queue name, certificate holder, abbreviated fingerprint and expiry above **Worker** on every tab. **Signing Key/Cert** opens the full fingerprint and last local check time. Windows may still require a PIN or touch when an approved signing operation first uses the private key.
+The sidebar shows the holder, abbreviated fingerprint and expiry of a certificate read from a key, including one issued to a different signer. With no readable certificate, the sidebar labels any available metadata **Expected by queue**. **Signing Key/Cert** opens the full expected fingerprint, the certificates detected in this Windows session, their validity dates, and any reader diagnostic. A queue with only a fingerprint can get matching public metadata from the signing user’s Windows certificate store. A current reader observation is required for readiness. Windows may still require a PIN or touch when an approved signing operation first uses the private key.
 
 ## Where the certificate lives
 

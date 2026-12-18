@@ -54,6 +54,7 @@ mod tests {
             "tools/Configure-Source.ps1",
             "tools/Initialize-Signer.ps1",
             "tools/WorkerTemplate.ps1",
+            "tools/WorkerSettings.ps1",
             "tools/worker-template-history.json",
             "tools/WorkerCompatibility.ps1",
             "template/signer/signbouncer-worker.json",

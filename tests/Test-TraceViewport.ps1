@@ -67,8 +67,7 @@ function Choose-Filter([string]$Name) {
 
 try {
     $window = Await { $element::RootElement.FindFirst($children, (By $element::ProcessIdProperty $proc.Id)) } 'Demo window did not open.'
-    $null = Await { Is-Bottom } 'Opening Trace did not show the newest event.'
-    if ((Latest-Message) -cne 'Listening for signing requests.') { throw 'Trace did not render events oldest first.' }
+    $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Updated the sample coordinator and this PC.' } 'Opening Trace did not show the automatic update completing as its newest event.'
 
     Click 'Pause listening'
     $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Paused automatic refresh.' } 'Trace did not follow an append at the bottom.'

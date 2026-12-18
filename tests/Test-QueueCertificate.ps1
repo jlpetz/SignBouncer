@@ -110,8 +110,32 @@ function Request([string]$Action, $Candidate, $Review) {
     return Invoke-QueueCertificate $form
 }
 
-$status = Request certificate-status
-Assert ($status.legacy -and !$status.published -and $status.certificateRepository -ceq '' -and $status.certificateSha256 -ceq $first.sha256) 'Legacy queues lost readiness.'
+& {
+    $expected = [Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadCertificate([Convert]::FromBase64String($first.derBase64))
+    $unrelated = [Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadCertificate([Convert]::FromBase64String($next.derBase64))
+    function Get-ChildItem([string]$LiteralPath) {
+        Assert ($LiteralPath -ceq 'Cert:\CurrentUser\My') 'Unexpected certificate store.'
+        if ($cacheUnavailable) { throw 'Fixture store unavailable.' }
+        $cachedLeaves
+    }
+    function Get-QueueWorkerStatus {
+        @{workerRegistered=$false; toolsReady=$false; localPolicyCurrent=$true; workerIssue='Fixture worker unavailable.'}
+    }
+    try {
+        $cacheUnavailable = $false
+        $cachedLeaves = @($unrelated, $expected)
+        $status = Request certificate-status
+        Assert ($status.legacy -and !$status.published -and $status.certificateRepository -ceq '' -and $status.certificateSha256 -ceq $first.sha256) 'Legacy queue lost its expected fingerprint.'
+        Assert ($status.holder -ceq 'First signer' -and $status.notBefore -ceq $expected.NotBefore.ToUniversalTime().ToString('o') -and
+            $status.notAfter -ceq $expected.NotAfter.ToUniversalTime().ToString('o')) 'Legacy status omitted public details for the matching fingerprint.'
+        Assert (!$status.toolsReady -and !$status.workerRegistered -and $status.workerIssue -ceq 'Fixture worker unavailable.') 'A cached public certificate overrode worker diagnostics.'
+        $cachedLeaves = @($unrelated)
+        foreach ($cacheUnavailable in $false,$true) {
+            $status = Request certificate-status
+            Assert ($status.certificateSha256 -ceq $first.sha256 -and !$status.holder -and !$status.notAfter -and !$status.notBefore) 'An absent or inaccessible matching leaf must preserve the queue fingerprint without inventing public details.'
+        }
+    } finally { $expected.Dispose(); $unrelated.Dispose() }
+}
 Expect-Error { Request review-certificate @{derBase64=$first.derBase64;sha256=$next.sha256} } 'fingerprint'
 Expect-Error { Request review-certificate $wrongPurpose } 'RSA code-signing'
 $fixtureState.active=$true

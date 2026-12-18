@@ -375,6 +375,15 @@ impl Console {
                 Mode::Status | Mode::Setup => {
                     self.connected = true;
                     self.account = "release-operator".into();
+                    if self.onboarding.updates.revisions.is_none() {
+                        let revisions = onboarding::updates::Revisions::new(
+                            &self.config.worker_checkout,
+                            self.active_coordinator().to_owned(),
+                            "a".repeat(40),
+                            "b".repeat(40),
+                        );
+                        onboarding::updates::set_revisions(self, revisions, cx);
+                    }
                 }
                 Mode::Sign => return,
                 Mode::Reject | Mode::Retry | Mode::Dismiss => {
@@ -660,7 +669,7 @@ impl Component for Console {
         if input.demo {
             let revision = onboarding::updates::Revisions::new(
                 &console.config.worker_checkout,
-                "northstar-labs/signing".into(),
+                console.active_coordinator().to_owned(),
                 "a".repeat(40),
                 "b".repeat(40),
             );

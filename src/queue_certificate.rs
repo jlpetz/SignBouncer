@@ -174,6 +174,7 @@ pub(super) struct State {
     // Demo observations do not expire. Live observations are dated from the start of the Windows call.
     observed: Option<Instant>,
     scanning: bool,
+    last_reader_issue: Option<String>,
     binding: Option<Binding>,
     read_for: Option<u64>,
     generation: u64,
@@ -195,6 +196,7 @@ impl State {
             checked: None,
             observed: None,
             scanning: false,
+            last_reader_issue: None,
             binding: None,
             read_for: None,
             generation: 0,
@@ -216,7 +218,7 @@ impl State {
             }
             state.snapshot = Some(Ok(Snapshot {
                 cards_present: true,
-                complete: true,
+                issue: None,
                 certs: vec![sample],
             }));
             state.checked = Some(Utc::now());
@@ -245,6 +247,9 @@ impl State {
     }
     pub(super) fn busy(&self) -> bool {
         self.work.is_some()
+    }
+    pub(super) fn reviewing(&self) -> bool {
+        self.prompt.is_some() || self.proposed.is_some()
     }
     pub(super) fn published_repository(&self, coordinator: &str) -> Option<&str> {
         self.policy
@@ -450,6 +455,18 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
         Message::Scanned(started, result) => {
             s.certificate.scanning = false;
             if !signing(s) && !s.certificate.saving() {
+                let issue = match &result {
+                    Err(error) => Some(error.as_str()),
+                    Ok(snapshot) => snapshot.issue.as_deref(),
+                };
+                if issue != s.certificate.last_reader_issue.as_deref() {
+                    let message = issue.map_or_else(
+                        || "The Windows smart-card reader check completed again.".to_owned(),
+                        |error| format!("Signing key check in this Windows session: {error}"),
+                    );
+                    s.certificate.last_reader_issue = issue.map(str::to_owned);
+                    s.trace(Utc::now(), message);
+                }
                 s.certificate.snapshot = Some(result);
                 s.certificate.observed = Some(started);
                 s.certificate.checked = Some(Utc::now());

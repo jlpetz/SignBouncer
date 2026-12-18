@@ -129,13 +129,21 @@ On a workstation that already has the checkout, **Setup → Worker script update
 
 **Install a desktop update.** The bottom-left corner shows the version running on this PC. At startup and every 24 hours while running, the app checks the latest stable public release. The title bar reports the result. To check immediately, open **Setup**, select **Register this worker** and choose **Check for app updates**. When the sidebar offers **Open v… release**, follow it, download the signed installer and install it on the signing PC. For a portable installation, extract the new ZIP into a fresh folder and launch its executable. [Signed releases](https://github.com/jlpetz/SignBouncer/releases)
 
-**Apply a team update on a signing PC.** The normal connection check compares the local private checkout with private `main`. When Waiting shows an update, choose **Review worker updates**. You can also choose **Worker script updates** from the Setup task list. **Review changes** opens the GitHub comparison between **This PC** and **Private main**. After reviewing the changes, choose **Update worker scripts**. The update fast-forwards the clean checkout on its local `main` branch to the commit you reviewed. Resolve pending edits or unfinished Git operations first. If the commits change while you are reviewing them, refresh and review the new comparison. Each signing PC has its own checkout.
+Worker updates run automatically for the active queue while listening is on and the worker is idle. **Waiting → Worker updates** or **Setup → Worker script updates** shows the outcome. Each signing PC has its own checkout. An app release can include the same compatible worker as the previous release.
 
-![Worker script updates shows this PC and private main, the GitHub comparison, the local update and the public template check](screenshots/worker-updates.png)
+| Situation | What happens |
+| --- | --- |
+| The app includes updated worker files | With write access, SignBouncer applies the compatible bundled files to the private coordinator and syncs this PC. It adds any missing settings with documented defaults and keeps your configured values. |
+| Your team already updated the coordinator | Each listening, idle PC downloads the team's revision, including PCs whose GitHub account only has read access. |
+| Your GitHub account only has read access and the coordinator needs new files | A maintainer can open the same app release on their PC to update the coordinator. |
+| A signing job is running | The update waits. Transient update failures are retried automatically. You can inspect the reason and retry from this screen. |
+| A GitHub rule requires review or a change conflicts with custom worker code | The screen identifies the files or rule and links to an existing review or offers to create one. After the team resolves it, the worker checks again. |
+| The local checkout has edits or an unfinished Git operation | Resolve those changes in the checkout so the update can proceed. |
+| The coordinator requires a newer desktop | Install a compatible SignBouncer release before signing. |
 
-**Bring public template changes into your private coordinator.** The app checks the bundled template the first time it sees a connected checkout and whenever the checked revisions change. To repeat the check, choose **Check template**. A desktop-only release may bundle the previous compatible template, so installing the GUI can leave the worker scripts current. If eligible stock files have updates, bring this PC up to private `main` and choose **Propose template update**, then **Open private pull request**. A maintainer with write access creates the draft PR. Review its file changes in the private repository, follow the team's approval rules and merge when ready. Then each signing PC can use **Update worker scripts**.
+Worker code comes from the installed desktop release. SignBouncer checks the private revision again before writing. Project authorizations, chosen certificates and credentials stay under your team's control. [Maintaining a customized coordinator](../template/signer/README.md#move-a-customized-coordinator-to-the-bundled-worker)
 
-The proposal covers recognized stock worker scripts, the signing workflow and eligible compatibility metadata. It lists customized files for manual review. Project allowlists, certificate pins, secrets and workstation settings stay under team control. If either checked revision declares a newer required app or an unsupported worker protocol, Waiting explains why signing is paused. Follow the release link to install a compatible app, or ask the coordinator maintainer to review the declaration. [Coordinator maintenance details](../template/signer/README.md#maintain-the-private-coordinator)
+![Worker update screen showing the result of an automatic update](screenshots/worker-updates.png)
 
 ## Rehearse and release
 
@@ -181,7 +189,11 @@ Every coordinator added on this PC can run worker code as the current Windows us
 
 ## Check a key and renew a queue certificate
 
-Look above **Worker** in the left sidebar. **No key detected** means Windows sees no card in this session. **No cert on key** means Windows could read the card and found no supported RSA code-signing certificate. **Cert unknown** identifies a certificate the queue does not use, or says **Couldn’t read certificate** if the card or provider is unavailable. A matched, valid certificate shows **Ready to sign for queue** when the worker and GitHub connection are ready. A PIN or touch may still be needed when signing. On an RDP host, check that smart-card redirection and the Yubico driver are active. [Remote Desktop setup](../README.md#use-a-yubikey-over-remote-desktop)
+Look above **Worker** in the left sidebar. Open **Signing Key/Cert** to compare **Expected by queue** with **Detected on key**. Each shows the full SHA-256 fingerprint, holder and expiry when available. Even a queue that has never migrated has an expected fingerprint. For that queue, a matching public certificate in the signing user’s Windows store can supply its name and dates.
+
+**Cert unknown** can mean Windows read a different certificate or could only complete part of the check. Setup lists the certificates actually read and any Windows reader error. Trace records a reader error when it changes. **No key detected** means Windows sees no card in the app’s session. A matched, valid certificate shows **Ready to sign for queue** once the worker and GitHub connection are ready. When the key is forwarded over RDP, check it in the Windows session running SignBouncer. [Remote Desktop setup](../README.md#use-a-yubikey-over-remote-desktop)
+
+![An unmatched signing key shows its holder and expiry in the sidebar and both full fingerprints in Setup](screenshots/queue-certificate.png)
 
 **Existing installations can sign with their current setup immediately after upgrading.** To adopt a single certificate update point later, first finish signing any releases prepared under the existing policy.
 

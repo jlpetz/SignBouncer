@@ -9,6 +9,7 @@ enum Readiness<'a> {
     NoKey,
     Empty,
     Unknown,
+    Partial,
     Unreadable,
     Unconfigured,
     Offline,
@@ -38,7 +39,7 @@ fn classify<'a>(
         return Readiness::Unreadable;
     };
     if cards.certs.is_empty() {
-        return if !cards.complete {
+        return if cards.issue.is_some() {
             Readiness::Unreadable
         } else if cards.cards_present {
             Readiness::Empty
@@ -54,7 +55,11 @@ fn classify<'a>(
         .iter()
         .find(|c| c.sha256.eq_ignore_ascii_case(&queue.certificate_sha256))
     else {
-        return Readiness::Unknown;
+        return if cards.issue.is_some() {
+            Readiness::Partial
+        } else {
+            Readiness::Unknown
+        };
     };
     if now < cert.not_before {
         return Readiness::NotYetValid;
@@ -83,7 +88,7 @@ impl Readiness<'_> {
             Self::Checking => "Checking key…",
             Self::NoKey => "No key detected",
             Self::Empty => "No cert on key",
-            Self::Unknown | Self::Unreadable => "Cert unknown",
+            Self::Unknown | Self::Partial | Self::Unreadable => "Cert unknown",
             Self::Unconfigured => "Queue certificate unavailable",
             Self::Offline => "Certificate matched · queue offline",
             Self::Sync => "Certificate matched · update worker",
@@ -134,10 +139,28 @@ fn side_text(text: impl AsRef<str>) -> TextBlock {
 }
 fn side_link(label: &str, msg: Message, cx: &ViewContext<Console>) -> Button {
     action(label, msg, cx)
+        .content(txt(label, 13.).foreground(Color::rgb(143, 229, 197)))
         .style(ButtonStyle::TextLink)
         .padding(Thickness::xy(0., 0.))
         .min_height(18.)
         .horizontal_alignment(HorizontalAlignment::Left)
+}
+
+// A current reader observation chooses the sidebar leaf. The queue can supply a separate
+// expectation even when Windows could not read a certificate from any key.
+fn sidebar_certificates(state: &State, in_use: bool) -> (Option<&CardCert>, Option<&Policy>) {
+    let expected = state.policy.as_ref();
+    let detected = if in_use {
+        None
+    } else {
+        expected
+            .and_then(|p| state.card(&p.certificate_sha256))
+            .or_else(|| state.cards().first())
+    };
+    let other_expected = expected.filter(|p| {
+        !detected.is_some_and(|c| c.sha256.eq_ignore_ascii_case(&p.certificate_sha256))
+    });
+    (detected, other_expected)
 }
 
 pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
@@ -157,28 +180,56 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
         rows.push(side_text(name).into());
     }
     if status == Readiness::Unreadable {
-        rows.push(side_text("Couldn’t read certificate").into());
+        rows.push(side_text("Couldn’t read the key").into());
+    } else if status == Readiness::Partial {
+        rows.push(side_text("Some readers unavailable").into());
     }
-    if status == Readiness::Unknown {
-        for c in state.cards() {
+    let (detected, expected) = sidebar_certificates(state, status == Readiness::InUse);
+    if let Some(c) = detected {
+        if !matches!(status, Readiness::Ready(_)) {
+            rows.push(side_text("Detected on key").into());
+        }
+        rows.push(side_text(&c.holder).into());
+        if matches!(status, Readiness::Unknown | Readiness::Partial) {
             rows.push(
                 side_link(&short(&c.sha256), Message::Ask(c.sha256.clone()), cx)
-                    .is_enabled(!s.onboarding.busy() && s.review.is_none() && !s.certificate.busy())
+                    .is_enabled(editable(s))
                     .automation_name(format!("Review unknown certificate for {}", c.holder))
                     .into(),
             );
+        } else {
+            rows.push(side_text(short(&c.sha256)).into());
         }
-    } else if !matches!(status, Readiness::InUse | Readiness::Checking)
-        && let Some(cert) = state
-            .policy
-            .as_ref()
-            .and_then(|p| state.card(&p.certificate_sha256))
-    {
-        rows.extend([
-            side_text(&cert.holder).into(),
-            side_text(short(&cert.sha256)).into(),
-            side_text(format!("Expires {}", cert.not_after.format("%d %b %Y"))).into(),
-        ]);
+        rows.push(side_text(format!("Expires {}", c.not_after.format("%d %b %Y"))).into());
+        if state.cards().len() > 1 {
+            rows.push(
+                side_link(
+                    &format!("View all {} certificates", state.cards().len()),
+                    Message::Details,
+                    cx,
+                )
+                .into(),
+            );
+        }
+    }
+    if let Some(p) = expected {
+        rows.push(
+            side_text(if state.policy_error.is_empty() {
+                "Expected by queue"
+            } else {
+                "Last known queue expectation"
+            })
+            .into(),
+        );
+        if detected.is_none() && !p.holder.is_empty() {
+            rows.push(side_text(&p.holder).into());
+        }
+        rows.push(side_text(short(&p.certificate_sha256)).into());
+        if detected.is_none()
+            && let Some(end) = p.not_after
+        {
+            rows.push(side_text(format!("Expires {}", end.format("%d %b %Y"))).into());
+        }
     }
     StackPanel::new().spacing(2.).children(rows).into()
 }
@@ -224,42 +275,125 @@ pub(super) fn cert_details(
     if !holder.is_empty() {
         detail.push(label(holder));
     }
+    detail.push(muted("SHA-256 fingerprint").into());
     detail.push(
         txt(sha, 14.)
             .font_family("Consolas")
             .is_text_selection_enabled(true)
             .into(),
     );
-    if let (Some(start), Some(end)) = (start, end) {
+    if let Some(start) = start {
         detail.push(label(format!(
-            "Valid from {} to {} UTC",
-            start.format("%d %b %Y %H:%M"),
-            end.format("%d %b %Y %H:%M")
+            "Valid from {}",
+            start.format("%d %b %Y %H:%M UTC")
+        )));
+    }
+    if let Some(end) = end {
+        detail.push(label(format!(
+            "Expires {}",
+            end.format("%d %b %Y %H:%M UTC")
         )));
     }
     StackPanel::new().spacing(3.).children(detail).into()
 }
 
+fn queue_metadata_source(p: &Policy, matching: Option<&CardCert>) -> &'static str {
+    if !p.certificate_repository.is_empty() {
+        "Certificate details from the queue’s public certificate."
+    } else if !p.holder.is_empty() || p.not_before.is_some() || p.not_after.is_some() {
+        "Certificate details from the matching public certificate in the Windows certificate store."
+    } else if matching.is_some() {
+        "Certificate details from the matching certificate on the key."
+    } else {
+        "The queue specifies a fingerprint. The certificate holder and validity dates are unavailable."
+    }
+}
+
+fn detected_certificates(st: &State, status: &Readiness, rows: &mut Vec<View>) {
+    rows.push(bold("Detected on key", 16.).into());
+    if status == &Readiness::InUse {
+        rows.push(label(
+            "Card checks are paused while the worker uses the key.",
+        ));
+        return;
+    }
+    let cards = match st.current_snapshot() {
+        Some(Ok(cards)) => cards,
+        Some(Err(e)) => {
+            rows.push(label("The certificate on the key could not be verified."));
+            rows.push(label(e));
+            return;
+        }
+        None => {
+            rows.push(label("Waiting for a current card check."));
+            return;
+        }
+    };
+    if let Some(issue) = &cards.issue {
+        rows.push(label(issue));
+    } else if cards.certs.is_empty() {
+        rows.push(label(if cards.cards_present {
+            "The card has no supported RSA code-signing certificate."
+        } else {
+            "Windows detected no card in this session."
+        }));
+    }
+    for c in &cards.certs {
+        rows.push(cert_details(
+            &c.holder,
+            &c.sha256,
+            Some(c.not_before),
+            Some(c.not_after),
+        ));
+        if let Some(p) = &st.policy {
+            let matched = p.certificate_sha256.eq_ignore_ascii_case(&c.sha256);
+            rows.push(label(match (st.policy_error.is_empty(), matched) {
+                (true, true) => "Fingerprint matches the queue.",
+                (true, false) => "Fingerprint differs from the queue.",
+                (false, true) => "Fingerprint matches the last known queue expectation.",
+                (false, false) => "Fingerprint differs from the last known queue expectation.",
+            }));
+        }
+    }
+}
+
 pub(crate) fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
     let st = &s.certificate;
+    let status = key_status(s);
     let mut rows: Vec<View> = vec![bold("Queue certificate", 20.).into()];
     if let Some(binding) = &st.binding {
         rows.push(label(&binding.repo));
     }
+    rows.push(label(status.text()));
+    rows.push(
+        bold(
+            if st.policy.is_some() && !st.policy_error.is_empty() {
+                "Last known queue expectation"
+            } else {
+                "Expected by queue"
+            },
+            16.,
+        )
+        .into(),
+    );
     if let Some(p) = &st.policy {
-        let matching = st.card(&p.certificate_sha256);
+        let matching = if status == Readiness::InUse {
+            None
+        } else {
+            st.card(&p.certificate_sha256)
+        };
         let holder = if p.holder.is_empty() {
             matching.map_or("", |c| &c.holder)
         } else {
             &p.holder
         };
-        rows.push(bold("Current certificate", 16.).into());
         rows.push(cert_details(
             holder,
             &p.certificate_sha256,
             p.not_before.or(matching.map(|c| c.not_before)),
             p.not_after.or(matching.map(|c| c.not_after)),
         ));
+        rows.push(muted(queue_metadata_source(p, matching)).into());
         if !p.local_policy_current {
             rows.push(label(
                 "Update this checkout in Setup → Worker script updates.",
@@ -286,14 +420,13 @@ pub(crate) fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
         rows.push(label(
             "Connect a private coordinator in Setup → Register this worker.",
         ));
+    } else if st.policy_error.is_empty() {
+        rows.push(label("Reading the expected fingerprint from the queue…"));
     }
     if !st.policy_error.is_empty() {
         rows.push(label(&st.policy_error));
     }
-    rows.push(label(key_status(s).text()));
-    if let Some(Err(e)) = st.current_snapshot() {
-        rows.push(label(e));
-    }
+    detected_certificates(st, &status, &mut rows);
     if let Some(at) = st.checked {
         rows.push(
             muted(format!(
@@ -426,7 +559,7 @@ mod tests {
         ] {
             let snap = Ok(Snapshot {
                 cards_present: present,
-                complete,
+                issue: (!complete).then(|| "The reader could not finish the scan.".into()),
                 certs: vec![],
             });
             assert_eq!(classify(Some(&snap), None, false, false, now), expected);
@@ -440,6 +573,77 @@ mod tests {
                 now
             ),
             Readiness::Unreadable
+        );
+    }
+
+    #[test]
+    fn mismatched_key_and_expected_queue_keep_independent_identities_and_dates() {
+        let mut st = State::new(true);
+        let mut other = demo_cert();
+        other.sha256 = "CD".repeat(32);
+        other.holder = "Replacement fixture".into();
+        other.not_after += CalendarDuration::days(100);
+        let expected = st.policy.as_ref().unwrap().clone();
+        let snap = st.snapshot.as_mut().unwrap().as_mut().unwrap();
+        let matched = snap.certs[0].clone();
+        snap.certs = vec![other.clone()];
+        snap.issue = Some("Other reader unavailable".into());
+        assert_eq!(
+            classify(
+                st.current_snapshot(),
+                st.policy.as_ref(),
+                true,
+                false,
+                Utc::now()
+            ),
+            Readiness::Partial
+        );
+        let (detected, queue) = sidebar_certificates(&st, false);
+        assert_eq!(detected.unwrap().holder, other.holder);
+        assert_eq!(detected.unwrap().not_after, other.not_after);
+        assert_eq!(
+            queue.unwrap().certificate_sha256,
+            expected.certificate_sha256
+        );
+        assert_eq!(queue.unwrap().not_after, expected.not_after);
+
+        // Prefer the matching cert for the sidebar even if another card is listed first.
+        st.snapshot
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .certs
+            .push(matched.clone());
+        let (detected, queue) = sidebar_certificates(&st, false);
+        assert_eq!(detected.unwrap().sha256, matched.sha256);
+        assert!(queue.is_none());
+        assert_eq!(st.cards().len(), 2);
+    }
+
+    #[test]
+    fn unreadable_or_stale_scan_only_offers_labelled_queue_metadata() {
+        let mut st = State::new(true);
+        st.policy.as_mut().unwrap().certificate_repository.clear();
+        let (detected, queue) = sidebar_certificates(&st, true);
+        assert!(detected.is_none());
+        assert!(queue.is_some());
+        st.observed = Some(Instant::now() - CARD_MAX_AGE);
+        assert!(sidebar_certificates(&st, false).0.is_none());
+        st.snapshot = Some(Err("Reader unavailable".into()));
+        st.observed = Some(Instant::now());
+        let (detected, queue) = sidebar_certificates(&st, false);
+        assert!(detected.is_none());
+        let policy = queue.unwrap();
+        assert!(!policy.holder.is_empty() && policy.not_after.is_some());
+        assert!(queue_metadata_source(policy, None).contains("Windows certificate store"));
+        let mut fingerprint_only = policy.clone();
+        fingerprint_only.holder.clear();
+        fingerprint_only.not_before = None;
+        fingerprint_only.not_after = None;
+        assert!(queue_metadata_source(&fingerprint_only, None).contains("unavailable"));
+        assert!(
+            queue_metadata_source(&fingerprint_only, Some(&demo_cert())).contains("on the key")
         );
     }
 
