@@ -102,7 +102,7 @@ Omit `-InstallerFile` when signing just one executable and pass that filename to
    .\tools\Configure-Source.ps1 -SourceRepository $source -CoordinatorRepository $coordinator -ClientId 'YOUR_APP_CLIENT_ID' -CertificatePath $publicCert -AppKeyPath 'C:\Keys\dispatch-app.pem'
    ```
 
-   To inspect the result, open the source repository's **Settings → Environments → signing**. It should show the required reviewer, a `main` branch rule and a `v*.*.*` tag rule. The environment has the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. The source repository's **Settings → Secrets and variables → Actions** has the `SIGNING_CERTIFICATE_BASE64` secret. GitHub shows secret names after saving. Re-run setup with `-VerifyOnly` to check presence, and rehearse to exercise the actual credentials. Save the original App PEM in restricted, encrypted storage for future projects.
+   To inspect the result, open the source repository's **Settings → Environments → signing**. It should show the required reviewer, a `main` branch rule and a `v*.*.*` tag rule. The environment has the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. The source repository's **Settings → Secrets and variables → Actions** has either the queue’s `SIGNING_CERTIFICATE_REPOSITORY` variable or the legacy `SIGNING_CERTIFICATE_BASE64` secret. GitHub shows secret names after saving. Re-run setup with `-VerifyOnly` to check presence, and rehearse to exercise the actual credentials. Save the original App PEM in restricted, encrypted storage for future projects.
 
 ### When the two owners differ
 
@@ -166,6 +166,19 @@ The local archive is a UTF-8 JSON file at `%LOCALAPPDATA%\SignBouncer\archive.js
 **Elapsed since approval** covers the first accepted signing review observed by the worker through GitHub's terminal result for that attempt, including hosted packaging, verification and publication when applicable. The second signing batch continues the same clock. A recorded approval lets the app recover the final duration when it syncs after a restart. Older attempts without a trustworthy start time show that elapsed time is unavailable.
 
 **Reject** sends a decision to an open GitHub signing approval. **Dismiss from Waiting** hides an already failed attempt across workers using the updated coordinator. It requires write access to the private coordinator. The original GitHub failure remains in Archive until the configured retention limit. The shared dismissal covers the full 30-day retry window measured from the original run's creation, even if this machine purges its archive sooner. A rerun gets a new attempt number.
+
+## Check a key and renew a queue certificate
+
+Look above **Worker** in the left sidebar. **No key detected** means Windows sees no card in this session. **No cert on key** means Windows could read the card and found no supported RSA code-signing certificate. **Cert unknown** identifies a certificate the queue does not use, or says **Couldn’t read certificate** if the card or provider is unavailable. A matched, valid certificate shows **Ready to sign for queue** when the worker and GitHub connection are ready. A PIN or touch may still be needed when signing. On an RDP host, check that smart-card redirection and the Yubico driver are active. [Remote Desktop setup](../README.md#use-a-yubikey-over-remote-desktop)
+
+**Existing installations can sign with their current setup immediately after upgrading.** To adopt a single certificate update point later, first finish signing any releases prepared under the existing policy.
+
+1. Update the private coordinator's worker template to the version with live certificate checks. On each signing PC, refresh the private checkout from **Setup → Worker script updates**. A customized coordinator needs the same checks immediately before key use and before returning signatures.
+2. Open **Setup → Queue certificate**, insert the current key, and select its certificate. For first publication, enter a public GitHub repository you control that has a `main` branch. SignBouncer publishes the public certificate under `signbouncer/` there. The administrator needs write access to both that repository and the private coordinator.
+3. Choose **Review replacement**. Compare the holder, full fingerprint, expiry, queue and publication destination. Finish or cancel the listed active release or signing runs before confirming. **Confirm queue certificate** activates the reviewed public certificate. If publication is interrupted, open the review again with the active key to finish it.
+4. Migrate each source workflow once to the queue-aware template. Under **Projects → Signing environment**, enter the **Queue’s public certificate repository** and confirm. Run a fresh rehearsal. A project with a hard-coded certificate file needs its workflow updated to use the queue setting. [Source workflow integration](../template/source/README.md#use-the-queues-public-certificate)
+
+For the next reissue, click the new certificate's fingerprint under **Cert unknown** and choose **Review replacement**. The public repository and queue are already set. Migrated projects read the new public certificate on their next build. Each build retains the certificate it used, so a build prepared for a retired certificate needs fresh signing inputs. SignBouncer updates the signing PC’s clean checkout to its own certificate change. If the checkout has other changes or the worker is busy, use **Setup → Worker script updates** when ready. Refresh other signing PCs there too.
 
 ## PIN prompts
 

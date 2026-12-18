@@ -2,5 +2,6 @@
   "schema": 1,
   "templateVersion": "0.2.4",
   "minimumAppVersion": "0.2.4",
-  "workerProtocol": 1
+  "workerProtocol": 1,
+  "queueCertificateProtocol": 1
 }

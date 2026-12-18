@@ -87,12 +87,15 @@ function Read-WorkerMainMarker([string]$Checkout) {
     $rootTree = Read-GitHub "repos/$coordinatorName/git/trees/$coordinatorHead"
     if ($rootTree.truncated -ne $false -or $rootTree.tree -isnot [array]) { throw 'Could not verify the private main compatibility declaration.' }
     $entry = @($rootTree.tree | Where-Object path -IEQ 'signbouncer-worker.json')
-    $projectPolicy = @($rootTree.tree | Where-Object path -IEQ 'signing-projects.json')
-    if ($projectPolicy.Count -ne 1 -or $projectPolicy[0].mode -cne '100644' -or $projectPolicy[0].path -cne 'signing-projects.json' -or
-        $projectPolicy[0].type -cne 'blob' -or $projectPolicy[0].sha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Could not verify the project policy on private main.' }
-    $localPolicy = & git --no-replace-objects -C $checkout rev-parse "${checkoutHead}:signing-projects.json" 2>$null
-    if ($LASTEXITCODE -ne 0 -or $localPolicy -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Could not identify the project policy in the worker checkout.' }
-    $script:policyUpdateRequired = $localPolicy -cne $projectPolicy[0].sha
+    $script:policyUpdateRequired = $false
+    foreach ($name in 'signing-projects.json','signing-policy.json') {
+        $policy = @($rootTree.tree | Where-Object path -IEQ $name)
+        if ($policy.Count -ne 1 -or $policy[0].mode -cne '100644' -or $policy[0].path -cne $name -or
+            $policy[0].type -cne 'blob' -or $policy[0].sha -cnotmatch '\A[0-9a-f]{40}\z') { throw "Could not verify $name on private main." }
+        $localPolicy = & git --no-replace-objects -C $checkout rev-parse "${checkoutHead}:$name" 2>$null
+        if ($LASTEXITCODE -ne 0 -or $localPolicy -cnotmatch '\A[0-9a-f]{40}\z') { throw "Could not identify $name in the worker checkout." }
+        if ($localPolicy -cne $policy[0].sha) { $script:policyUpdateRequired = $true }
+    }
     if (!$entry.Count) { return }
     if ($entry.Count -ne 1 -or $entry[0].path -cne 'signbouncer-worker.json' -or $entry[0].type -cne 'blob' -or $entry[0].mode -cne '100644' -or
         $entry[0].size -lt 2 -or $entry[0].size -gt 4096 -or $entry[0].sha -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Invalid private main worker compatibility declaration.' }
@@ -146,7 +149,7 @@ try {
         throw $compatibility.Reason
     }
     if ($policyUpdateRequired -and $Mode -cin 'Queue','Sign','Reject','Retry','Dismiss') {
-        throw 'The project signing policy changed on private main. Use Setup → Worker script updates to update this checkout.'
+        throw 'The signing policy changed on private main. Use Setup → Worker script updates to update this checkout.'
     }
     # Parameter discovery can execute dynamicparam. Check compatibility before loading any checkout code.
     $workerParameters = (Get-Command (Join-Path $checkout 'SigningWorker.ps1')).Parameters

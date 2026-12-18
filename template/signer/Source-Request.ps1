@@ -90,7 +90,7 @@ function Read-CoordinatorPolicyToken {
     return ConvertTo-SecureString $token -AsPlainText -Force
 }
 
-function Assert-LiveSigningProject([string]$Batch) {
+function Read-LiveSigningPolicy([ValidateSet('signing-projects.json','signing-policy.json')][string]$Name) {
     # The workflow checkout is pinned at dispatch. Only data from the private coordinator's current main can renew its authorization.
     $coordinator = $env:GITHUB_REPOSITORY
     if ($coordinator -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\z' -or !$coordinatorPolicyToken) {
@@ -98,16 +98,26 @@ function Assert-LiveSigningProject([string]$Batch) {
     }
     $headers = @{ Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2026-03-10'; 'Cache-Control' = 'no-cache' }
     try {
-        $url = "https://api.github.com/repos/$coordinator/contents/signing-projects.json?ref=refs%2Fheads%2Fmain"
+        $url = "https://api.github.com/repos/$coordinator/contents/${Name}?ref=refs%2Fheads%2Fmain"
         $file = Invoke-RestMethod -Uri $url -Headers $headers -Authentication Bearer -Token $coordinatorPolicyToken -MaximumRedirection 0 `
             -ConnectionTimeoutSeconds 15 -OperationTimeoutSeconds 30 -ErrorAction Stop
-        if ($file.type -cne 'file' -or $file.path -cne 'signing-projects.json' -or $file.encoding -cne 'base64' -or
+        if ($file.type -cne 'file' -or $file.path -cne $Name -or $file.encoding -cne 'base64' -or
             $file.sha -cnotmatch '\A[0-9a-f]{40}\z' -or $file.size -lt 2 -or $file.size -gt 1MB) { throw 'Invalid policy file.' }
         $bytes = [Convert]::FromBase64String($file.content)
         if ($bytes.Length -ne $file.size) { throw 'Incomplete policy file.' }
-        $json = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)
-        $current = ConvertFrom-SigningProjectPolicy -Json $json | Where-Object repository -CEQ $sourceRepository
-    } catch { throw 'Could not verify signing-projects.json on private coordinator main. Signing has stopped.' }
+        return [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)
+    } catch { throw "Could not verify $Name on private coordinator main. Signing has stopped." }
+}
+
+function Assert-LiveSigningCertificate([string]$ExpectedSha256) {
+    $active = (Read-LiveSigningPolicy 'signing-policy.json' | ConvertFrom-Json -AsHashtable -ErrorAction Stop).certificateSha256
+    if ($ExpectedSha256 -cnotmatch '\A[0-9A-Fa-f]{64}\z' -or $active -isnot [string] -or $active -ine $ExpectedSha256) {
+        throw 'The active queue certificate differs from the certificate for this build. Prepare fresh signing inputs under the current queue certificate.'
+    }
+}
+
+function Assert-LiveSigningProject([string]$Batch) {
+    $current = ConvertFrom-SigningProjectPolicy -Json (Read-LiveSigningPolicy 'signing-projects.json') | Where-Object repository -CEQ $sourceRepository
     if (!$current) { throw 'This project is no longer authorized on private coordinator main.' }
     $names = @(Get-BatchNames $Batch)
     if ($current.workflow -cne $sourceProject.workflow -or $current.environment -cne $sourceProject.environment -or

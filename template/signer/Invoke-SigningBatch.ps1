@@ -7,6 +7,9 @@ $ErrorActionPreference = 'Stop'
 $coordinatorPolicyToken = Read-CoordinatorPolicyToken
 Assert-OperatorSelection
 Assert-LiveSigningProject $env:BATCH
+. "$PSScriptRoot/SigningTools.ps1"
+$expectedCertificate = (Get-SigningPolicy).Sha256
+Assert-LiveSigningCertificate $expectedCertificate
 
 $expected = @(Get-HardwareInputNames $env:BATCH)
 $inputHashes = $env:INPUT_HASHES | ConvertFrom-Json -AsHashtable
@@ -43,5 +46,6 @@ foreach ($name in $expected) {
 }
 Confirm-LiveRequest
 Assert-LiveSigningProject $env:BATCH
+Assert-LiveSigningCertificate $expectedCertificate
 Assert-RequestTime $env:REQUEST_DEADLINE
 Write-Host "Returning $($expected.Count) verified $signingFormat result file(s), $totalBytes bytes."

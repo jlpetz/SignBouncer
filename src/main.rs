@@ -4,11 +4,13 @@ mod app_update;
 mod archive;
 mod archive_page;
 mod backend;
+mod card_probe;
 mod journal;
 mod model;
 mod onboarding;
 mod progress;
 mod projects;
+mod queue_certificate;
 mod release_filter;
 mod setup_bundle;
 mod views;
@@ -36,6 +38,8 @@ struct Options {
 }
 #[derive(Clone)]
 enum Msg {
+    WindowSize(WindowSize),
+    Certificate(queue_certificate::Message),
     CheckAppUpdate,
     AppUpdateResult(app_update::Status),
     OpenAppRelease,
@@ -68,6 +72,8 @@ enum Msg {
 }
 
 struct Console {
+    sidebar_height: f64,
+    certificate: queue_certificate::State,
     app_update: app_update::Status,
     app_update_timer: Option<ComponentTimer>,
     history: archive_page::History,
@@ -128,6 +134,7 @@ fn selected_for_review<'a>(
 impl Console {
     fn signing_enabled(&self) -> bool {
         self.connected
+            && !self.certificate.busy()
             && self.compatibility_error.is_none()
             && !self.projects.locked()
             && !self.projects.needs_worker_update
@@ -185,7 +192,11 @@ impl Console {
     }
 
     fn start(&mut self, mode: Mode, item: Option<Release>, cx: &ComponentContext<Self>) {
-        if self.active.is_some() || self.onboarding.busy() || self.projects.locked() {
+        if self.active.is_some()
+            || self.onboarding.busy()
+            || self.projects.locked()
+            || self.certificate.busy()
+        {
             return;
         }
         if matches!(
@@ -458,6 +469,8 @@ impl Component for Console {
             (vec![], vec![])
         };
         let mut console = Self {
+            sidebar_height: 740.,
+            certificate: queue_certificate::State::new(input.demo),
             app_update: app_update::Status::Checking,
             app_update_timer: None,
             history: archive_page::History::new(input.demo),
@@ -534,11 +547,16 @@ impl Component for Console {
         if console.page == Page::Projects {
             let _ = cx.sender().send(Msg::Projects(projects::Message::Refresh));
         }
+        let _ = cx
+            .sender()
+            .send(Msg::Certificate(queue_certificate::Message::Tick));
         console
     }
 
     fn update(&mut self, msg: Msg, cx: &ComponentContext<Self>) {
         match msg {
+            Msg::WindowSize(size) => self.sidebar_height = size.height.max(0.),
+            Msg::Certificate(message) => queue_certificate::update(self, message, cx),
             Msg::CheckAppUpdate => {
                 if !self.demo && self.app_update != app_update::Status::Checking {
                     self.app_update_timer = None;
@@ -626,6 +644,7 @@ impl Component for Console {
             Msg::Name(value) => self.draft.worker_name = value,
             Msg::Setup => {
                 if self.active.is_some()
+                    || self.certificate.busy()
                     || self.review.is_some()
                     || self.onboarding.busy()
                     || self.projects.locked()
@@ -641,6 +660,11 @@ impl Component for Console {
                 {
                     self.issue(format!("Cannot save worker settings. {e}"));
                     return;
+                }
+                if self.config.worker_checkout != self.draft.worker_checkout
+                    || self.config.worker_name != self.draft.worker_name
+                {
+                    self.certificate.reset();
                 }
                 if self.config.worker_checkout != self.draft.worker_checkout {
                     self.last_signing_failure = None;
@@ -918,6 +942,9 @@ impl Component for Console {
                                 main,
                             )
                         });
+                    if self.onboarding.updates.revisions != revisions {
+                        self.certificate.revision_changed();
+                    }
                     onboarding::updates::set_revisions(self, revisions, cx);
                 }
                 if !connected {

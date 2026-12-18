@@ -208,6 +208,8 @@ try {
     $null = Run-TestGit @('-C',$maker,'push','origin','main')
     $after = Run-TestGit @('-C',$maker,'rev-parse','HEAD')
     $update = @{action='update-worker';coordinator='owner/signer';checkout=$target;checkoutHead=$before;coordinatorHead=$after;appVersion=$appVersion}
+    Assert (!(Sync-LocalPolicyCommit $update @($before) $after 'signing-policy.json') -and
+        (Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $before) 'Certificate automation pulled an unrelated checkout update.'
     $check = $update.Clone(); $check.action = 'check-template'
     $inspection = Invoke-ProjectSetup $check | ConvertFrom-Json
     Assert ($inspection.templateStatus -ceq 'current' -and $inspection.message.Contains($before.Substring(0,7))) 'Checking a reader checkout behind main should report its local stock template.'
@@ -338,7 +340,11 @@ function Test-DispatchKey([string]$Pem,[string]$ClientId,[string]$CoordinatorRep
 function Get-Resource([string]$Path,[switch]$AllowMissing) {
     switch -Regex ($Path) {
         '\Arepos/source/next\z' { return @{full_name='source/next';private=$false;permissions=@{admin=$true}} }
-        '\Arepos/owner/signer\z' { return } # Different source administrator has no read access to the coordinator.
+        '\Arepos/owner/signer\z' { if ($src.visibleQueue) { return @{full_name='owner/signer';private=$true} }; return }
+        '\Arepos/owner/signer/contents/signing-policy\.json\?ref=refs%2Fheads%2Fmain\z' {
+            $policy = @{certificateRepository='publisher/certificates';certificateSha256=(Get-FileHash $certPath).Hash;certificateQueueId=$src.queueId}
+            return @{type='file';path='signing-policy.json';encoding='base64';content=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($policy | ConvertTo-Json)))}
+        }
         '\Auser\z' { return @{login='reviewer'} }
         '\Ausers/reviewer\z' { return @{id=7} }
         '/environments/signing\z' { if ($src.effects.Contains('environment')) { return @{deployment_branch_policy=@{custom_branch_policies=$true};protection_rules=@(@{type='required_reviewers';prevent_self_review=$true;reviewers=@(@{type='User';reviewer=@{id=7}})})} }; return }
@@ -348,6 +354,7 @@ function Get-Resource([string]$Path,[switch]$AllowMissing) {
         }
         'branch-policies\?per_page=100&page=2\z' { return @{branch_policies=@(@{name='*';type='branch'})} }
         'variables/SIGNING_APP_CLIENT_ID\z' { if ($src.effects.Contains('SIGNING_APP_CLIENT_ID')) { return @{value='fixture-id'} }; return }
+        'variables/SIGNING_CERTIFICATE_REPOSITORY\z' { if ($src.effects.Contains('SIGNING_CERTIFICATE_REPOSITORY')) { return @{value='publisher/certificates'} }; return }
         '/secrets/([^/]+)\z' { if ($src.effects.Contains($Matches[1])) { return @{name=$Matches[1]} }; return }
         default { throw "Unexpected source fixture GET $Path" }
     }
@@ -385,6 +392,27 @@ function Invoke-GitHub([string[]]$Arguments,[string]$InputText) {
     Assert ($src.effects.Count -eq 4) 'Rejected key setup changed state'
     $log = (& $sourceTool @key 6>&1) -join ' '
     Assert ($src.effects.Count -eq 5 -and $src.effects[-1] -ceq 'SIGNING_APP_PRIVATE_KEY' -and !$log.Contains('synthetic-pem-input')) 'PEM-only verification or write isolation failed'
+    $sourceHelpers = [IO.Directory]::CreateDirectory((Join-Path $fixture.FullName 'template/source')).FullName
+    $sourceHelper = Join-Path $sourceHelpers 'SigningEnvironment.ps1'
+    Copy-Item -LiteralPath "$root/template/source/SigningEnvironment.ps1" -Destination $sourceHelper
+    Add-Content -LiteralPath $sourceHelper -Value @'
+function Get-PublishedSigningCertificate([string]$Repository) {
+    if ($Repository -cne 'publisher/certificates') { throw 'Unexpected certificate repository.' }
+    return @{CertificateBase64=[Convert]::ToBase64String([IO.File]::ReadAllBytes($certPath)); Sha256=(Get-FileHash $certPath).Hash; QueueId='a'*32}
+}
+'@
+    $managed = $parameters.Clone()
+    $managed.Remove('CertificatePath')
+    $managed.CertificateRepository = 'publisher/certificates'
+    & $sourceTool @managed 6>$null
+    Assert (($src.effects.GetRange(5,3) -join ',') -ceq 'SIGNING_CERTIFICATE_REPOSITORY,SIGNING_REPOSITORY,SIGNING_APP_CLIENT_ID') 'Queue certificate setup rewrote the project certificate or GitHub App PEM.'
+    $src.visibleQueue = $true
+    $src.queueId = 'b'*32
+    Expect-Failure { & $sourceTool @managed } 'does not match the selected private queue'
+    Assert ($src.effects.Count -eq 8) 'A mismatched public queue changed the source settings.'
+    $src.queueId = 'a'*32
+    & $sourceTool @managed -VerifyOnly 6>$null
+    Expect-Failure { & $sourceTool @parameters } 'takes its certificate from the queue'
     # Exercise remote-first administration with a stale/dirty checkout, including revoking the final project and granting again.
     $state.readOnly = $false
     [IO.File]::WriteAllText($markerPath,$stock)

@@ -4,6 +4,14 @@ A source repository builds and retains the original x64 Windows executables. Its
 
 ## Add the source workflow
 
+### Use the queue’s public certificate
+
+In **Projects → Signing environment**, set the **Queue’s public certificate repository** to the repository where the queue administrator published the public certificate. This sets the source repository's Actions variable `SIGNING_CERTIFICATE_REPOSITORY`. During the build the template resolves its `main` revision, reads `signbouncer/certificate.json` at that revision and verifies the public leaf's fingerprint. Retain `public.cer` and its source record with the unsigned build state for all subsequent rounds. The private signer independently enforces its current policy. Ordinary source builds need no credential for the private coordinator.
+
+For an existing integration, adopt the updated `SigningEnvironment.ps1` and the preparation and verification steps in `release.example.yml` before setting the variable. Existing integrations use their `SIGNING_CERTIFICATE_BASE64` secret until explicitly switched. A configured queue publication must succeed. A failed fetch or fingerprint mismatch stops that build. After a cutover, prepare fresh inputs for releases that used the retired leaf.
+
+### Install the workflow
+
 1. Copy `Authenticode.ps1`, `SigningEnvironment.ps1` and `SigningRequest.ps1` into `template/source/` in the application repository. Keep this path so the sample bridge can find its script.
 2. Copy `request-signatures.yml` to `.github/workflows/request-signatures.yml`. In a SignBouncer source checkout the original already lives in `.github/workflows/`. It ships beside this guide in a packaged download.
 3. Copy `release.example.yml` to `.github/workflows/release.yml`. It is a working single-binary example for a Rust package with an x64 binary named `example-app`. Substitute your build commands and executable name in the build and verify jobs. A successful signing rehearsal leaves a verified executable in the workflow artifacts. Add your own publication job behind `needs: verify` and restrict publication to version tags.
@@ -19,7 +27,7 @@ A source repository builds and retains the original x64 Windows executables. Its
 }
 ```
 
-5. Follow SignBouncer's setup guide to protect the source environment and provision the GitHub App. The source repository secret `SIGNING_CERTIFICATE_BASE64` contains only the public DER leaf in Base64. The `signing` environment holds the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. Configure the coordinator's read credential for the new source repository. The source owner can be different from the signing owner.
+5. Follow SignBouncer's setup guide to protect the source environment and provision the GitHub App. Choose the queue’s public certificate repository during setup. For a project still using its own public certificate, setup stores the DER leaf in the `SIGNING_CERTIFICATE_BASE64` repository secret. The `signing` environment holds the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. Configure the coordinator's read credential for the new source repository. The source owner can be different from the signing owner.
 6. Start the worker, then dispatch **Release Build** from `main`. Approve the selected request on the worker. Check the verified artifact before tagging a production release.
 
 From the SignBouncer installation, extracted ZIP or source checkout, this PowerShell block copies the sample into a new application checkout. Set the destination first. Existing workflow files cause the copy to stop so you can merge them by hand.

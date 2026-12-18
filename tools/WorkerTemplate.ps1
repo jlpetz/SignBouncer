@@ -160,7 +160,7 @@ function Get-WorkerTemplateStatus {
         'WaitingConsole.ps1' = @('SigningProgress.ps1','SigningQueue.ps1')
         'SigningWorker.ps1' = @($markerName,'SigningHost.ps1','SigningTools.ps1','SigningProjects.ps1','SigningQueue.ps1','WaitingConsole.ps1')
     }
-    foreach ($path in $liveChecks) { $requirements[$path] = $liveChecks + 'SigningProjects.ps1' + 'SigningProgress.ps1' }
+    foreach ($path in $liveChecks) { $requirements[$path] = $liveChecks + 'SigningProjects.ps1' + 'SigningProgress.ps1' + 'SigningTools.ps1' }
     $requirements['Sign-Files.ps1'] = @('SigningConfirmation.ps1','SigningTools.ps1','SigningProgress.ps1')
     foreach ($path in $requirements.Keys) {
         if ($path -cin ($groups.outdated + $groups.missing) -and ($requirements[$path] | Where-Object { $_ -cin $groups.customized })) {

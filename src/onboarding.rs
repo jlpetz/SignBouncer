@@ -15,6 +15,7 @@ pub(super) mod updates;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Task {
+    QueueCertificate,
     Worker,
     Updates,
     Project,
@@ -26,8 +27,9 @@ enum Task {
     Archive,
 }
 
-const TASKS: [(Task, &str); 9] = [
+const TASKS: [(Task, &str); 10] = [
     (Task::Worker, "Register this worker"),
+    (Task::QueueCertificate, "Queue certificate"),
     (Task::Project, "Check a project or set its App key"),
     (Task::Coordinator, "Create or reuse a private coordinator"),
     (Task::Policy, "Allow a release project"),
@@ -43,6 +45,7 @@ pub(super) enum Field {
     Project,
     Coordinator,
     Certificate,
+    CertificateRepository,
     KeyPath,
     Checkout,
     AppFiles,
@@ -96,6 +99,7 @@ pub(super) struct State {
     coordinator: String,
     checkout: String,
     certificate: String,
+    certificate_repository: String,
     key_path: String,
     app_files: String,
     installer: String,
@@ -109,6 +113,12 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn show_certificate(&mut self) {
+        self.task = Task::QueueCertificate;
+        self.pending = None;
+        self.outcome.clear();
+        self.reader_token.clear();
+    }
     pub(super) fn saved_checkout(&mut self, path: &str) {
         self.checkout = path.to_owned();
         if let Some(name) = configured_coordinator(path) {
@@ -124,6 +134,7 @@ impl State {
             coordinator: configured_coordinator(checkout).unwrap_or_default(),
             checkout: checkout.to_owned(),
             certificate: String::new(),
+            certificate_repository: String::new(),
             key_path: String::new(),
             app_files: String::new(),
             installer: String::new(),
@@ -147,6 +158,7 @@ impl State {
             Field::Coordinator => &mut self.coordinator,
             Field::Checkout => &mut self.checkout,
             Field::Certificate => &mut self.certificate,
+            Field::CertificateRepository => &mut self.certificate_repository,
             Field::KeyPath => &mut self.key_path,
             Field::AppFiles => &mut self.app_files,
             Field::Installer => &mut self.installer,
@@ -172,12 +184,18 @@ impl State {
         {
             return Err("Choose an absolute path for the private checkout.");
         }
-        if op == Action::Source
-            && (self.certificate.trim().is_empty() || self.client_id.trim().is_empty())
-        {
-            return Err(
-                "Select the public code-signing certificate and enter the GitHub App client ID.",
-            );
+        if op == Action::Source {
+            let published = self.certificate_repository.trim();
+            if !published.is_empty() && !valid_repo(published) {
+                return Err("Enter the public certificate repository as owner/repository.");
+            }
+            if self.client_id.trim().is_empty()
+                || (published.is_empty() && self.certificate.trim().is_empty())
+            {
+                return Err(
+                    "Enter the GitHub App client ID and choose the queue’s public certificate repository or a certificate file.",
+                );
+            }
         }
         if op == Action::Key && self.key_path.trim().is_empty() {
             return Err("Choose the GitHub App PEM on this computer.");
@@ -206,6 +224,10 @@ impl State {
             "appFiles":self.files(), "installerFile":self.installer.trim(), "sourceTokenSecret":self.reader_name.trim()
         });
         if op == Action::Source {
+            if !self.certificate_repository.trim().is_empty() {
+                p["certificateRepository"] = self.certificate_repository.trim().into();
+                p["certificatePath"] = Value::Null;
+            }
             p["clientId"] = self.client_id.trim().into();
             p["reviewer"] = self.reviewer.trim().into();
         }
@@ -224,6 +246,10 @@ impl State {
         match op {
             Action::Key => format!(
                 "Verify the selected PEM against {coordinator} and save it in the signing environment for {source}."
+            ),
+            Action::Source if !self.certificate_repository.trim().is_empty() => format!(
+                "Use {} as the certificate repository for {source} and configure its reviewer and dispatch settings.",
+                self.certificate_repository.trim()
             ),
             Action::Source => format!(
                 "Set the public certificate, reviewer, permitted release refs and dispatch settings for {source}."
@@ -344,7 +370,7 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
         }
         _ => {}
     }
-    if s.onboarding.busy() || s.review.is_some() || s.projects.locked() {
+    if s.onboarding.busy() || s.review.is_some() || s.projects.locked() || s.certificate.busy() {
         return;
     }
     let form = &mut s.onboarding;
@@ -363,6 +389,12 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                 form.client_id.clear();
                 form.reviewer.clear();
                 form.certificate.clear();
+                form.certificate_repository.clear();
+            }
+            if matches!(task, ProjectTask::Environment)
+                && let Some(repo) = s.certificate.published_repository(&form.coordinator)
+            {
+                form.certificate_repository = repo.to_owned();
             }
             form.project = project;
             form.pending = None;
@@ -537,7 +569,7 @@ pub(super) fn run(payload: Value) -> Result<String, String> {
     })
 }
 
-fn pick(field: Field) -> Result<Option<String>, String> {
+pub(super) fn pick(field: Field) -> Result<Option<String>, String> {
     let filter = match field {
         Field::KeyPath => "GitHub App private key (*.pem)|*.pem",
         Field::Certificate => {

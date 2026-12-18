@@ -50,6 +50,7 @@ mod tests {
         assert!(bundle.script.is_file());
         for required in [
             "tools/SetupGitHub.ps1",
+            "tools/QueueCertificate.ps1",
             "tools/Configure-Source.ps1",
             "tools/Initialize-Signer.ps1",
             "tools/WorkerTemplate.ps1",

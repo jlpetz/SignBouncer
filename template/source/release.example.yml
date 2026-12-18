@@ -30,13 +30,14 @@ jobs:
       - run: cargo build --release --locked --bin example-app
       - name: Prepare the public signing request
         env:
+          SIGNING_CERTIFICATE_REPOSITORY: ${{ vars.SIGNING_CERTIFICATE_REPOSITORY }}
           SIGNING_CERTIFICATE_BASE64: ${{ secrets.SIGNING_CERTIFICATE_BASE64 }}
         run: |
           . ./template/source/SigningEnvironment.ps1
           . ./template/source/Authenticode.ps1
           $null = New-Item -Type Directory original
           Copy-Item -LiteralPath ./target/release/example-app.exe -Destination original
-          $cer = Join-Path $env:RUNNER_TEMP 'public.cer'
+          $cer = Join-Path $PWD 'public.cer'
           Write-ReleaseCertificate $cer
           New-ReleaseSigningTemplates (Find-ReleaseSignTool) @('example-app.exe') (Resolve-Path original).Path "$PWD/request" $cer
       - id: state
@@ -46,6 +47,7 @@ jobs:
           path: |
             original/
             request/
+            public.cer*
           if-no-files-found: error
           retention-days: 30
       - id: input
@@ -89,14 +91,12 @@ jobs:
           path: signatures
       - name: Attach, timestamp and verify the application
         env:
-          SIGNING_CERTIFICATE_BASE64: ${{ secrets.SIGNING_CERTIFICATE_BASE64 }}
           EXPECTED_LEAF: ${{ needs.sign-app.outputs.certificate-sha256 }}
         run: |
           . ./template/source/SigningEnvironment.ps1
           . ./template/source/Authenticode.ps1
           $tool = Find-ReleaseSignTool
-          $cer = Join-Path $env:RUNNER_TEMP 'public.cer'
-          Write-ReleaseCertificate $cer
+          $cer = Join-Path $PWD 'state/public.cer'
           Complete-ReleaseSigningBatch $tool @('example-app.exe') "$PWD/state/original" "$PWD/state/request" "$PWD/signatures" "$PWD/signed" $cer $env:EXPECTED_LEAF
           Assert-SigningOnlyChange "$PWD/state/original/example-app.exe" "$PWD/signed/example-app.exe"
           Assert-TrustedSignature "$PWD/signed/example-app.exe" $tool $env:EXPECTED_LEAF

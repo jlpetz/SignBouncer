@@ -211,6 +211,7 @@ fn coordinator(s: &Console) -> Option<String> {
 
 fn changes_allowed(s: &Console) -> bool {
     s.review.is_none()
+        && !s.certificate.busy()
         && s.batch.is_empty()
         && !s.onboarding.busy()
         && matches!(s.active, None | Some((Mode::Status | Mode::Queue, _)))
