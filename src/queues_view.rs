@@ -129,7 +129,7 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
     if let Some(draft) = &state.add {
         parts.push(card(StackPanel::new().spacing(8.).children((
             bold("Add a signing queue",18.),
-            muted("Choose the local checkout of a private coordinator. Each queue needs its own checkout and runner storage folder."),
+            muted("Choose a trusted private coordinator. Its worker runs as your Windows user with your GitHub login. Give each queue its own checkout and runner storage folder."),
             Grid::new().columns([GridLength::STAR,GridLength::Auto]).column_spacing(8.).children((
                 TextBox::new().header("Private coordinator checkout").automation_id("queue-checkout")
                     .placeholder_text(r"C:\Signing\team-coordinator").text(&draft.worker_checkout)

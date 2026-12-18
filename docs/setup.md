@@ -171,6 +171,8 @@ Each queue has its own UTF-8 JSON archive. The original queue keeps `%LOCALAPPDA
 
 A queue is a private GitHub coordinator with its own authorized projects, signing policy and runner registration. Several projects can continue sharing one queue. Use another queue when you want an independent project list or certificate.
 
+Every coordinator added on this PC can run worker code as the current Windows user and use that user’s GitHub CLI login. Add coordinators whose administrators you trust with that access. Teams that need separate credentials can use separate signing accounts or PCs.
+
 1. Open **Queues** on the signing PC. Your existing coordinator appears on the first launch after upgrading from 0.2.4. If its checkout moved, use **Worker setup** to reconnect it.
 2. For another existing coordinator, choose **Add queue**, select its local checkout, enter the worker name and choose **Save queue**. If you still need a checkout, **Create or reuse a private coordinator** in Setup can prepare it. Every queue needs its own checkout and runner storage directory. New coordinator setup chooses a separate storage directory automatically. If two existing coordinators use the same one, keep the directory for its registered queue and give the other coordinator a distinct `storageDirectory` in its reviewed `signing-host.json`, then register that worker.
 3. Choose **Use queue**. On the first use of a queue on this PC, open **Worker setup** and register the runner. The sidebar checks the inserted card against this queue. **Projects** shows its allowlist and **Archive** its release history. **Trace** records the queue with worker events.
