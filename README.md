@@ -2,9 +2,11 @@
 
 ![SignBouncer](docs/images/signbouncer-banner.svg)
 
-SignBouncer is a Windows 11 desktop app that brings release signing requests from multiple GitHub projects into one shared queue. On the PC with your YubiKey, open **Waiting** to review each build and its changes, then approve one release or several at once. Before each signing round, the app lists the files and asks you to confirm that it can use the key. Each project’s release workflow keeps its executables and receives a small signature file for each one.
+SignBouncer is a Windows 11 desktop app that brings release signing requests from multiple GitHub projects into shared signing queues. On the PC with your YubiKey, **Waiting** shows requests from all your saved queues, with the active queue first. Review the build and its changes, then approve one or more releases from that queue. Before each signing round, the app lists the files and asks you to confirm that it can use the key. Each project’s release workflow keeps its executables and receives a small signature file for each one.
 
-![Waiting filtered to two Orbit releases, with separate waiting and submission times and links to each build](docs/screenshots/waiting.png)
+![Waiting with the Signal Monitor release selected and a request from a second signing queue](docs/screenshots/waiting.png)
+
+*This 0.2.5 preview shows two queues. In the released layout, requests from inactive queues share an **Other queues** section, and each request has its own **Use queue** button.*
 
 ## Get the app
 
@@ -26,6 +28,12 @@ To explore the real interface with sample data, open PowerShell in the extracted
 ```
 
 The screenshots use sample projects and illustrative update notices from the desktop demo.
+
+## Work with several signing queues
+
+Open **Queues** to add a private coordinator’s local checkout, select the active queue or choose which one to open at startup. An existing installation picks up its original queue automatically. **Projects**, **Archive** and the sidebar’s **Signing Key/Cert** follow the active queue. **Waiting** shows the other saved queues as well. Choose **Use queue** to review their requests for signing. [Set up and switch queues](docs/setup.md#work-with-several-signing-queues)
+
+![Queues showing two private coordinators with one active and a startup preference](docs/screenshots/queues.png)
 
 ## Connect a worker
 

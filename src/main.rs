@@ -11,9 +11,11 @@ mod onboarding;
 mod progress;
 mod projects;
 mod queue_certificate;
+mod queues;
 mod release_filter;
 mod setup_bundle;
 mod views;
+mod waiting_queues;
 
 use backend::{Job, Mode};
 use chrono::{DateTime, Utc};
@@ -28,6 +30,7 @@ enum Page {
     Waiting,
     Archive,
     Projects,
+    Queues,
     Trace,
     Setup,
 }
@@ -40,6 +43,7 @@ struct Options {
 enum Msg {
     WindowSize(WindowSize),
     Certificate(queue_certificate::Message),
+    Queues(queues::Message),
     CheckAppUpdate,
     AppUpdateResult(app_update::Status),
     OpenAppRelease,
@@ -55,24 +59,27 @@ enum Msg {
     Name(String),
     Setup,
     WaitingFilter(String),
-    Choose(Identity, bool),
-    Review(Mode),
-    Retry(Identity),
-    Dismiss(Identity),
+    WaitingQueues(waiting_queues::Message),
+    Choose(String, Identity, bool),
+    Review(String, Mode),
+    Retry(String, Identity),
+    Dismiss(String, Identity),
     ProgressTick,
-    Confirm,
+    Confirm(String),
     Back,
     Stop,
-    Link(Identity, bool),
-    TraceFilter(Option<Identity>),
+    Link(String, Identity, bool),
+    TraceFilter(Option<(String, Identity)>),
     OpenLogFolder,
     OpenLogFile,
-    Event(Option<Identity>, Event),
-    Finished(Result<(), String>),
+    Event(u64, Option<Identity>, Event),
+    Finished(u64, Result<(), String>),
 }
 
 struct Console {
+    queues: queues::State,
     sidebar_height: f64,
+    worker_generation: u64,
     certificate: queue_certificate::State,
     app_update: app_update::Status,
     app_update_timer: Option<ComponentTimer>,
@@ -99,6 +106,7 @@ struct Console {
     queue_retention: Option<(archive::Retention, bool)>,
     queue_policy_generation: u64,
     waiting_filter: String,
+    waiting_queues: waiting_queues::State,
     selected: HashSet<Identity>,
     review: Option<(Mode, Vec<Release>)>,
     batch: VecDeque<Release>,
@@ -107,7 +115,7 @@ struct Console {
     stopped: bool,
     lines: VecDeque<Line>,
     first_line: u64,
-    trace_filter: Option<Identity>,
+    trace_filter: Option<(String, Identity)>,
     trace_scroll: ElementRef<ScrollView>,
 }
 
@@ -132,6 +140,82 @@ fn selected_for_review<'a>(
 }
 
 impl Console {
+    fn active_coordinator(&self) -> &str {
+        self.queues.active().map_or("", |p| p.coordinator.as_str())
+    }
+
+    fn can_switch_queue(&self) -> bool {
+        matches!(self.active, None | Some((Mode::Status | Mode::Queue, _)))
+            && self.review.is_none()
+            && self.batch.is_empty()
+            && !self.onboarding.busy()
+            && !self.projects.locked()
+            && !self.certificate.busy()
+            && !self.history.saving_policy()
+    }
+
+    fn reset_queue(&mut self, config: Config) {
+        self.worker_generation += 1;
+        if let Some(job) = self.job.take() {
+            job.stop();
+        }
+        self.active = None;
+        self.timer = None;
+        self.progress = None;
+        self.progress_timer = None;
+        self.last_signing_failure = None;
+        self.selected.clear();
+        self.review = None;
+        self.batch.clear();
+        self.incoming.clear();
+        self.queue_retention = None;
+        self.releases.clear();
+        self.stopped = false;
+        self.connected = false;
+        self.compatibility_error = None;
+        self.required_app_version = None;
+        self.account.clear();
+        self.notice.clear();
+        self.status = "Checking signing queue".into();
+        self.draft = config.clone();
+        self.config = config;
+        let queue = self.active_coordinator().to_owned();
+        self.history.switch(self.demo, &queue);
+        self.projects.switch(self.demo, &queue);
+        // Keep the monotonically increasing revision generation so a late template check cannot
+        // populate the newly selected queue. Discard old forms and any unsubmitted credentials.
+        self.onboarding
+            .switch_queue(&self.config.worker_checkout, &queue);
+        self.certificate.reset();
+        if self.demo {
+            self.releases = waiting_queues::demo_releases(&queue, Utc::now());
+            self.connected = !queue.is_empty();
+        }
+        if queue.is_empty() {
+            self.status = "Choose a signing queue".into();
+        } else {
+            self.trace(Utc::now(), format!("Selected signing queue {queue}."));
+        }
+    }
+
+    fn switch_queue(&mut self, config: Config, cx: &ComponentContext<Self>) {
+        self.reset_queue(config);
+        if !self.active_coordinator().is_empty() && self.config.validate().is_ok() {
+            self.refresh(cx);
+            let _ = cx
+                .sender()
+                .send(Msg::Certificate(queue_certificate::Message::Check));
+            if self.page == Page::Projects {
+                projects::update(self, projects::Message::Refresh, cx);
+            }
+        } else {
+            if let Some(profile) = self.queues.active() {
+                self.draft = profile.config.clone();
+            }
+            self.page = Page::Queues;
+        }
+    }
+
     fn signing_enabled(&self) -> bool {
         self.connected
             && !self.certificate.busy()
@@ -141,10 +225,13 @@ impl Console {
     }
     fn retain_visible_selection(&mut self) {
         if !self.selected.is_empty() {
-            self.selected =
-                selected_for_review(&self.releases, &self.selected, &self.waiting_filter)
-                    .map(Release::identity)
-                    .collect();
+            self.selected = selected_for_review(
+                &self.releases,
+                &self.selected,
+                waiting_queues::queue_query(&self.waiting_filter, waiting_queues::active(self)),
+            )
+            .map(Release::identity)
+            .collect();
         }
     }
 
@@ -153,19 +240,35 @@ impl Console {
     }
 
     fn trace_for(&mut self, request: Option<Identity>, at: DateTime<Utc>, text: impl Into<String>) {
+        let queue = self.active_coordinator().to_owned();
+        self.trace_queue(&queue, request, at, text);
+    }
+
+    fn trace_queue(
+        &mut self,
+        queue: &str,
+        request: Option<Identity>,
+        at: DateTime<Utc>,
+        text: impl Into<String>,
+    ) {
         let text = text.into();
         if !self.demo {
             if let Some(id) = &request {
-                log::info!(target: "signbouncer::worker", "event={} repo={} run={} attempt={} {text}", at.to_rfc3339(), id.0, id.1, id.2);
+                log::info!(target: "signbouncer::worker", "event={} queue={queue} repo={} run={} attempt={} {text}", at.to_rfc3339(), id.0, id.1, id.2);
             } else {
-                log::info!(target: "signbouncer::worker", "event={} {text}", at.to_rfc3339());
+                log::info!(target: "signbouncer::worker", "event={} queue={queue} {text}", at.to_rfc3339());
             }
         }
         if self.lines.len() >= 500 {
             self.lines.pop_front();
             self.first_line += 1;
         }
-        self.lines.push_back(Line { at, text, request });
+        self.lines.push_back(Line {
+            at,
+            text,
+            request,
+            queue: queue.to_owned(),
+        });
     }
 
     fn issue(&mut self, text: impl Into<String>) {
@@ -208,7 +311,23 @@ impl Console {
             self.schedule(cx);
             return;
         }
+        if matches!(
+            mode,
+            Mode::Sign | Mode::Setup | Mode::Reject | Mode::Retry | Mode::Dismiss
+        ) && let Err(error) = self
+            .queues
+            .active()
+            .ok_or_else(|| "Select a signing queue.".to_owned())
+            .and_then(|profile| self.queues.verified(profile, self.demo))
+        {
+            self.batch.clear();
+            self.issue(error);
+            self.schedule(cx);
+            return;
+        }
         self.timer = None;
+        self.worker_generation += 1;
+        let generation = self.worker_generation;
         self.active = Some((mode, item.clone()));
         if mode == Mode::Queue {
             self.projects.begin_queue();
@@ -277,13 +396,13 @@ impl Console {
                     self.incoming = self.releases.clone();
                 }
             }
-            _ = cx.sender().send(Msg::Finished(Ok(())));
+            _ = cx.sender().send(Msg::Finished(generation, Ok(())));
             return;
         }
         let job = match Job::new() {
             Ok(v) => v,
             Err(e) => {
-                _ = cx.sender().send(Msg::Finished(Err(e)));
+                _ = cx.sender().send(Msg::Finished(generation, Err(e)));
                 return;
             }
         };
@@ -291,10 +410,16 @@ impl Console {
         let config = self.config.clone();
         let sender = cx.completion();
         let request = item.as_ref().map(Release::identity);
+        let coordinator = self.active_coordinator().to_owned();
         cx.spawn_background(move |_| {
-            Msg::Finished(backend::run(mode, &config, item.as_ref(), &job, |e| {
-                let _ = sender.clone().complete(Msg::Event(request.clone(), e));
-            }))
+            Msg::Finished(
+                generation,
+                backend::run(mode, &config, &coordinator, item.as_ref(), &job, |e| {
+                    let _ = sender
+                        .clone()
+                        .complete(Msg::Event(generation, request.clone(), e));
+                }),
+            )
         });
     }
 
@@ -394,9 +519,10 @@ impl Console {
                         if let Some((limits, can_edit)) = self.queue_retention.take() {
                             self.history.observe_retention(limits, can_edit, false);
                         } else {
-                            self.history.set_legacy_coordinator(&self.config);
+                            self.history.set_legacy_coordinator();
                         }
                     }
+                    waiting_queues::sort_releases(&mut self.incoming);
                     self.releases = std::mem::take(&mut self.incoming);
                     self.history.observe_failures(&self.releases, self.demo);
                     self.history.sync(&self.config, self.demo, false, cx);
@@ -445,40 +571,44 @@ impl Component for Console {
     type Input = Options;
     type Message = Msg;
     fn create(input: &Options, cx: &ComponentContext<Self>) -> Self {
-        let loaded = if input.demo {
-            Ok(Config {
-                worker_checkout: r"C:\Signing\worker".into(),
-                worker_name: "WORKSTATION-01".into(),
-            })
+        let mut queues = if input.demo {
+            queues::State::demo()
         } else {
-            Config::load()
+            queues::State::load()
         };
-        let error = loaded
-            .as_ref()
-            .err()
-            .map(|e| format!("Cannot read worker settings. {e}"));
-        let config = loaded.unwrap_or_else(|_| Config::initial());
-        let default_page = if config.worker_checkout.is_empty() {
+        let config = queues.startup_config(input.demo);
+        let draft = queues
+            .active()
+            .map_or_else(|| config.clone(), |p| p.config.clone());
+        let default_page = if !queues.feedback.is_empty() {
+            Page::Queues
+        } else if config.worker_checkout.is_empty() {
             Page::Setup
         } else {
             Page::Waiting
         };
-        let (releases, lines) = if input.demo {
+        let (mut releases, lines) = if input.demo {
             model::sample(Utc::now())
         } else {
             (vec![], vec![])
         };
+        waiting_queues::sort_releases(&mut releases);
         let mut console = Self {
             sidebar_height: 740.,
+            worker_generation: 0,
             certificate: queue_certificate::State::new(input.demo),
             app_update: app_update::Status::Checking,
             app_update_timer: None,
-            history: archive_page::History::new(input.demo),
-            projects: projects::State::new(input.demo, &config.worker_checkout),
+            history: archive_page::History::new(
+                input.demo,
+                queues.active().map_or("", |p| p.coordinator.as_str()),
+            ),
+            projects: projects::State::new(input.demo),
             onboarding: onboarding::State::from_checkout(&config.worker_checkout),
             demo: input.demo,
             page: input.page.unwrap_or(default_page),
-            draft: config.clone(),
+            queues,
+            draft,
             config,
             connected: input.demo,
             compatibility_error: None,
@@ -504,6 +634,7 @@ impl Component for Console {
             queue_retention: None,
             queue_policy_generation: 0,
             waiting_filter: String::new(),
+            waiting_queues: waiting_queues::State::default(),
             selected: HashSet::new(),
             review: None,
             batch: VecDeque::new(),
@@ -526,9 +657,6 @@ impl Component for Console {
         } else {
             cx.spawn_background(|_| Msg::AppUpdateResult(app_update::check()));
         }
-        if let Some(e) = error {
-            console.issue(e);
-        }
         if input.demo {
             let revision = onboarding::updates::Revisions::new(
                 &console.config.worker_checkout,
@@ -550,12 +678,16 @@ impl Component for Console {
         let _ = cx
             .sender()
             .send(Msg::Certificate(queue_certificate::Message::Tick));
+        waiting_queues::profiles_changed(&mut console, cx);
         console
     }
 
     fn update(&mut self, msg: Msg, cx: &ComponentContext<Self>) {
         match msg {
+            Msg::Event(generation, _, _) | Msg::Finished(generation, _)
+                if generation != self.worker_generation => {}
             Msg::WindowSize(size) => self.sidebar_height = size.height.max(0.),
+            Msg::Queues(message) => queues::update(self, message, cx),
             Msg::Certificate(message) => queue_certificate::update(self, message, cx),
             Msg::CheckAppUpdate => {
                 if !self.demo && self.app_update != app_update::Status::Checking {
@@ -620,7 +752,12 @@ impl Component for Console {
                     self.history.sync(&self.config, self.demo, true, cx);
                 }
             }
-            Msg::Refresh | Msg::Tick => self.refresh(cx),
+            Msg::Refresh => {
+                waiting_queues::refresh(self, cx);
+                self.refresh(cx);
+            }
+            Msg::Tick => self.refresh(cx),
+            Msg::WaitingQueues(message) => waiting_queues::update(self, message, cx),
             Msg::Listening => {
                 self.listening = !self.listening;
                 self.trace(
@@ -632,8 +769,10 @@ impl Component for Console {
                     },
                 );
                 if self.listening {
+                    waiting_queues::refresh(self, cx);
                     self.refresh(cx);
                 } else {
+                    waiting_queues::pause(self);
                     self.timer = None;
                     if self.active.is_none() {
                         self.status = "Paused".into();
@@ -643,50 +782,21 @@ impl Component for Console {
             Msg::Checkout(value) => self.draft.worker_checkout = value,
             Msg::Name(value) => self.draft.worker_name = value,
             Msg::Setup => {
-                if self.active.is_some()
-                    || self.certificate.busy()
-                    || self.review.is_some()
-                    || self.onboarding.busy()
-                    || self.projects.locked()
-                {
+                if !self.can_switch_queue() || self.active.is_some() {
                     return;
                 }
                 if let Err(e) = self.draft.validate() {
                     self.issue(e);
                     return;
                 }
-                if !self.demo
-                    && let Err(e) = self.draft.save()
-                {
+                let config = self.draft.clone();
+                if let Err(e) = self.queues.save_worker(config.clone(), self.demo) {
                     self.issue(format!("Cannot save worker settings. {e}"));
                     return;
                 }
-                if self.config.worker_checkout != self.draft.worker_checkout
-                    || self.config.worker_name != self.draft.worker_name
-                {
-                    self.certificate.reset();
-                }
-                if self.config.worker_checkout != self.draft.worker_checkout {
-                    self.last_signing_failure = None;
-                    self.projects.reset(&self.draft.worker_checkout);
-                    self.history.reset_coordinator();
-                    onboarding::updates::set_revisions(self, None, cx);
-                    self.compatibility_error = None;
-                    self.required_app_version = None;
-                }
-                self.config = self.draft.clone();
-                self.history.stop();
-                self.history.invalidate();
-                self.onboarding.saved_checkout(&self.config.worker_checkout);
-                self.selected.clear();
-                self.releases.clear();
-                if self.demo {
-                    self.releases = model::sample(Utc::now()).0;
-                }
-                self.connected = false;
-                self.account.clear();
-                self.notice.clear();
+                self.reset_queue(config);
                 self.start(Mode::Setup, None, cx);
+                waiting_queues::profiles_changed(self, cx);
             }
             Msg::WaitingFilter(value) => {
                 if self.review.is_none() && self.waiting_filter != value {
@@ -694,10 +804,16 @@ impl Component for Console {
                     self.retain_visible_selection();
                 }
             }
-            Msg::Choose(id, on) => {
-                if self.signing_enabled() && self.active.is_none() && self.review.is_none() {
+            Msg::Choose(queue, id, on) => {
+                if waiting_queues::is_active(self, &queue)
+                    && self.signing_enabled()
+                    && self.active.is_none()
+                    && self.review.is_none()
+                {
                     if on {
-                        let filter = crate::release_filter::Filter::new(&self.waiting_filter);
+                        let filter = crate::release_filter::Filter::new(
+                            waiting_queues::queue_query(&self.waiting_filter, &queue),
+                        );
                         if self.releases.iter().any(|r| {
                             r.identity() == id && !r.retryable() && filter.matches_release(r)
                         }) {
@@ -708,26 +824,31 @@ impl Component for Console {
                     }
                 }
             }
-            Msg::Review(mode) => {
-                if !self.signing_enabled()
+            Msg::Review(queue, mode) => {
+                if !waiting_queues::is_active(self, &queue)
+                    || !self.signing_enabled()
                     || self.active.is_some()
                     || self.review.is_some()
                     || self.onboarding.busy()
                 {
                     return;
                 }
-                let items: Vec<_> =
-                    selected_for_review(&self.releases, &self.selected, &self.waiting_filter)
-                        .cloned()
-                        .collect();
+                let items: Vec<_> = selected_for_review(
+                    &self.releases,
+                    &self.selected,
+                    waiting_queues::queue_query(&self.waiting_filter, &queue),
+                )
+                .cloned()
+                .collect();
                 if !items.is_empty() {
                     self.timer = None;
                     self.review = Some((mode, items));
                 }
             }
-            Msg::Retry(ref id) | Msg::Dismiss(ref id) => {
-                let dismiss = matches!(msg, Msg::Dismiss(_));
-                if self.signing_enabled()
+            Msg::Retry(ref queue, ref id) | Msg::Dismiss(ref queue, ref id) => {
+                let dismiss = matches!(msg, Msg::Dismiss(..));
+                if waiting_queues::is_active(self, queue)
+                    && self.signing_enabled()
                     && self.active.is_none()
                     && self.review.is_none()
                     && !self.onboarding.busy()
@@ -750,8 +871,9 @@ impl Component for Console {
                 self.review = None;
                 self.schedule(cx);
             }
-            Msg::Confirm => {
-                if let Some((mode, items)) = self.review.take()
+            Msg::Confirm(queue) => {
+                if waiting_queues::is_active(self, &queue)
+                    && let Some((mode, items)) = self.review.take()
                     && self.signing_enabled()
                 {
                     self.batch = items.into();
@@ -779,12 +901,8 @@ impl Component for Console {
                     self.finish(Ok(()), cx);
                 }
             }
-            Msg::Link(id, changes) => {
-                if let Some(r) = self
-                    .releases
-                    .iter()
-                    .find(|r| r.identity() == id && r.valid())
-                {
+            Msg::Link(queue, id, changes) => {
+                if let Some(r) = waiting_queues::link(self, &queue, &id) {
                     let url = if changes {
                         r.changes_link()
                     } else {
@@ -800,6 +918,7 @@ impl Component for Console {
                 }
             }
             Msg::Event(
+                _,
                 request,
                 Event::Trace {
                     message,
@@ -827,7 +946,7 @@ impl Component for Console {
                 };
                 self.trace_for(request, at, message)
             }
-            Msg::Event(Some(request), Event::Progress(update)) => {
+            Msg::Event(_, Some(request), Event::Progress(update)) => {
                 if let Some((Mode::Sign, Some(r))) = &self.active
                     && request == r.identity()
                     && update.repository == r.repository
@@ -855,8 +974,9 @@ impl Component for Console {
                     }
                 }
             }
-            Msg::Event(None, Event::Progress(_)) => {}
+            Msg::Event(_, None, Event::Progress(_)) => {}
             Msg::Event(
+                _,
                 _,
                 Event::Retention {
                     days,
@@ -883,6 +1003,7 @@ impl Component for Console {
                         }
                         let update = progress.demo_next(r);
                         let _ = cx.sender().send(Msg::Event(
+                            self.worker_generation,
                             Some(r.identity()),
                             Event::Progress(Box::new(update)),
                         ));
@@ -892,6 +1013,7 @@ impl Component for Console {
                 }
             }
             Msg::Event(
+                _,
                 _,
                 Event::Status {
                     connected,
@@ -951,7 +1073,7 @@ impl Component for Console {
                     self.notice = message;
                 }
             }
-            Msg::Event(_, Event::Item(item)) => {
+            Msg::Event(_, _, Event::Item(item)) => {
                 if self.projects.queue_allows(&item.repository)
                     && !self
                         .incoming
@@ -962,8 +1084,8 @@ impl Component for Console {
                 }
             }
             // Archive sync receives records on its own read-only channel.
-            Msg::Event(_, Event::Archived(_)) => {}
-            Msg::Finished(result) => self.finish(result, cx),
+            Msg::Event(_, _, Event::Archived(_)) => {}
+            Msg::Finished(_, result) => self.finish(result, cx),
         }
     }
     fn view(&self, _: &Options, cx: &mut ViewContext<Self>) -> View {
@@ -982,6 +1104,7 @@ fn main() {
                 "waiting" => Some(Page::Waiting),
                 "archive" => Some(Page::Archive),
                 "projects" => Some(Page::Projects),
+                "queues" => Some(Page::Queues),
                 "trace" => Some(Page::Trace),
                 "setup" => Some(Page::Setup),
                 _ => None,

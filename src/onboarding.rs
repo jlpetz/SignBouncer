@@ -119,11 +119,12 @@ impl State {
         self.outcome.clear();
         self.reader_token.clear();
     }
-    pub(super) fn saved_checkout(&mut self, path: &str) {
-        self.checkout = path.to_owned();
-        if let Some(name) = configured_coordinator(path) {
-            self.coordinator = name;
-        }
+    pub(super) fn switch_queue(&mut self, checkout: &str, coordinator: &str) {
+        let mut updates = std::mem::take(&mut self.updates);
+        updates.replace_revisions(None);
+        *self = Self::from_checkout(checkout);
+        self.coordinator = coordinator.into();
+        self.updates = updates;
     }
 
     pub(super) fn from_checkout(checkout: &str) -> Self {
@@ -326,7 +327,6 @@ pub(super) enum ProjectTask {
 #[derive(Clone)]
 pub(super) enum Message {
     Updates(updates::Message),
-    Project(String),
     ProjectTask(ProjectTask, String, String),
     CoordinatorSetup,
     Task(usize),
@@ -375,7 +375,10 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
     }
     let form = &mut s.onboarding;
     let op = match msg {
-        Message::ProjectTask(task, coordinator, project) => {
+        Message::ProjectTask(task, queue, project) => {
+            let Some(profile) = s.queues.active_for(&queue) else {
+                return;
+            };
             s.page = Page::Setup;
             form.task = match task {
                 ProjectTask::Add => Task::Policy,
@@ -384,7 +387,8 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                 ProjectTask::Rehearse => Task::Workflow,
             };
             form.checkout = s.config.worker_checkout.clone();
-            form.coordinator = coordinator;
+            // Use the canonical profile spelling for the GitHub request.
+            form.coordinator = profile.coordinator.clone();
             if form.project != project {
                 form.client_id.clear();
                 form.reviewer.clear();
@@ -406,16 +410,6 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                 form.installer.clear();
                 form.reader_name = "SIGNING_SOURCE_READ_TOKEN".into();
             }
-            return;
-        }
-        Message::Project(project) => {
-            s.page = Page::Setup;
-            form.task = Task::Project;
-            form.project = project;
-            form.saved_checkout(&s.config.worker_checkout);
-            form.outcome.clear();
-            form.pending = None;
-            form.reader_token.clear();
             return;
         }
         Message::CoordinatorSetup => {
@@ -571,6 +565,7 @@ pub(super) fn run(payload: Value) -> Result<String, String> {
 
 pub(super) fn pick(field: Field) -> Result<Option<String>, String> {
     let filter = match field {
+        Field::Checkout => "",
         Field::KeyPath => "GitHub App private key (*.pem)|*.pem",
         Field::Certificate => {
             "Public code-signing certificate (*.cer;*.crt;*.pem)|*.cer;*.crt;*.pem"
@@ -581,11 +576,13 @@ pub(super) fn pick(field: Field) -> Result<Option<String>, String> {
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
-$dialog = [Windows.Forms.OpenFileDialog]::new()
+$folder = [string]::IsNullOrEmpty($env:SIGNBOUNCER_FILE_FILTER)
+$dialog = if ($folder) { [Windows.Forms.FolderBrowserDialog]::new() } else { [Windows.Forms.OpenFileDialog]::new() }
 try {
-    $dialog.Filter = $env:SIGNBOUNCER_FILE_FILTER
+    if ($folder) { $dialog.Description = 'Select the private coordinator checkout.' }
+    else { $dialog.Filter = $env:SIGNBOUNCER_FILE_FILTER }
     if ($dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) {
-        [Console]::Write($dialog.FileName)
+        if ($folder) { [Console]::Write($dialog.SelectedPath) } else { [Console]::Write($dialog.FileName) }
     }
 } finally { $dialog.Dispose() }
 "#;

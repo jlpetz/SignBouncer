@@ -13,6 +13,8 @@ const CARD_MAX_AGE: Duration = Duration::from_secs(12);
 
 #[path = "queue_certificate_view.rs"]
 mod controls;
+#[path = "certificate_renewal.rs"]
+mod renewal;
 pub(super) use controls::{dialog_host, setup, sidebar};
 
 #[derive(Clone, Deserialize)]
@@ -116,6 +118,25 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    fn from_profile(p: &crate::queues::Profile) -> Self {
+        Self {
+            repo: p.coordinator.clone(),
+            checkout: p.config.worker_checkout.clone(),
+            worker: p.config.worker_name.clone(),
+        }
+    }
+    fn verify(&self) -> Result<(), String> {
+        if !onboarding::valid_repo(&self.repo)
+            || self.checkout.is_empty()
+            || self.worker.trim().is_empty()
+            || onboarding::configured_coordinator(&self.checkout).as_deref() != Some(&self.repo)
+        {
+            return Err(
+                "The saved queue and checkout no longer match. Check the profile in Queues.".into(),
+            );
+        }
+        Ok(())
+    }
     fn payload(&self, action: &str) -> Value {
         json!({"action":action,"coordinator":self.repo,"checkout":self.checkout,"workerName":self.worker,
             "appVersion":env!("CARGO_PKG_VERSION")})
@@ -134,11 +155,7 @@ pub(super) enum Message {
     Select(String),
     Pick,
     Picked(Result<Option<CardCert>, String>),
-    Publication(String),
-    Review,
-    Reviewed(Result<Box<Review>, String>),
-    Apply,
-    Applied(Result<(Policy, String), String>),
+    Renewal(renewal::Message),
     Cancel,
     Link(String),
 }
@@ -165,8 +182,7 @@ pub(super) struct State {
     loaded: Option<Instant>,
     prompt: Option<CardCert>,
     proposed: Option<CardCert>,
-    publication: String,
-    review: Option<Review>,
+    renewal: renewal::Batch,
     feedback: String,
     work: Option<Work>,
 }
@@ -187,33 +203,17 @@ impl State {
             loaded: None,
             prompt: None,
             proposed: None,
-            publication: String::new(),
-            review: None,
+            renewal: renewal::Batch::default(),
             feedback: String::new(),
             work: None,
         };
         if demo {
             let sample = demo_cert();
-            state.binding = Some(Binding {
-                repo: "northstar-labs/signing".into(),
-                checkout: r"C:\Signing\worker".into(),
-                worker: "WORKSTATION-01".into(),
-            });
-            state.policy = Some(Policy {
-                coordinator: "northstar-labs/signing".into(),
-                policy_sha: "a".repeat(40),
-                certificate_sha256: sample.sha256.clone(),
-                certificate_repository: "northstar-labs/signing-certificates".into(),
-                holder: sample.holder.clone(),
-                not_before: Some(sample.not_before),
-                not_after: Some(sample.not_after),
-                can_write: true,
-                published: true,
-                local_policy_current: true,
-                tools_ready: true,
-                worker_registered: true,
-                worker_issue: String::new(),
-            });
+            if let Some(profile) = crate::queues::State::demo().active() {
+                let binding = Binding::from_profile(profile);
+                state.policy = Some(renewal::demo_policy(&binding));
+                state.binding = Some(binding);
+            }
             state.snapshot = Some(Ok(Snapshot {
                 cards_present: true,
                 complete: true,
@@ -237,8 +237,7 @@ impl State {
     fn clear_form(&mut self) {
         self.proposed = None;
         self.prompt = None;
-        self.review = None;
-        self.publication.clear();
+        self.renewal = renewal::Batch::default();
         self.feedback.clear();
     }
     pub(super) fn saving(&self) -> bool {
@@ -256,7 +255,7 @@ impl State {
     pub(super) fn revision_changed(&mut self) {
         self.loaded = None;
         self.read_for = None;
-        self.review = None;
+        self.renewal.invalidate();
         if !self.saving() {
             self.policy_error = "Checking the updated queue policy…".into();
         }
@@ -283,14 +282,6 @@ impl State {
             .and_then(|c| self.card(&c.sha256).map(|found| (c, found)))
             .is_some_and(|(c, found)| {
                 c.der_base64 == found.der_base64 && valid_now(found, Utc::now())
-            })
-    }
-    fn publication(&self) -> &str {
-        self.policy
-            .as_ref()
-            .filter(|p| !p.certificate_repository.is_empty())
-            .map_or(self.publication.trim(), |p| {
-                p.certificate_repository.as_str()
             })
     }
 }
@@ -327,16 +318,11 @@ fn idle(s: &Console) -> bool {
 }
 fn editable(s: &Console) -> bool {
     idle(s)
-        && s.connected
-        && s.compatibility_error.is_none()
         && s.certificate.work.is_none()
-        && s.certificate.policy_error.is_empty()
-        && s.certificate.policy.as_ref().is_some_and(|p| p.can_write)
-}
-fn can_review(s: &Console) -> bool {
-    editable(s)
-        && s.certificate.candidate_present()
-        && onboarding::valid_repo(s.certificate.publication())
+        && s.queues
+            .profiles()
+            .iter()
+            .any(|p| !p.coordinator.is_empty())
 }
 
 fn schedule(s: &mut Console, cx: &ComponentContext<Console>) {
@@ -349,7 +335,7 @@ fn request<T: DeserializeOwned>(input: Value) -> Result<T, String> {
         .map_err(|_| "The certificate tool returned an unreadable response.".into())
 }
 
-fn apply_reviewed(input: Value, cert: &CardCert, queue: &str) -> Result<(Policy, String), String> {
+fn confirm_card(cert: &CardCert) -> Result<(), String> {
     // The key or RDP session may have changed since the review opened.
     let started = Instant::now();
     let observation = card_probe::scan()?;
@@ -363,6 +349,10 @@ fn apply_reviewed(input: Value, cert: &CardCert, queue: &str) -> Result<(Policy,
     }) {
         return Err("The reviewed certificate is no longer available on the key. Reconnect it and review the replacement again.".into());
     }
+    Ok(())
+}
+
+fn apply_reviewed(input: Value, cert: &CardCert, queue: &str) -> Result<(Policy, String), String> {
     let result: Applied = request(input)?;
     result.policy.check(queue)?;
     if !result
@@ -378,30 +368,38 @@ fn apply_reviewed(input: Value, cert: &CardCert, queue: &str) -> Result<(Policy,
     Ok((result.policy, result.message))
 }
 fn load(s: &mut Console, cx: &ComponentContext<Console>, force: bool) {
-    if s.demo
-        || s.certificate.work.is_some()
-        || signing(s)
-        || (!force
-            && s.certificate
-                .loaded
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60)))
-    {
+    if s.certificate.work.is_some() || signing(s) {
         return;
     }
-    let Some(repo) = onboarding::configured_coordinator(&s.config.worker_checkout) else {
+    let Some(profile) = s.queues.active() else {
         if s.certificate.binding.is_some() {
             s.certificate.reset();
         }
         return;
     };
-    let binding = Binding {
-        repo,
-        checkout: s.config.worker_checkout.clone(),
-        worker: s.config.worker_name.clone(),
-    };
+    let binding = Binding::from_profile(profile);
+    if !onboarding::valid_repo(&binding.repo) {
+        if s.certificate.binding.is_some() {
+            s.certificate.reset();
+        }
+        return;
+    }
     if s.certificate.binding.as_ref() != Some(&binding) {
         s.certificate.reset();
         s.certificate.binding = Some(binding.clone());
+    }
+    if s.demo {
+        if s.certificate.policy.is_none() {
+            s.certificate.policy = Some(renewal::demo_policy(&binding));
+        }
+        return;
+    }
+    if !force
+        && s.certificate
+            .loaded
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+    {
+        return;
     }
     if s.certificate.read_for.is_some() {
         return;
@@ -409,11 +407,9 @@ fn load(s: &mut Console, cx: &ComponentContext<Console>, force: bool) {
     s.certificate.generation += 1;
     let id = s.certificate.generation;
     s.certificate.read_for = Some(id);
+    let verified = s.queues.verified(profile, false);
     cx.spawn_background(move |_| {
-        let result = request::<Policy>(binding.payload("certificate-status")).and_then(|p| {
-            p.check(&binding.repo)?;
-            Ok(p)
-        });
+        let result = verified.and_then(|_| renewal::status(&binding, false));
         Msg::Certificate(Message::Loaded(id, result))
     });
 }
@@ -474,15 +470,13 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                         old.policy_sha != p.policy_sha
                             || old.certificate_repository != p.certificate_repository
                     }) {
-                        s.certificate.review = None;
-                        s.certificate.feedback="Queue policy changed. Review the current certificate before applying a change.".into();
+                        s.certificate.renewal.invalidate_queue(&p.coordinator);
                     }
                     s.certificate.policy = Some(p);
                     s.certificate.policy_error.clear();
                 }
                 Err(e) => {
                     s.certificate.policy_error = e;
-                    s.certificate.review = None;
                 }
             }
         }
@@ -509,14 +503,14 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
             {
                 open_setup(s);
                 s.certificate.clear_form();
-                s.certificate.proposed = Some(cert);
+                renewal::select(s, cert);
                 load(s, cx, true);
             }
         }
         Message::Select(sha) if editable(s) => {
-            s.certificate.proposed = s.certificate.card(&sha).cloned();
-            s.certificate.review = None;
-            s.certificate.feedback.clear();
+            if let Some(cert) = s.certificate.card(&sha).cloned() {
+                renewal::select(s, cert);
+            }
         }
         Message::Pick if editable(s) => {
             if s.demo {
@@ -537,137 +531,17 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
             s.certificate.work = None;
             match result {
                 Ok(Some(cert)) => {
-                    s.certificate.review = None;
-                    s.certificate.proposed = Some(cert);
-                    s.certificate.feedback.clear();
+                    renewal::select(s, cert);
                 }
                 Ok(None) => {}
                 Err(e) => s.certificate.feedback = e,
             }
             s.schedule(cx);
         }
-        Message::Publication(repo) if s.certificate.work.is_none() => {
-            if s.certificate.publication != repo {
-                s.certificate.publication = repo;
-                s.certificate.review = None;
-            }
-        }
-        Message::Review | Message::Apply => {
-            if !can_review(s) {
-                return;
-            }
-            let Some(binding) = s.certificate.binding.clone() else {
-                return;
-            };
-            let Some(cert) = s.certificate.proposed.clone() else {
-                return;
-            };
-            let change = matches!(msg, Message::Apply);
-            if change && s.certificate.scanning {
-                return;
-            }
-            let mut args = binding.payload(if change {
-                "replace-certificate"
-            } else {
-                "review-certificate"
-            });
-            args["derBase64"] = cert.der_base64.clone().into();
-            args["sha256"] = cert.sha256.clone().into();
-            args["certificateRepository"] = s.certificate.publication().into();
-            if change {
-                let Some(review) = s.certificate.review.as_ref() else {
-                    return;
-                };
-                if !review.can_apply
-                    || (!review.active_runs.is_empty() && !review.publishing_only)
-                    || !review.policy.can_write
-                    || s.certificate
-                        .policy
-                        .as_ref()
-                        .is_none_or(|p| p.policy_sha != review.policy.policy_sha)
-                {
-                    return;
-                }
-                args["policySha"] = review.policy.policy_sha.clone().into();
-                args["projectsSha"] = review.projects_sha.clone().into();
-                args["publicationSha"] = review.publication_sha.clone().into();
-                args["coordinatorHead"] = review.coordinator_head.clone().into();
-            }
-            let demo = s.demo;
-            let demo_policy = s.certificate.policy.clone();
-            s.certificate.work = Some(if change { Work::Apply } else { Work::Review });
-            s.certificate.feedback.clear();
-            s.certificate.review = None;
-            // Discard a status lookup started before this review or mutation.
-            s.certificate.read_for = None;
-            cx.spawn_background(move |_| {
-                if change {
-                    let result = if demo {
-                        Ok((
-                            demo_policy.expect("connected demo queue"),
-                            "Demo certificate review completed.".into(),
-                        ))
-                    } else {
-                        apply_reviewed(args, &cert, &binding.repo)
-                    };
-                    Msg::Certificate(Message::Applied(result))
-                } else {
-                    let result = if demo {
-                        Ok(Review {
-                            policy: demo_policy.expect("connected demo queue"),
-                            coordinator_head: "a".repeat(40),
-                            projects_sha: "b".repeat(40),
-                            publication_sha: "c".repeat(40),
-                            active_runs: Vec::new(),
-                            can_apply: true,
-                            publishing_only: false,
-                            message: "No active releases in this example.".into(),
-                        })
-                    } else {
-                        request::<Review>(args).and_then(|review| {
-                            review.check(&binding.repo)?;
-                            Ok(review)
-                        })
-                    };
-                    Msg::Certificate(Message::Reviewed(result.map(Box::new)))
-                }
-            });
-        }
-        Message::Reviewed(result) if s.certificate.work == Some(Work::Review) => {
-            s.certificate.work = None;
-            match result {
-                Ok(review) => {
-                    s.certificate.policy = Some(review.policy.clone());
-                    s.certificate.review = Some(*review);
-                }
-                Err(e) => s.certificate.feedback = e,
-            }
-            s.schedule(cx);
-        }
-        Message::Applied(result) if s.certificate.saving() => {
-            s.certificate.work = None;
-            match result {
-                Ok((policy, message)) => {
-                    s.certificate.clear_form();
-                    s.certificate.policy = Some(policy);
-                    s.trace(Utc::now(), &message);
-                    s.certificate.feedback = message;
-                }
-                Err(e) => {
-                    s.trace(Utc::now(), &e);
-                    s.certificate.feedback = e;
-                }
-            }
-            load(s, cx, true);
-            scan(s, cx);
-            s.schedule(cx);
-        }
+        Message::Renewal(msg) => renewal::update(s, msg, cx),
         Message::Cancel if s.certificate.work.is_none() => s.certificate.clear_form(),
         Message::Link(url) => {
-            if s.certificate
-                .review
-                .as_ref()
-                .is_some_and(|r| r.active_runs.iter().any(|run| run.url == url))
+            if s.certificate.renewal.allows_link(&url)
                 && !s.demo
                 && let Err(e) = backend::open_url(&url)
             {

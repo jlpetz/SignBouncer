@@ -28,7 +28,7 @@ impl Config {
         Self::load_from(&Self::folder()?)
     }
 
-    fn load_from(folder: &Path) -> io::Result<Self> {
+    pub(crate) fn load_from(folder: &Path) -> io::Result<Self> {
         let legacy = folder.with_file_name("SigningApp");
         // The old root may also contain a launcher's pin file and preview binaries. Migrate only app-owned data.
         if legacy.is_dir() {
@@ -80,14 +80,6 @@ impl Config {
             return Err("Use up to 64 letters, digits, dots, hyphens or underscores for the worker name. Start with a letter or digit.".into());
         }
         Ok(())
-    }
-
-    pub fn save(&self) -> io::Result<()> {
-        let folder = Self::folder()?;
-        fs::create_dir_all(&folder)?;
-        let temporary = folder.join(format!("settings-{}.tmp", std::process::id()));
-        fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(temporary, folder.join("settings.json"))
     }
 }
 
@@ -216,6 +208,7 @@ pub enum Event {
 
 #[derive(Clone, Debug)]
 pub struct Line {
+    pub queue: String,
     pub at: DateTime<Utc>,
     pub text: String,
     pub request: Option<Identity>,
@@ -332,6 +325,7 @@ pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
     ]
     .into_iter()
     .map(|(mins, request, text)| Line {
+        queue: "northstar-labs/signing".into(),
         at: now - Duration::minutes(mins),
         request,
         text: text.into(),

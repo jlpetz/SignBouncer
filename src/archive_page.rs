@@ -40,6 +40,8 @@ enum Policy {
 }
 
 pub(super) struct History {
+    coordinator: String,
+    folder: Option<std::path::PathBuf>,
     data: Archive,
     days: String,
     records: String,
@@ -66,12 +68,23 @@ impl Drop for History {
 }
 
 impl History {
-    pub fn new(demo: bool) -> Self {
-        let (data, message) = if demo {
+    pub fn new(demo: bool, coordinator: &str) -> Self {
+        let folder = (!demo && !coordinator.is_empty())
+            .then(|| Archive::folder_for(coordinator))
+            .transpose();
+        let (data, message) = if demo && coordinator == "northstar-labs/signing" {
             (demo_history(), String::new())
         } else {
-            match Archive::load() {
-                Ok(data) => (data, String::new()),
+            match folder
+                .as_ref()
+                .map_err(ToString::to_string)
+                .and_then(|path| {
+                    path.as_ref()
+                        .map(|p| Archive::update_at(p, &[], None, Utc::now()))
+                        .transpose()
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(data) => (data.unwrap_or_default(), String::new()),
                 Err(e) => (
                     Archive::default(),
                     format!("Cannot read the local archive. {e}"),
@@ -79,6 +92,8 @@ impl History {
             }
         };
         Self {
+            coordinator: coordinator.to_owned(),
+            folder: folder.ok().flatten(),
             days: data.retention.days.to_string(),
             records: data.retention.records.to_string(),
             data,
@@ -97,6 +112,7 @@ impl History {
         }
     }
 
+    #[cfg(test)]
     pub fn reset_coordinator(&mut self) {
         if let Some(job) = self.policy_job.take() {
             job.stop();
@@ -108,6 +124,21 @@ impl History {
         self.settings_message.clear();
     }
 
+    pub fn switch(&mut self, demo: bool, coordinator: &str) {
+        self.stop();
+        let generation = self.generation + 1;
+        let policy_generation = self.policy_generation + 1;
+        let timer = self.prune_timer.take();
+        *self = Self::new(demo, coordinator);
+        self.generation = generation;
+        self.policy_generation = policy_generation;
+        self.prune_timer = timer;
+    }
+
+    pub fn saving_policy(&self) -> bool {
+        self.policy_job.is_some()
+    }
+
     pub fn policy_generation(&self) -> u64 {
         self.policy_generation
     }
@@ -116,7 +147,7 @@ impl History {
         self.data.approval_at(id)
     }
 
-    pub fn set_legacy_coordinator(&mut self, _config: &Config) {
+    pub fn set_legacy_coordinator(&mut self) {
         self.policy = Policy::Legacy;
     }
 
@@ -214,7 +245,12 @@ impl History {
                 .merge(entries, retention, Utc::now())
                 .map_err(|e| e.to_string())?;
         } else {
-            self.data = Archive::update(entries, retention).map_err(|e| e.to_string())?;
+            let folder = self
+                .folder
+                .as_deref()
+                .ok_or("Select a queue with an available archive.")?;
+            self.data = Archive::update_at(folder, entries, retention, Utc::now())
+                .map_err(|e| e.to_string())?;
         }
         self.set_page(self.page);
         Ok(())
@@ -231,8 +267,13 @@ impl History {
                 .apply(entries, None, approval, Utc::now())
                 .map_err(|e| e.to_string())?
         } else {
+            let folder = self
+                .folder
+                .as_deref()
+                .ok_or("Select a queue with an available archive.")?;
             let (archive, completed) =
-                Archive::record(entries, approval).map_err(|e| e.to_string())?;
+                Archive::transaction(folder, entries, None, approval, Utc::now())
+                    .map_err(|e| e.to_string())?;
             self.data = archive;
             completed
         };
@@ -315,6 +356,7 @@ impl History {
         cx: &ComponentContext<Console>,
     ) {
         if demo
+            || self.coordinator.is_empty()
             || self.sync_job.is_some()
             || (!force && self.last_sync.is_some_and(|t| t.elapsed() < SYNC_INTERVAL))
         {
@@ -342,10 +384,11 @@ impl History {
         self.generation += 1;
         let generation = self.generation;
         let config = config.clone();
+        let coordinator = self.coordinator.clone();
         let retention = self.data.retention;
         cx.spawn_background(move |_| {
             let mut entries = Vec::new();
-            let result = backend::run_archive(&config, retention, None, &job, |e| {
+            let result = backend::run_archive(&config, &coordinator, retention, None, &job, |e| {
                 if let Event::Archived(entry) = e {
                     entries.push(*entry);
                 }
@@ -511,11 +554,12 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                 h.policy_generation += 1;
                 let generation = h.policy_generation;
                 let config = s.config.clone();
+                let coordinator = h.coordinator.clone();
                 h.settings_message = "Saving the private coordinator policy…".into();
                 cx.spawn_background(move |_| {
                     Msg::Archive(Message::SavedPolicy(
                         generation,
-                        backend::set_retention(&config, current, limits, &job),
+                        backend::set_retention(&config, &coordinator, current, limits, &job),
                     ))
                 });
                 return;
@@ -585,10 +629,12 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
         Message::ShowTrace(id) => {
             if s.lines
                 .iter()
-                .any(|line| line.request.as_ref() == Some(&id))
+                .any(|line| line.queue == h.coordinator && line.request.as_ref() == Some(&id))
             {
                 let _ = cx.sender().send(Msg::Page(Page::Trace));
-                let _ = cx.sender().send(Msg::TraceFilter(Some(id)));
+                let _ = cx
+                    .sender()
+                    .send(Msg::TraceFilter(Some((h.coordinator.clone(), id))));
             }
         }
     }
@@ -753,7 +799,7 @@ pub(super) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
         ];
         if s.lines
             .iter()
-            .any(|line| line.request.as_ref() == Some(&id))
+            .any(|line| line.queue == h.coordinator && line.request.as_ref() == Some(&id))
         {
             links.push(
                 button("Trace", Message::ShowTrace(id), cx)
@@ -798,7 +844,7 @@ mod tests {
 
     #[test]
     fn archive_filters_all_pages_and_clamps_the_page_after_refresh() {
-        let mut h = History::new(true);
+        let mut h = History::new(true, "northstar-labs/signing");
         let base = h.data.entries[0].clone();
         h.data.entries = (0..=PAGE_SIZE * 2)
             .map(|i| {
@@ -836,7 +882,7 @@ mod tests {
 
     #[test]
     fn shared_policy_changes_preserve_the_draft_and_require_a_fresh_base() {
-        let mut h = History::new(true);
+        let mut h = History::new(true, "northstar-labs/signing");
         let old = Retention::default();
         let new = Retention::new(60, 3).unwrap();
         h.observe_retention(old, true, true);
@@ -856,7 +902,7 @@ mod tests {
     #[test]
     fn failed_post_dispatch_attempt_enters_archive_before_dismissal_or_backfill() {
         let now = Utc::now();
-        let mut h = History::new(true);
+        let mut h = History::new(true, "northstar-labs/signing");
         let mut release = crate::model::sample(now).0.remove(0);
         release.kind = "Retry".into();
         release.failed_step = None;
@@ -871,7 +917,7 @@ mod tests {
 
     #[test]
     fn live_duration_matches_final_trace_and_archived_elapsed_across_rounds() {
-        let mut history = History::new(true);
+        let mut history = History::new(true, "northstar-labs/signing");
         let now = Utc::now();
         let release = crate::model::sample(now).0.remove(0);
         let mut event = Update {

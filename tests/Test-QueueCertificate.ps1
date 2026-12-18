@@ -31,7 +31,7 @@ $main = @{$privateRepo='1'*40; $publicRepo='2'*40}
 $snap = @{}
 $snap[$main[$privateRepo]] = @{
     'signing-policy.json'=(@{certificateSha256=$first.sha256; renewalReminder=@{afterMonths=9}; bespoke=@{keep='yes'}} | ConvertTo-Json -Depth 8)
-    'signbouncer-worker.json'='{"queueCertificateProtocol":1}'}
+    'signbouncer-worker.json'=(Get-Content -LiteralPath "$PSScriptRoot/../template/signer/signbouncer-worker.json" -Raw)}
 foreach ($scriptName in 'Source-Request.ps1','SigningConfirmation.ps1','Invoke-SigningBatch.ps1') {
     $snap[$main[$privateRepo]][$scriptName] = Get-Content -LiteralPath "$PSScriptRoot/../template/signer/$scriptName" -Raw
 }
@@ -120,6 +120,12 @@ Assert (!$busy.canApply -and $busy.activeRuns.Count -eq 1 -and $busy.activeRuns[
     $busy.activeRuns[0].url -ceq "https://github.com/$sourceRepo/actions/runs/777/attempts/3") 'Waiting run or attempt was not shown.'
 Expect-Error { Request replace-certificate $first $busy } 'Finish or cancel'
 $fixtureState.active=$false
+$declared=$snap[$main[$privateRepo]]['signbouncer-worker.json']
+$newer=$declared | ConvertFrom-Json -AsHashtable
+$newer.minimumAppVersion='77.0.0'
+$snap[$main[$privateRepo]]['signbouncer-worker.json']=$newer | ConvertTo-Json
+Expect-Error { Request review-certificate $first } '77.0.0'
+$snap[$main[$privateRepo]]['signbouncer-worker.json']=$declared
 $scriptBefore=$snap[$main[$privateRepo]]['SigningConfirmation.ps1']
 $snap[$main[$privateRepo]]['SigningConfirmation.ps1']='# Assert-LiveSigningCertificate'
 $legacy = Request review-certificate $first

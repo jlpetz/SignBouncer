@@ -1,7 +1,6 @@
 use super::*;
-use crate::views::{bold, button, card, horizontal, muted, txt};
+use crate::views::{bold, button, card, muted, txt};
 use chrono::DateTime;
-use std::rc::Rc;
 use windows_reactor::*;
 
 #[derive(Debug, PartialEq)]
@@ -127,7 +126,7 @@ fn short(value: &str) -> String {
         "Unavailable".into()
     }
 }
-fn action(label: &str, msg: Message, cx: &ViewContext<Console>) -> Button {
+pub(super) fn action(label: &str, msg: Message, cx: &ViewContext<Console>) -> Button {
     button(label, Msg::Certificate(msg), cx)
 }
 fn side_text(text: impl AsRef<str>) -> TextBlock {
@@ -212,10 +211,10 @@ pub(crate) fn dialog_host(s: &Console, cx: &ViewContext<Console>) -> View {
     Grid::new().width(0.).height(0.).content_dialog(dialog)
 }
 
-fn label(text: impl AsRef<str>) -> View {
+pub(super) fn label(text: impl AsRef<str>) -> View {
     txt(text, 14.).is_text_selection_enabled(true).into()
 }
-fn cert_details(
+pub(super) fn cert_details(
     holder: &str,
     sha: &str,
     start: Option<DateTime<Utc>>,
@@ -315,12 +314,32 @@ pub(crate) fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
     if st.work.is_some() {
         rows.push(label(match st.work {
             Some(Work::Pick) => "Choosing a public certificate…",
-            Some(Work::Review) => "Checking the queue and active releases…",
-            _ => "Verifying the card and updating the queue certificate…",
+            Some(Work::Review) => "Checking selected queues and their active releases…",
+            _ => "Verifying the card and publishing the reviewed queue certificates…",
         }));
     }
 
-    if let Some(review) = &st.review {
+    if !s.queues.profiles().is_empty() {
+        rows.push(bold("Renew queue certificates", 17.).into());
+        if st.proposed.is_none() {
+            for c in st.cards() {
+                rows.push(
+                    action(
+                        &format!("{} · {}", c.holder, short(&c.sha256)),
+                        Message::Select(c.sha256.clone()),
+                        cx,
+                    )
+                    .automation_name(format!("Select certificate {}", c.sha256))
+                    .is_enabled(editable(s))
+                    .into(),
+                );
+            }
+            rows.push(
+                action("Choose public certificate file…", Message::Pick, cx)
+                    .is_enabled(editable(s))
+                    .into(),
+            );
+        }
         if let Some(c) = &st.proposed {
             rows.push(bold("Proposed certificate", 16.).into());
             rows.push(cert_details(
@@ -329,115 +348,7 @@ pub(crate) fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
                 Some(c.not_before),
                 Some(c.not_after),
             ));
-        }
-        rows.push(label(format!(
-            "Publish the public certificate in {}",
-            st.publication()
-        )));
-        rows.push(label(&review.message));
-        for run in &review.active_runs {
-            rows.push(
-                action(
-                    &format!("{} · {} · {}", run.repository, run.title, run.status),
-                    Message::Link(run.url.clone()),
-                    cx,
-                )
-                .style(ButtonStyle::TextLink)
-                .automation_name(format!("Open {} run {}", run.repository, run.run_id))
-                .into(),
-            );
-        }
-        if !st.candidate_present() {
-            rows.push(label(
-                "Reconnect the key holding the reviewed certificate before confirming.",
-            ));
-        }
-        if !review.can_apply || (!review.active_runs.is_empty() && !review.publishing_only) {
-            rows.push(
-                action("Recheck active releases", Message::Review, cx)
-                    .is_enabled(can_review(s))
-                    .into(),
-            );
-        } else {
-            rows.push(
-                action("Confirm queue certificate", Message::Apply, cx)
-                    .style(ButtonStyle::Accent)
-                    .is_enabled(can_review(s) && !st.scanning)
-                    .into(),
-            );
-        }
-        rows.push(
-            action("Cancel", Message::Cancel, cx)
-                .is_enabled(st.work.is_none())
-                .into(),
-        );
-    } else if st.policy.as_ref().is_some_and(|p| p.can_write) {
-        rows.push(bold("Replace certificate", 17.).into());
-        for c in st.cards() {
-            rows.push(
-                action(
-                    &format!("{} · {}", c.holder, short(&c.sha256)),
-                    Message::Select(c.sha256.clone()),
-                    cx,
-                )
-                .automation_name(format!("Select certificate {}", c.sha256))
-                .is_enabled(editable(s))
-                .into(),
-            );
-        }
-        rows.push(
-            action("Choose public certificate file…", Message::Pick, cx)
-                .is_enabled(editable(s))
-                .into(),
-        );
-        if let Some(c) = &st.proposed {
-            rows.push(bold("Selected certificate", 15.).into());
-            rows.push(cert_details(
-                &c.holder,
-                &c.sha256,
-                Some(c.not_before),
-                Some(c.not_after),
-            ));
-            if !st.candidate_present() {
-                rows.push(label(
-                    "Insert the key with this valid certificate to review its use for this queue.",
-                ));
-            }
-            if st
-                .policy
-                .as_ref()
-                .is_some_and(|p| p.certificate_repository.is_empty())
-            {
-                rows.push(
-                    TextBox::new()
-                        .header("Public certificate repository")
-                        .text(&st.publication)
-                        .placeholder_text("owner/public-repository")
-                        .is_enabled(st.work.is_none())
-                        .on_text_changed(cx.callback(|v: Rc<str>| {
-                            Msg::Certificate(Message::Publication(v.to_string()))
-                        }))
-                        .into(),
-                );
-            }
-            rows.push(
-                horizontal()
-                    .children((
-                        action(
-                            if st.feedback.is_empty() {
-                                "Review replacement"
-                            } else {
-                                "Retry review"
-                            },
-                            Message::Review,
-                            cx,
-                        )
-                        .style(ButtonStyle::Accent)
-                        .is_enabled(can_review(s)),
-                        action("Cancel", Message::Cancel, cx).is_enabled(st.work.is_none()),
-                    ))
-                    .into(),
-            );
+            renewal::view(s, cx, &mut rows);
         }
     }
     card(StackPanel::new().spacing(8.).children(rows)).into()
@@ -446,6 +357,39 @@ pub(crate) fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_demo_queues_rechecks_the_same_card_against_the_chosen_queue() {
+        let queues = crate::queues::State::demo();
+        let second = Binding::from_profile(&queues.profiles()[1]);
+        let mut state = State::new(true);
+        state.reset();
+        state.policy = Some(renewal::demo_policy(&second));
+        assert_eq!(state.policy.as_ref().unwrap().coordinator, second.repo);
+        assert_eq!(
+            classify(
+                state.current_snapshot(),
+                state.policy.as_ref(),
+                true,
+                false,
+                Utc::now()
+            ),
+            Readiness::Unknown
+        );
+        state.policy = Some(renewal::demo_policy(&Binding::from_profile(
+            &queues.profiles()[0],
+        )));
+        assert_eq!(
+            classify(
+                state.current_snapshot(),
+                state.policy.as_ref(),
+                true,
+                false,
+                Utc::now()
+            ),
+            Readiness::Ready(&queues.profiles()[0].coordinator)
+        );
+    }
 
     #[test]
     fn a_stalled_reader_expires_both_sidebar_readiness_and_the_replacement_candidate() {

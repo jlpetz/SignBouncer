@@ -131,11 +131,15 @@ impl Job {
 pub fn run(
     mode: Mode,
     config: &Config,
+    coordinator: &str,
     item: Option<&Release>,
     job: &Job,
     emit: impl FnMut(Event),
 ) -> Result<(), String> {
-    let mut args = json!({"Mode":mode.name(),"WorkerCheckout":config.worker_checkout,"WorkerName":config.worker_name});
+    if !crate::onboarding::valid_repo(coordinator) {
+        return Err("Select a queue with a verified coordinator in Queues.".into());
+    }
+    let mut args = json!({"Mode":mode.name(),"WorkerCheckout":config.worker_checkout,"WorkerName":config.worker_name,"ExpectedCoordinator":coordinator});
     if mode == Mode::Queue {
         args["WithRetention"] = true.into();
     }
@@ -152,11 +156,12 @@ pub fn run(
 
 pub fn set_retention(
     config: &Config,
+    coordinator: &str,
     expected: Retention,
     proposed: Retention,
     job: &Job,
 ) -> Result<Retention, String> {
-    let args = json!({"Mode":"Retention","WorkerCheckout":config.worker_checkout,"WorkerName":config.worker_name,
+    let args = json!({"Mode":"Retention","WorkerCheckout":config.worker_checkout,"WorkerName":config.worker_name,"ExpectedCoordinator":coordinator,
         "ExpectedDays":expected.days,"ExpectedRecords":expected.records,
         "ArchiveDays":proposed.days,"ArchiveRecords":proposed.records});
     let mut confirmed = None;
@@ -178,6 +183,7 @@ pub fn set_retention(
 
 pub fn run_archive(
     config: &Config,
+    coordinator: &str,
     retention: Retention,
     known: Option<&[Entry]>,
     job: &Job,
@@ -201,9 +207,18 @@ pub fn run_archive(
         .lock()
         .map_err(|_| "Archive pagination unavailable.")?
         .clone();
-    let args = json!({"Mode":"Archive", "WorkerCheckout":config.worker_checkout, "WorkerName":config.worker_name,
+    let local_file = if known.is_none() {
+        Some(
+            crate::archive::Archive::folder_for(coordinator)
+                .map_err(|e| e.to_string())?
+                .join("archive.json"),
+        )
+    } else {
+        None
+    };
+    let args = json!({"Mode":"Archive", "WorkerCheckout":config.worker_checkout, "WorkerName":config.worker_name, "ExpectedCoordinator":coordinator,
         "ArchiveDays":retention.days, "ArchiveRecords":retention.records, "ArchiveKnown":cached, "ArchiveSkipped":skipped,
-        "ArchivePages":pages, "UseLocalArchive":known.is_none()});
+        "ArchivePages":pages, "UseLocalArchive":known.is_none(), "ArchiveFile":local_file});
     run_command(args, false, true, job, emit)
 }
 
@@ -426,16 +441,26 @@ mod tests {
         };
         let mut entries = Vec::new();
         let job = Job::new().unwrap();
-        run_archive(&config, Retention::default(), Some(&[]), &job, |event| {
-            if let Event::Archived(entry) = event {
-                entries.push(*entry);
-            }
-        })
+        let coordinator =
+            crate::onboarding::configured_coordinator(&config.worker_checkout).unwrap();
+        run_archive(
+            &config,
+            &coordinator,
+            Retention::default(),
+            Some(&[]),
+            &job,
+            |event| {
+                if let Event::Archived(entry) = event {
+                    entries.push(*entry);
+                }
+            },
+        )
         .unwrap();
         assert!(entries.iter().all(Entry::valid));
         let first_count = entries.len();
         run_archive(
             &config,
+            &coordinator,
             Retention::default(),
             Some(&entries),
             &job,
@@ -465,9 +490,14 @@ mod tests {
         };
         let mut events = Vec::new();
         let job = Job::new().unwrap();
-        let result = run(Mode::Status, &config, None, &job, |event| {
-            events.push(event)
-        });
+        let result = run(
+            Mode::Status,
+            &config,
+            "fixture/queue",
+            None,
+            &job,
+            |event| events.push(event),
+        );
         assert!(result.is_err());
         let [
             Event::Status {
@@ -484,9 +514,14 @@ mod tests {
         assert!(message.contains(&missing), "{message}");
         assert_eq!(result.unwrap_err(), *message);
         let mut traces = Vec::new();
-        let failure = run(Mode::Setup, &config, None, &Job::new().unwrap(), |event| {
-            traces.push(event)
-        })
+        let failure = run(
+            Mode::Setup,
+            &config,
+            "fixture/queue",
+            None,
+            &Job::new().unwrap(),
+            |event| traces.push(event),
+        )
         .unwrap_err();
         assert!(
             matches!(traces.last(), Some(Event::Trace { message, terminal: true, .. }) if message == &failure && message.contains(&missing))

@@ -8,9 +8,9 @@ SignBouncer keeps these files under `%LOCALAPPDATA%\SignBouncer` for the Windows
 
 | File | What it contains and why |
 | --- | --- |
-| `settings.json` | The path to your private coordinator checkout and the worker name you choose. The suggested name is the Windows computer name. These settings reconnect the app to your queue. |
-| `archive.json` | Repository and release names, branch or tag, commit, run and attempt numbers, build links, filenames, outcome, failed step and available approval and completion times. **Archive** uses these to show what happened to a release and how long it took. |
-| `logs\YYYY-MM-DD.log` | Timestamped worker activity and errors for troubleshooting. Logs can identify projects, builds, accounts or local paths. **Trace → Open log folder** shows the files. Review a log before sharing it with anyone. |
+| `queues.json` | The private coordinator names, local checkout paths, worker names, runner storage directory names and startup preference saved for this PC. When upgrading, SignBouncer imports the worker in the previous `settings.json`. |
+| `archive.json` for the original queue, or `queues\…\archive.json` for other queues | Repository and release names, branch or tag, commit, run and attempt numbers, build links, filenames, outcome, failed step and available approval and completion times. **Archive** uses these to show what happened to a release and how long it took. |
+| `logs\YYYY-MM-DD.log` | Timestamped worker activity, queue names and errors for troubleshooting. Logs can identify projects, builds, accounts or local paths. **Trace → Open log folder** shows the files. Review a log before sharing it with anyone. |
 
 These JSON and text files are readable by anyone with access to them on the PC or in a backup.
 
@@ -29,6 +29,6 @@ Choose **Waiting → Pause listening** to pause queue polling. You choose which 
 
 Use **Setup → Archive retention** to change the defaults of **90 days and 120 records**. A completed entry is pruned only when it is both older than the age limit and outside the newest records. A quiet worker can therefore keep its last 120 entries indefinitely. The minimum age is 31 days. The same limits apply to the coordinator’s current shared dismissal list. Daily trace logs stay on disk until you delete them.
 
-To erase local history, close SignBouncer and delete `archive.json` and the logs you want to remove. To reset the app’s saved settings as well, delete `%LOCALAPPDATA%\SignBouncer`. If you used an early preview, also remove its `settings.json` and `logs` under `%LOCALAPPDATA%\SigningApp` to prevent the app from importing them again. Uninstalling leaves per-user data on the PC. Reconnecting can restore history still available on GitHub.
+To erase a queue’s local history, close SignBouncer and delete its `archive.json`. The original queue’s file is directly under `%LOCALAPPDATA%\SignBouncer`. Other queues each have one under `queues`. Delete any daily logs you also want to remove. **Queues → Remove from this PC** forgets a queue but preserves its archive and checkout. To reset all local settings and history, delete `%LOCALAPPDATA%\SignBouncer`. If you used an early preview, also remove its `settings.json` and `logs` under `%LOCALAPPDATA%\SigningApp` to prevent the app from importing them again. Uninstalling leaves per-user data on the PC. Reconnecting can restore history still available on GitHub.
 
 The private checkout, runner registration and credentials have separate lifetimes. To retire a worker, remove it under **Settings → Actions → Runners** in the private repository, then remove its local runner files and checkout when you no longer need them. Repository administrators manage GitHub workflow runs, artifacts, secrets and access there. Earlier Git commits can retain shared dismissals after they leave the current list. For a question about a particular signing record, contact the administrator of the repository that owns the run.

@@ -74,6 +74,7 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
         (Page::Waiting, "Waiting", "\u{e8b5}"),
         (Page::Archive, "Archive", "\u{e81c}"),
         (Page::Projects, "Projects", "\u{e8b7}"),
+        (Page::Queues, "Queues", "\u{e8fd}"),
         (Page::Trace, "Trace", "\u{e9d5}"),
         (Page::Setup, "Setup", "\u{e713}"),
     ] {
@@ -181,23 +182,25 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
             ),
     )
 }
-fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
+fn queue_card(s: &Console, queue: &str, r: &Release, cx: &ViewContext<Console>) -> Border {
+    let active_queue = crate::waiting_queues::is_active(s, queue);
+    let choose_queue = queue.to_owned();
     let id = r.identity();
     let choose = id.clone();
     let checkbox = CheckBox::new()
-        .is_checked(s.selected.contains(&id))
+        .is_checked(active_queue && s.selected.contains(&id))
         .automation_name(format!("Select {} · {}", r.title, r.repository))
         .is_enabled(
             s.signing_enabled() && !r.retryable() && s.active.is_none() && s.review.is_none(),
         )
-        .on_is_checked_changed(
-            cx.callback(move |v: Option<bool>| Msg::Choose(choose.clone(), v.unwrap_or(false))),
-        );
+        .on_is_checked_changed(cx.callback(move |v: Option<bool>| {
+            Msg::Choose(choose_queue.clone(), choose.clone(), v.unwrap_or(false))
+        }));
     let links = horizontal().children((
-        button("Build", Msg::Link(id.clone(), false), cx)
+        button("Build", Msg::Link(queue.to_owned(), id.clone(), false), cx)
             .style(ButtonStyle::TextLink)
             .automation_name(format!("Open build for {}", r.title)),
-        button("Changes", Msg::Link(id.clone(), true), cx)
+        button("Changes", Msg::Link(queue.to_owned(), id.clone(), true), cx)
             .is_enabled(r.changes_link().is_some())
             .style(ButtonStyle::TextLink)
             .automation_name(format!("Open changes for {}", r.title)),
@@ -205,10 +208,12 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
     let now = Utc::now();
     let idle = s.active.is_none() && s.review.is_none() && !s.onboarding.busy();
     let running = match &s.active {
-        Some((Mode::Sign, Some(item))) if item.identity() == id => s.progress.as_ref(),
+        Some((Mode::Sign, Some(item))) if active_queue && item.identity() == id => {
+            s.progress.as_ref()
+        }
         _ => None,
     };
-    let up_next = s.batch.iter().any(|item| item.identity() == id);
+    let up_next = active_queue && s.batch.iter().any(|item| item.identity() == id);
     let mut times: Vec<View> = Vec::new();
     if running.is_none() {
         let age = model::age(r.waiting_since, now);
@@ -232,6 +237,14 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
         muted(format!("{}  /  Attempt {}", r.repository, r.attempt)).into(),
         bold(heading, 18.).is_text_selection_enabled(true).into(),
     ];
+    if !active_queue {
+        details.insert(
+            0,
+            muted(format!("Queue · {queue}"))
+                .is_text_selection_enabled(true)
+                .into(),
+        );
+    }
     if let Some(p) = running {
         if r.has_progress {
             if p.outcome.is_none() {
@@ -301,6 +314,9 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
         details.push(txt(r.files.join("   ·   "), 13.).into());
     }
     let mut actions: Vec<View> = Vec::new();
+    if !active_queue {
+        actions.push(use_queue_button(s, queue, cx).into());
+    }
     if r.retryable() {
         details.push(
             txt(
@@ -312,33 +328,47 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
             )
             .into(),
         );
-        if let Some((failed, detail)) = &s.last_signing_failure
+        if active_queue
+            && let Some((failed, detail)) = &s.last_signing_failure
             && *failed == id
         {
             details.push(txt(detail, 14.).is_text_selection_enabled(true).into());
         }
-        if r.failed_step.is_some() {
+        if active_queue && r.failed_step.is_some() {
             actions.push(
                 button(
                     "Project setup",
-                    Msg::Onboarding(onboarding::Message::Project(r.repository.clone())),
+                    Msg::WaitingQueues(crate::waiting_queues::Message::Project(
+                        queue.to_owned(),
+                        id.clone(),
+                    )),
                     cx,
                 )
                 .into(),
             );
         }
-        actions.push(
-            button("Retry failed job", Msg::Retry(id.clone()), cx)
+        if active_queue {
+            actions.push(
+                button(
+                    "Retry failed job",
+                    Msg::Retry(queue.to_owned(), id.clone()),
+                    cx,
+                )
                 .is_enabled(s.signing_enabled() && idle)
                 .into(),
-        );
-        actions.push(
-            button("Dismiss from Waiting", Msg::Dismiss(id), cx)
+            );
+            actions.push(
+                button(
+                    "Dismiss from Waiting",
+                    Msg::Dismiss(queue.to_owned(), id),
+                    cx,
+                )
                 .is_enabled(s.signing_enabled() && idle && r.can_dismiss)
                 .into(),
-        );
-        if !r.can_dismiss {
-            details.push(muted("Shared dismissal needs the updated coordinator and private repository write access.").into());
+            );
+            if !r.can_dismiss {
+                details.push(muted("Shared dismissal needs the updated coordinator and private repository write access.").into());
+            }
         }
     }
     // Keep the two source links together when the full-width action row wraps.
@@ -373,7 +403,7 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
             .into(),
         action_row.into(),
     ];
-    if running.is_none() && !r.retryable() && !up_next {
+    if active_queue && running.is_none() && !r.retryable() && !up_next {
         cells.push(checkbox.vertical_alignment(VerticalAlignment::Top).into());
     }
     card(
@@ -386,10 +416,38 @@ fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
     )
 }
 
+fn use_queue_button(s: &Console, name: &str, cx: &ViewContext<Console>) -> Button {
+    button(
+        "Use queue",
+        Msg::Queues(crate::queues::Message::Activate(name.to_owned())),
+        cx,
+    )
+    .is_enabled(s.can_switch_queue())
+    .automation_name(format!("Use queue {name}"))
+}
+
+fn waiting_cards<'a>(
+    s: &Console,
+    items: Vec<(&'a str, &'a Release)>,
+    cx: &ViewContext<Console>,
+) -> View {
+    StackPanel::new()
+        .spacing(10.)
+        .keyed_children(items.into_iter().map(|(queue, release)| {
+            keyed(
+                format!("{}:{}", queue.to_ascii_lowercase(), release.identity()),
+                queue_card(s, queue, release, cx),
+            )
+        }))
+        .into()
+}
+
 fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
+    let active_queue = crate::waiting_queues::active(s);
     if let Some((mode, items)) = &s.review {
         let sign = *mode == Mode::Sign;
         let mut rows:Vec<View>=vec![bold(if sign{"Review signing approval"}else{"Review rejection"},24.).into(),
+            muted(format!("Queue · {active_queue}")).into(),
             txt(if sign{"Confirm each release below. The worker handles one release at a time. Windows may ask for your PIN during signing."}
                 else{"Confirm each release below. GitHub will reject its signing request."},15.).into()];
         for r in items {
@@ -414,7 +472,7 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
                         } else {
                             "Confirm rejection"
                         },
-                        Msg::Confirm,
+                        Msg::Confirm(active_queue.to_owned()),
                         cx,
                     )
                     .style(ButtonStyle::Accent),
@@ -430,18 +488,89 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
         Msg::WaitingFilter,
         cx,
     )];
-    let filter = crate::release_filter::Filter::new(&s.waiting_filter);
-    let visible: Vec<_> = s
+    let query = &s.waiting_filter;
+    let active_query = crate::waiting_queues::queue_query(query, active_queue);
+    let filter = crate::release_filter::Filter::new(active_query);
+    let active_rows: Vec<_> = s
         .releases
         .iter()
         .filter(|r| filter.matches_release(r))
+        .map(|r| (active_queue, r))
         .collect();
-    let total = s.releases.len();
+    let other_rows = s.waiting_queues.inactive_releases(query);
+    let shown = active_rows.len() + other_rows.len();
+    let mut total = s.releases.len();
+    let mut sections: Vec<View> = Vec::new();
+    if !active_queue.is_empty() && (!active_rows.is_empty() || active_query.trim().is_empty()) {
+        sections.push(
+            bold(format!("Active queue · {active_queue}"), 17.)
+                .is_text_selection_enabled(true)
+                .into(),
+        );
+        if active_rows.is_empty() {
+            let label = if matches!(s.active, Some((Mode::Status | Mode::Queue, _))) {
+                "Checking waiting requests…"
+            } else {
+                "No releases waiting"
+            };
+            sections.push(card(muted(label)).into());
+        } else {
+            sections.push(waiting_cards(s, active_rows, cx));
+        }
+    }
+    let mut other_statuses: Vec<View> = Vec::new();
+    for p in
+        s.queues.profiles().iter().filter(|p| {
+            !p.coordinator.is_empty() && !p.coordinator.eq_ignore_ascii_case(active_queue)
+        })
+    {
+        let name = p.coordinator.as_str();
+        let snapshot = s.waiting_queues.snapshot(name);
+        let count = snapshot.map_or(0, |g| g.releases.len());
+        total += count;
+        if count > 0 {
+            continue;
+        }
+        let error = snapshot.and_then(|g| g.error.as_ref());
+        if error.is_none()
+            && !crate::waiting_queues::queue_query(query, name)
+                .trim()
+                .is_empty()
+        {
+            continue;
+        }
+        let label = if let Some(error) = error {
+            format!("Queue unavailable · {error}")
+        } else if snapshot.is_none_or(|g| !g.checked) {
+            "Checking waiting requests…".into()
+        } else {
+            "No releases waiting".into()
+        };
+        let summary = StackPanel::new()
+            .spacing(4.)
+            .children((muted(name), txt(label, 14.).is_text_selection_enabled(true)));
+        other_statuses.push(
+            card(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .column_spacing(8.)
+                    .children((summary, use_queue_button(s, name, cx).grid_column(1))),
+            )
+            .into(),
+        );
+    }
+    if !other_rows.is_empty() || !other_statuses.is_empty() {
+        sections.push(bold("Other queues", 17.).into());
+        if !other_rows.is_empty() {
+            sections.push(waiting_cards(s, other_rows, cx));
+        }
+        sections.extend(other_statuses);
+    }
     let noun = if total == 1 { "request" } else { "requests" };
     let heading = if s.waiting_filter.trim().is_empty() {
         format!("{total} {noun}")
     } else {
-        format!("{} of {total} {noun}", visible.len())
+        format!("{shown} of {total} {noun}")
     };
     let selected = s.selected.len();
     let allowed = selected > 0 && s.signing_enabled() && s.active.is_none() && !s.onboarding.busy();
@@ -466,38 +595,28 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
                 .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)
                 .children((
-                    button("Reject…", Msg::Review(Mode::Reject), cx).is_enabled(allowed),
-                    button("Approve…", Msg::Review(Mode::Sign), cx)
-                        .style(ButtonStyle::Accent)
-                        .is_enabled(allowed),
+                    button(
+                        "Reject…",
+                        Msg::Review(active_queue.to_owned(), Mode::Reject),
+                        cx,
+                    )
+                    .is_enabled(allowed),
+                    button(
+                        "Approve…",
+                        Msg::Review(active_queue.to_owned(), Mode::Sign),
+                        cx,
+                    )
+                    .style(ButtonStyle::Accent)
+                    .is_enabled(allowed),
                 )),
         ));
     rows.push(subhead.into());
-    if total == 0 {
-        rows.push(
-            card(StackPanel::new().spacing(5.).children((
-                bold("No releases waiting", 18.),
-                muted(if s.listening {
-                    "New requests appear here while listening."
-                } else {
-                    "Refresh or resume listening to check GitHub."
-                }),
-            )))
-            .into(),
-        );
-    } else if visible.is_empty() {
+    if sections.is_empty() && !s.waiting_filter.trim().is_empty() {
         rows.push(card(txt("No waiting requests match this filter.", 14.)).into());
+    } else if sections.is_empty() {
+        rows.push(card(muted("Add or connect a queue in Queues.")).into());
     } else {
-        rows.push(
-            StackPanel::new()
-                .spacing(10.)
-                .keyed_children(
-                    visible
-                        .into_iter()
-                        .map(|r| keyed(r.identity().to_string(), queue_card(s, r, cx))),
-                )
-                .into(),
-        );
+        rows.extend(sections);
     }
     StackPanel::new().spacing(10.).children(rows).into()
 }
@@ -547,9 +666,8 @@ fn trace_controls(s: &Console, cx: &ViewContext<Console>) -> View {
     let mut requests: Vec<_> = s
         .lines
         .iter()
-        .filter_map(|line| line.request.as_ref())
-        .chain(s.trace_filter.as_ref())
-        .cloned()
+        .filter_map(|line| line.request.clone().map(|id| (line.queue.clone(), id)))
+        .chain(s.trace_filter.clone())
         .collect();
     requests.sort_unstable();
     requests.dedup();
@@ -558,8 +676,15 @@ fn trace_controls(s: &Console, cx: &ViewContext<Console>) -> View {
         .as_ref()
         .and_then(|id| requests.binary_search(id).ok())
         .map_or(0, |index| index + 1);
-    let labels = std::iter::once("All session events".to_string())
-        .chain(requests.iter().map(ToString::to_string));
+    let labels = std::iter::once("All session events".to_string()).chain(requests.iter().map(
+        |(queue, id)| {
+            if s.queues.profiles().len() > 1 {
+                format!("{queue} · {id}")
+            } else {
+                id.to_string()
+            }
+        },
+    ));
     let change = cx.callback(Msg::TraceFilter);
     let filter = ComboBox::new()
         .header("Trace filter")
@@ -644,7 +769,10 @@ impl FollowTrace {
 fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
     let mut rows = Vec::new();
     for (index, line) in s.lines.iter().enumerate() {
-        if s.trace_filter.is_some() && line.request != s.trace_filter {
+        if s.trace_filter
+            .as_ref()
+            .is_some_and(|(queue, id)| queue != &line.queue || line.request.as_ref() != Some(id))
+        {
             continue;
         }
         let stamp = txt(model::stamp(line.at), 14.)
@@ -655,7 +783,15 @@ fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
         if s.trace_filter.is_none()
             && let Some(id) = &line.request
         {
-            details.push(muted(id.to_string()).is_text_selection_enabled(true).into());
+            details.push(
+                muted(if s.queues.profiles().len() > 1 {
+                    format!("{} · {id}", line.queue)
+                } else {
+                    id.to_string()
+                })
+                .is_text_selection_enabled(true)
+                .into(),
+            );
         }
         let row = Border::new()
             .border_brush(ThemeBrush::CardStroke)
@@ -731,6 +867,10 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
             "Review completed signing requests and their outcomes.",
         ),
         Page::Trace => ("Trace", "Follow the timing of worker and GitHub events."),
+        Page::Queues => (
+            "Queues",
+            "Choose the active signing queue and manage the coordinators saved on this PC.",
+        ),
         Page::Projects => (
             "Projects",
             "Manage the repositories and files authorized to use this signing coordinator.",
@@ -787,11 +927,12 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
         Page::Waiting => waiting(s, cx),
         Page::Archive => archive_page::view(s, cx),
         Page::Projects => projects::view(s, cx),
+        Page::Queues => queues::view(s, cx),
         Page::Trace => trace_controls(s, cx),
         Page::Setup => setup(s, cx),
     };
     let mut parts: Vec<View> = vec![header.into()];
-    if !matches!(s.page, Page::Setup | Page::Projects)
+    if !matches!(s.page, Page::Setup | Page::Projects | Page::Queues)
         || s.active
             .as_ref()
             .is_some_and(|(mode, _)| !matches!(mode, Mode::Status | Mode::Queue))

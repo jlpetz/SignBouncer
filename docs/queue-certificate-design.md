@@ -1,6 +1,6 @@
 # Queue certificate readiness and renewal
 
-SignBouncer 0.2.4 connects a worker to one signing queue. That queue can authorize multiple release projects. Each project can adopt the queue’s public certificate location once, then pick up future renewals without changing its workflow or secrets. [Setup and renewal](setup.md#check-a-key-and-renew-a-queue-certificate)
+A signing PC can connect to several private coordinators. Each queue authorizes its own release projects and has its own active certificate. Each project can adopt the queue’s public certificate location once, then pick up future renewals without changing its workflow or secrets. [Setup and renewal](setup.md#check-a-key-and-renew-a-queue-certificate)
 
 ## How the sidebar determines readiness
 
@@ -29,4 +29,4 @@ A migrated source workflow reads the public repository name from its `SIGNING_CE
 3. The tool stages the public certificate under its fingerprint, updates the private policy from the reviewed commit, then updates the public file read by builds. A concurrent change to the reviewed policy stops the update. Publication is verified against the active private fingerprint.
 4. If the private policy changed successfully but publication was interrupted, review the same active certificate to finish. This repair can proceed while runs are waiting because it republishes the already-active certificate. Finish the initial migration with a rehearsal.
 
-Each queue has one active certificate. Separate queues and selecting several queues for a reissue remain future work.
+For a shared reissue, select the queues that will use the new certificate. Review each previous fingerprint, proposed certificate and destination before confirming the eligible queues. Each queue commits independently. Results identify the queues that completed, those that need attention and those skipped. Recheck remaining queues after resolving the issue. [Multi-queue setup](setup.md#work-with-several-signing-queues)
