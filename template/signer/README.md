@@ -105,4 +105,6 @@ Private intake reports the source reader's expiry when GitHub includes it in the
 
 ## Renew the certificate
 
-Set `certificateSha256` in `signing-policy.json` to the verified fingerprint of the new RSA leaf and update the public certificate used by each source build. Refresh the local checkout. The worker checks validity at use, reports calendar age and time remaining, and requests a native acknowledgement after the configured age or expiry thresholds. An expired certificate blocks signing. The source's RFC 3161 timestamp records the signing time for later verification.
+For a queue with managed certificates, open **Setup → Queue certificate**, review the new leaf from the key, then confirm the named queue. The app updates the private policy and the queue's published public certificate. The app updates its own clean checkout when it can. Refresh other signing PCs in **Setup → Worker script updates**. A source workflow that uses the queue's certificate repository automatically uses the new leaf for its next build. A legacy workflow that still reads a local certificate or per-project secret needs that copy updated or its workflow migrated. [Migration and renewal](https://github.com/jlpetz/SignBouncer/blob/main/docs/setup.md#check-a-key-and-renew-a-queue-certificate)
+
+The worker checks validity at use, reports calendar age and time remaining, and requests a native acknowledgement after the configured age or expiry thresholds. An expired certificate blocks signing. The source's RFC 3161 timestamp records the signing time for later verification.

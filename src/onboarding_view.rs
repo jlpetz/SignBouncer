@@ -79,7 +79,7 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>, worker: View) -> View
         .automation_id("setup-task")
         .items_source(TASKS.iter().map(|(_, label)| *label))
         .selected_index(TASKS.iter().position(|(task, _)| *task == f.task))
-        .is_enabled(!f.busy())
+        .is_enabled(!f.busy() && !s.certificate.busy())
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .on_selection_changed(
             cx.callback(|i: Option<usize>| Msg::Onboarding(Message::Task(i.unwrap_or(usize::MAX)))),
@@ -113,6 +113,8 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>, worker: View) -> View
             )
             .into(),
         );
+    } else if f.task == Task::QueueCertificate {
+        panels.push(crate::queue_certificate::setup(s, cx));
     } else if f.task == Task::Archive {
         panels.push(crate::archive_page::settings(s, cx));
     } else if f.task == Task::Updates {
@@ -266,7 +268,7 @@ fn project_task(s: &Console, cx: &ViewContext<Console>) -> View {
         Task::Workflow => {
             "Add the signing stages to the source repository’s release workflow, including its build and installer packaging commands. Merge the reviewed workflow before starting a rehearsal."
         }
-        Task::Worker | Task::Updates | Task::Archive => unreachable!(),
+        Task::Worker | Task::Updates | Task::Archive | Task::QueueCertificate => unreachable!(),
     };
     let mut rows = vec![instructions(intro)];
     if f.task != Task::Reader {
@@ -421,7 +423,16 @@ fn project_task(s: &Console, cx: &ViewContext<Console>) -> View {
                 Field::Reviewer,
                 cx,
             ));
-            rows.push(cert());
+            rows.push(input(
+                "Queue’s public certificate repository (optional)",
+                &f.certificate_repository,
+                "owner/repository",
+                Field::CertificateRepository,
+                cx,
+            ));
+            if f.certificate_repository.trim().is_empty() {
+                rows.push(cert());
+            }
             rows.push(key());
             rows.push(instructions("When GitHub downloads the PEM, move it out of Downloads into restricted, encrypted storage and keep a secure backup. You’ll need it again for another project. Keep it out of repositories, logs and chat."));
             rows.push(instructions("The signer owner authorizes the App installation. A source administrator configures this environment. You can save the PEM later on the computer holding it. Use a dedicated coordinator and dispatch App for independently administered projects that must be isolated."));
@@ -445,7 +456,7 @@ fn project_task(s: &Console, cx: &ViewContext<Console>) -> View {
                     .into(),
             );
         }
-        Task::Worker | Task::Updates | Task::Archive => unreachable!(),
+        Task::Worker | Task::Updates | Task::Archive | Task::QueueCertificate => unreachable!(),
     }
     rows.push(link(
         "Setup guide and owner permissions",

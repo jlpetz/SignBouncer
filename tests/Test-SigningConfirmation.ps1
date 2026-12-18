@@ -43,6 +43,12 @@ try {
         throw "Unexpected fixture API request $Resource."
     }
     function Invoke-RestMethod($Uri, $Headers, $Authentication, $Token, $MaximumRedirection, $ConnectionTimeoutSeconds, $OperationTimeoutSeconds, $ErrorAction) {
+        if ($Uri -ceq 'https://api.github.com/repos/example-owner/private-signer/contents/signing-policy.json?ref=refs%2Fheads%2Fmain') {
+            $events.Add('certificate-policy')
+            $pin = if ($Scenario -eq 'certificate-replaced') { 'B' * 64 } else { 'F' * 64 }
+            $bytes = [Text.Encoding]::UTF8.GetBytes((@{certificateSha256=$pin} | ConvertTo-Json -Compress))
+            return @{type='file';path='signing-policy.json';encoding='base64';sha='a'*40;size=$bytes.Length;content=[Convert]::ToBase64String($bytes)}
+        }
         $events.Add('policy')
         Assert-Result ($Uri -ceq 'https://api.github.com/repos/example-owner/private-signer/contents/signing-projects.json?ref=refs%2Fheads%2Fmain' -and
             $Authentication -ceq 'Bearer' -and (ConvertFrom-SecureString $Token -AsPlainText) -ceq 'fixture-policy-reader' -and
@@ -150,7 +156,7 @@ try {
             Assert-Result ($events.Contains('ready')) "The $Scenario fixture never reached the dialog."
         } else {
             Assert-Result (!$caught) "Consent failed for $Batch on run $Run attempt $Attempt ($caught)."
-            Assert-Result (($events -join ',') -ceq 'ready,run,policy') 'Expected public identity and current private policy checks after local consent.'
+            Assert-Result (($events -join ',') -ceq 'ready,run,policy,certificate-policy') 'Expected public identity, project policy and current certificate checks after local consent.'
             Assert-Result ($process -and [IO.File]::ReadAllText($marker) -ceq 'started') 'No real child launched after consent.'
         }
     }
@@ -165,6 +171,7 @@ try {
     Test-Confirmation app 141 1 different-run-number 'identity changed'
     Test-Confirmation app 141 1 request-expired 'expired'
     Test-Confirmation app 141 1 certificate-expired 'expired'
+    Test-Confirmation app 141 1 certificate-replaced 'Prepare fresh signing inputs'
     Test-Confirmation app 141 1 policy-revoked 'no longer authorized'
     Test-Confirmation app 141 1 policy-empty 'no longer authorized'
     Test-Confirmation app 141 1 policy-unavailable 'Could not verify'

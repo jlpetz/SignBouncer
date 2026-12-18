@@ -7,10 +7,12 @@ fn embed_project_setup(out: &Path) {
     // Only these reviewed resources are distributed; local credentials and untracked files never enter the GUI.
     let files = [
         "tools/ProjectSetup.ps1",
+        "tools/QueueCertificate.ps1",
         "tools/WorkerTemplate.ps1",
         "tools/WorkerCompatibility.ps1",
         "tools/worker-template-history.json",
         "tools/Configure-Source.ps1",
+        "template/source/SigningEnvironment.ps1",
         "tools/SetupGitHub.ps1",
         "tools/Initialize-Signer.ps1",
         "template/signer/.github/workflows/sign.yml",

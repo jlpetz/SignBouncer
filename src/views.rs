@@ -133,6 +133,7 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
                 .into(),
         );
     }
+    footer.push(queue_certificate::sidebar(s, cx));
     footer.push(
         StackPanel::new()
             .spacing(4.)
@@ -159,19 +160,26 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
             .into(),
     );
     let platform = StackPanel::new().spacing(12.).children(footer);
-    Border::new()
-        .background(NAVY)
-        .padding(Thickness::xy(16., 24.))
-        .content(
-            Grid::new()
-                .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                .row_spacing(38.)
-                .children((
-                    brand,
-                    StackPanel::new().grid_row(1).spacing(4.).children(items),
-                    Border::new().grid_row(2).content(platform),
-                )),
-        )
+    let navigation = Grid::new()
+        .min_height((s.sidebar_height - 32.).max(0.))
+        .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+        .row_spacing(16.)
+        .children((
+            brand,
+            StackPanel::new().grid_row(1).spacing(4.).children(items),
+            Border::new().grid_row(2).content(platform),
+        ));
+    // Stretch the footer to the bottom at ordinary sizes. Allow the entire navigation pane
+    // to scroll when text scaling, the update button or long certificate names need more room.
+    Border::new().background(NAVY).content(
+        ScrollViewer::new()
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+            .content(
+                Border::new()
+                    .padding(Thickness::xy(12., 16.))
+                    .content(navigation),
+            ),
+    )
 }
 fn queue_card(s: &Console, r: &Release, cx: &ViewContext<Console>) -> Border {
     let id = r.identity();
@@ -695,6 +703,7 @@ fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
 }
 
 pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
+    cx.on_window_size(cx.callback(Msg::WindowSize));
     cx.window_title(s.app_update.title(s.demo));
     let mut visuals = WindowVisuals::new()
         .client_size(1040., 740.)
@@ -855,7 +864,7 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
     };
     Grid::new()
         .columns([GridLength::Pixel(194.), GridLength::STAR])
-        .children((nav(s, cx), work))
+        .children((nav(s, cx), work, queue_certificate::dialog_host(s, cx)))
         .into()
 }
 

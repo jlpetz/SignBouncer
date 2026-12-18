@@ -75,6 +75,7 @@ function git {
     $global:LASTEXITCODE = 0
     if ($args[0] -ceq '--no-replace-objects' -and $args[3] -ceq 'ls-tree') { return }
     if ($args[0] -ceq '--no-replace-objects' -and $args[3] -ceq 'rev-parse' -and $args[4] -like '*:signing-projects.json') { return '4' * 40 }
+    if ($args[0] -ceq '--no-replace-objects' -and $args[3] -ceq 'rev-parse' -and $args[4] -like '*:signing-policy.json') { return '6' * 40 }
     switch ($args[2]) {
         'rev-parse' { if ($args[3] -eq '--show-toplevel') { $Checkout } else { '1' * 40 } }
         'remote' { 'https://github.com/fixture-owner/signer.git' }
@@ -93,6 +94,8 @@ function gh {
         'repos/fixture-owner/signer/git/trees/*' {
             $policySha = if ($env:SIGNBOUNCER_TEST_STALE_POLICY) { '5' * 40 } else { '4' * 40 }
             $tree = @(@{path='signing-projects.json';type='blob';mode='100644';sha=$policySha;size=100})
+            $certSha = if ($env:SIGNBOUNCER_TEST_STALE_CERT) { '7' * 40 } else { '6' * 40 }
+            $tree += @{path='signing-policy.json';type='blob';mode='100644';sha=$certSha;size=100}
             if ($env:SIGNBOUNCER_TEST_COMPAT) { $tree += @{path='signbouncer-worker.json';type='blob';mode='100644';sha='3'*40;size=100} }
             @{truncated=$false; tree=$tree} | ConvertTo-Json -Compress -Depth 4
         }
@@ -173,9 +176,13 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
         $env:SIGNBOUNCER_TEST_STALE_POLICY = '1'
         Assert-Result ((Invoke-AdapterFixture Status).policyUpdateRequired -eq $true) 'A changed remote project policy was missed.'
         foreach ($action in 'Queue','Sign','Reject','Retry','Dismiss') {
-            Assert-Result ((Invoke-AdapterFixture $action 2 1).message -match 'project signing policy changed') "Stale policy accepted in $action."
+            Assert-Result ((Invoke-AdapterFixture $action 2 1).message -match 'signing policy changed') "Stale policy accepted in $action."
         }
     } finally { Remove-Item Env:SIGNBOUNCER_TEST_STALE_POLICY -ErrorAction SilentlyContinue }
+    $env:SIGNBOUNCER_TEST_STALE_CERT = '1'
+    try {
+        Assert-Result ((Invoke-AdapterFixture Sign 2 1).message -match 'signing policy changed') 'A stale certificate policy allowed signing.'
+    } finally { Remove-Item Env:SIGNBOUNCER_TEST_STALE_CERT }
     $oldRetry = @(Invoke-AdapterFixture Retry 1 1)
     Assert-Result ($oldRetry[-1].message -match 'Stale setup failure') 'Stale setup failure was retried.'
     Assert-Result ($item.type -ceq 'item' -and $item.runId -eq 777 -and $item.sha -ceq ('a' * 40) -and $item.attempt -eq 2 -and $item.files.Count -eq 3 -and

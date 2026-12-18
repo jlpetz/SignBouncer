@@ -161,6 +161,17 @@ function Get-ProjectOutstandingRuns([string]$Repository, [string]$Workflow, $Pro
     return $result
 }
 
+function Sync-LocalPolicyCommit($Form, [string[]]$Parents, [string]$Commit, [string]$PolicyPath) {
+    if (!$Form.checkout -or $Parents.Count -ne 1 -or $Parents[0] -cnotmatch '\A[0-9a-f]{40}\z' -or
+        $Commit -cnotmatch '\A[0-9a-f]{40}\z' -or $PolicyPath -cnotin 'signing-projects.json','signing-policy.json') { return $false }
+    try {
+        $sync = @{action='update-worker'; coordinator=$Form.coordinator; checkout=$Form.checkout; appVersion=$Form.appVersion
+            checkoutHead=$Parents[0]; coordinatorHead=$Commit; expectedPolicyPath=$PolicyPath}
+        $null = Invoke-WorkerMaintenance $sync
+        return $true
+    } catch { return $false }
+}
+
 function Remove-RemoteSetupProject($Form, $Repo, $Policy, $Project) {
     if (!$Repo.permissions.push) { throw 'Revoking a project requires write access to the private coordinator.' }
     $json = Edit-SetupPolicy $Policy -RemoveRepository $Project.repository
@@ -178,15 +189,10 @@ function Remove-RemoteSetupProject($Form, $Repo, $Policy, $Project) {
     $result.message = "Revoked $($Project.repository) in $($Repo.full_name) main."
     $result.localSynced = $false
     if ($Form.checkout) {
-        try {
-            if ($reply.commit.parents.Count -ne 1 -or $reply.commit.parents[0].sha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Unknown parent.' }
-            # Only fast-forward from the direct parent of our own policy-only commit. Other changes need their own review.
-            $sync = @{action='update-worker'; coordinator=$Repo.full_name; checkout=$Form.checkout; appVersion=$Form.appVersion
-                checkoutHead=$reply.commit.parents[0].sha; coordinatorHead=$reply.commit.sha}
-            $null = Invoke-WorkerMaintenance $sync
-            $result.localSynced = $true
+        $result.localSynced = Sync-LocalPolicyCommit $Form @($reply.commit.parents.sha) $reply.commit.sha 'signing-projects.json'
+        if ($result.localSynced) {
             $result.message += ' The local worker checkout is current.'
-        } catch {
+        } else {
             $result.message += ' The local worker could not fast-forward to the revocation commit. Review and update the checkout in Setup.'
         }
     } else { $result.message += ' Refresh the signing host checkout in Setup.' }
@@ -296,6 +302,10 @@ function Update-WorkerCheckout($Form, [string]$Path, $Settings, $CurrentMarker) 
             $null = Invoke-SetupGit $Path @('fetch','--no-tags','--no-recurse-submodules','--no-auto-maintenance','--refmap=','origin','refs/heads/main')
             if ((Invoke-SetupGit $Path @('rev-parse','FETCH_HEAD')) -cne $tip -or (Invoke-SetupGit $Path @('merge-base',$head,$tip)) -cne $head) {
                 throw 'Fetched private main no longer matches the reviewed fast-forward. Refresh and review again.'
+            }
+            if ($Form.expectedPolicyPath -and ((Invoke-SetupGit $Path @('rev-list','--parents','-n','1',$tip)) -cne "$tip $head" -or
+                (Invoke-SetupGit $Path @('diff','--no-renames','--name-only',$head,$tip,'--')) -cne $Form.expectedPolicyPath)) {
+                throw 'The fetched commit differs from the single reviewed policy change. Update the checkout in Setup.'
             }
             $nextMarker = Get-CompatibleWorkerMarker $Path $tip $Form.appVersion
             if ($CurrentMarker -and (!$nextMarker -or
@@ -535,12 +545,15 @@ function Get-ProjectSetupStatus($Form) {
     }
     if ($repo.permissions.admin) {
         foreach ($setting in @(
-            @{path="repos/$name/actions/secrets/SIGNING_CERTIFICATE_BASE64"; message='Select the public code-signing certificate and configure the source.'}
             @{path="$path/secrets/SIGNING_REPOSITORY"; message='Configure the private coordinator in the source signing environment.'}
             @{path="$path/variables/SIGNING_APP_CLIENT_ID"; message='Configure the GitHub App client ID.'}
             @{path="$path/secrets/SIGNING_APP_PRIVATE_KEY"; message='Authorize this project on the computer holding its GitHub App PEM.'}
         )) {
             if (!(Get-Resource $setting.path -AllowMissing)) { $problems += $setting.message }
+        }
+        if (!(Get-Resource "repos/$name/actions/secrets/SIGNING_CERTIFICATE_BASE64" -AllowMissing) -and
+            !(Get-Resource "repos/$name/actions/variables/SIGNING_CERTIFICATE_REPOSITORY" -AllowMissing).value) {
+            $problems += 'Configure the queue certificate repository or the public code-signing certificate for the source.'
         }
     } else { $problems += 'A source administrator must check credential presence.' }
     if ($problems.Count) { foreach ($problem in $problems) { Write-Host $problem }; return }
@@ -563,6 +576,11 @@ function Invoke-ProjectSetup($Form) {
     }
     if ($Form.action -cin 'list-projects','review-revocation','revoke-project') {
         Invoke-ProjectsAction $Form
+        return
+    }
+    if ($Form.action -cin 'certificate-status','review-certificate','replace-certificate') {
+        . "$PSScriptRoot/QueueCertificate.ps1"
+        Invoke-QueueCertificate $Form | ConvertTo-Json -Depth 12 -Compress
         return
     }
     if (!$Form.sourceTokenSecret) { $Form.sourceTokenSecret = 'SIGNING_SOURCE_READ_TOKEN' }
@@ -594,7 +612,7 @@ function Invoke-ProjectSetup($Form) {
 
 function Set-ProjectSource($Form, [switch]$KeyOnly) {
     $options = @{ SourceRepository = $Form.project; CoordinatorRepository = $Form.coordinator; KeyOnly = $KeyOnly }
-    foreach ($name in 'appKeyPath','clientId','certificatePath','reviewer') {
+    foreach ($name in 'appKeyPath','clientId','certificatePath','certificateRepository','reviewer') {
         if ($Form[$name]) { $options[$name] = $Form[$name] }
     }
     & "$PSScriptRoot/Configure-Source.ps1" @options

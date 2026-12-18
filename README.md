@@ -55,6 +55,8 @@ The expected value is `ykmd.dll`. Open SignBouncer normally in your RDP session 
 
 ## Manage signing projects
 
+**Signing Key/Cert** sits above the worker details in the left sidebar. It checks the card visible to this Windows session even when the queue is empty. A match shows the queue, certificate holder, fingerprint and expiry. Select an unknown fingerprint to review a reissue, or open **Setup → Queue certificate**. [Check a key and renew a queue certificate](docs/setup.md#check-a-key-and-renew-a-queue-certificate)
+
 Open **Projects** to see which repositories may request signatures from your coordinator. Each entry lists the exact application and installer filenames it can submit. **Add project** opens the existing setup form. For a listed project, you can check its GitHub setup, configure its signing environment or start a rehearsal with the repository already filled in.
 
 **Revoke…** lets a maintainer review the project and remove its signing permission. The change is recorded on the private coordinator. [Project permissions and outstanding runs](docs/setup.md#review-or-revoke-a-project)

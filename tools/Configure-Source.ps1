@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')][string]$CoordinatorRepository,
     [ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$ClientId,
     [string]$CertificatePath,
+    [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\z')][string]$CertificateRepository,
     [ValidatePattern('^[A-Za-z0-9-]+$')][string]$Reviewer,
     [string]$AppKeyPath,
     [switch]$VerifyOnly,
@@ -28,12 +29,28 @@ if ($KeyOnly) {
     $saved = (Get-Resource "$path/variables/SIGNING_APP_CLIENT_ID" -AllowMissing).value
     if (!$saved -or ($ClientId -and $saved -cne $ClientId)) { throw 'Configure the signing environment and its GitHub App client ID before adding the PEM.' }
     $ClientId = $saved
-} elseif (!$ClientId -or !$CertificatePath) { throw 'Enter the GitHub App client ID and select a public certificate.' }
+} elseif (!$ClientId -or (!$CertificatePath -and !$CertificateRepository) -or ($CertificatePath -and $CertificateRepository)) {
+    throw 'Enter the GitHub App client ID and choose one source for the certificate (published queue repository or public certificate file).'
+}
 if ($Reviewer -or !$KeyOnly) {
     if (!$Reviewer) { $Reviewer = (Get-Resource 'user').login }
     $reviewerId = (Get-Resource "users/$Reviewer").id
 }
-if (!$KeyOnly) {
+if (!$KeyOnly -and $CertificateRepository) {
+    . "$PSScriptRoot/../template/source/SigningEnvironment.ps1"
+    $publication = Get-PublishedSigningCertificate $CertificateRepository
+    $publicLeaf = ConvertFrom-ReleaseCertificate $publication.CertificateBase64 $publication.Sha256
+    try { Write-Host "Public queue $($publication.QueueId) · certificate SHA-256 $($publicLeaf.GetCertHashString('SHA256'))" } finally { $publicLeaf.Dispose() }
+    if ($visibleCoordinator) {
+        $pinnedFile = Get-Resource "repos/$CoordinatorRepository/contents/signing-policy.json?ref=refs%2Fheads%2Fmain"
+        if ($pinnedFile.type -cne 'file' -or $pinnedFile.path -cne 'signing-policy.json' -or $pinnedFile.encoding -cne 'base64') {
+            throw 'Could not verify the selected private queue policy.'
+        }
+        $policy = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pinnedFile.content)).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        if ($policy.certificateRepository -ine $CertificateRepository -or $policy.certificateQueueId -cne $publication.QueueId -or
+            $policy.certificateSha256 -ine $publication.Sha256) { throw 'The public certificate repository does not match the selected private queue policy.' }
+    }
+} elseif (!$KeyOnly) {
     $cert = [Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadCertificateFromFile((Resolve-Path -LiteralPath $CertificatePath).Path)
     try {
         $eku = $cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' }
@@ -89,11 +106,23 @@ try {
     $repoArgs = @('--repo',$SourceRepository)
     $envArgs = $repoArgs + @('--env','signing')
     if (!$VerifyOnly -and !$KeyOnly) {
-        $null = Invoke-GitHub (@('secret','set','SIGNING_CERTIFICATE_BASE64') + $repoArgs) $certificateData
+        if ($CertificateRepository) {
+            $null = Invoke-GitHub (@('variable','set','SIGNING_CERTIFICATE_REPOSITORY','--body',$CertificateRepository) + $repoArgs)
+        } else {
+            if ((Get-Resource "repos/$SourceRepository/actions/variables/SIGNING_CERTIFICATE_REPOSITORY" -AllowMissing).value) {
+                throw 'This project takes its certificate from the queue. Use its public certificate repository when configuring the project.'
+            }
+            $null = Invoke-GitHub (@('secret','set','SIGNING_CERTIFICATE_BASE64') + $repoArgs) $certificateData
+        }
         $null = Invoke-GitHub (@('secret','set','SIGNING_REPOSITORY') + $envArgs) $CoordinatorRepository
         $null = Invoke-GitHub (@('variable','set','SIGNING_APP_CLIENT_ID','--body',$ClientId) + $envArgs)
     }
-    foreach ($setting in "repos/$SourceRepository/actions/secrets/SIGNING_CERTIFICATE_BASE64","$path/secrets/SIGNING_REPOSITORY","$path/variables/SIGNING_APP_CLIENT_ID") {
+    $savedRepo = (Get-Resource "repos/$SourceRepository/actions/variables/SIGNING_CERTIFICATE_REPOSITORY" -AllowMissing).value
+    if ($CertificateRepository -and $savedRepo -cne $CertificateRepository) { throw 'GitHub did not confirm the selected queue certificate repository.' }
+    if (!$savedRepo -and !(Get-Resource "repos/$SourceRepository/actions/secrets/SIGNING_CERTIFICATE_BASE64" -AllowMissing)) {
+        throw 'Missing the public signing certificate or queue certificate repository.'
+    }
+    foreach ($setting in "$path/secrets/SIGNING_REPOSITORY","$path/variables/SIGNING_APP_CLIENT_ID") {
         if (!(Get-Resource $setting -AllowMissing)) { throw "Missing source setting $setting. Run configuration first." }
     }
     if (!$VerifyOnly -and $keyText) { $null = Invoke-GitHub (@('secret','set','SIGNING_APP_PRIVATE_KEY') + $envArgs) $keyText }

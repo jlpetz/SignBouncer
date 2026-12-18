@@ -46,6 +46,10 @@ jobs:
         run: ./tests/Test-SigningProgress.ps1
       - name: Test Remote Desktop minidriver detection
         run: ./tests/Test-RdpMinidriver.ps1
+      - name: Test certificate publication and source resolution
+        run: |
+          ./tests/Test-QueueCertificate.ps1
+          ./tests/Test-ReleaseCertificate.ps1
       - name: Exercise the detached signing protocol with disposable keys
         run: ./packaging/Test-Signing.ps1
       - name: Read the Cargo package version
