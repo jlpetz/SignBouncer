@@ -292,17 +292,23 @@ function Read-CommittedSigningHost([string]$Path, [string]$Revision, [string]$Na
     return $settings
 }
 
-function Update-WorkerCheckout($Form, [string]$Path, $Settings, $CurrentMarker) {
+function Get-ReviewedWorkerTip($Form, [string]$Path) {
     $head = $Form.checkoutHead
     $tip = $Form.coordinatorHead
-    $lock = Open-WorkerUpdateLock $Settings
+    $null = Invoke-SetupGit $Path @('fetch','--no-tags','--no-recurse-submodules','--no-auto-maintenance','--refmap=','origin','refs/heads/main')
+    if ((Invoke-SetupGit $Path @('rev-parse','FETCH_HEAD')) -cne $tip -or (Invoke-SetupGit $Path @('merge-base',$head,$tip)) -cne $head) {
+        throw 'Fetched private main no longer matches the reviewed fast-forward. Refresh and review again.'
+    }
+}
+
+function Update-WorkerCheckout($Form, [string]$Path, $Settings, $CurrentMarker, [switch]$AlreadyLocked) {
+    $head = $Form.checkoutHead
+    $tip = $Form.coordinatorHead
+    $lock = if (!$AlreadyLocked) { Open-WorkerUpdateLock $Settings }
     $nextLock = $null
     try {
         if ($head -cne $tip) {
-            $null = Invoke-SetupGit $Path @('fetch','--no-tags','--no-recurse-submodules','--no-auto-maintenance','--refmap=','origin','refs/heads/main')
-            if ((Invoke-SetupGit $Path @('rev-parse','FETCH_HEAD')) -cne $tip -or (Invoke-SetupGit $Path @('merge-base',$head,$tip)) -cne $head) {
-                throw 'Fetched private main no longer matches the reviewed fast-forward. Refresh and review again.'
-            }
+            Get-ReviewedWorkerTip $Form $Path
             if ($Form.expectedPolicyPath -and ((Invoke-SetupGit $Path @('rev-list','--parents','-n','1',$tip)) -cne "$tip $head" -or
                 (Invoke-SetupGit $Path @('diff','--no-renames','--name-only',$head,$tip,'--')) -cne $Form.expectedPolicyPath)) {
                 throw 'The fetched commit differs from the single reviewed policy change. Update the checkout in Setup.'
@@ -338,7 +344,7 @@ function Update-WorkerCheckout($Form, [string]$Path, $Settings, $CurrentMarker) 
         return @{message="The local worker checkout is current with $($Form.coordinator) main at $($tip.Substring(0,7))."}
     } finally {
         if ($nextLock) { $nextLock.Dispose() }
-        $lock.Dispose()
+        if ($lock) { $lock.Dispose() }
     }
 }
 
@@ -359,29 +365,64 @@ function Invoke-WorkerMaintenance($Form) {
     $settings = Read-CommittedSigningHost $target $Form.checkoutHead $Form.coordinator
     if ($Form.action -ceq 'update-worker') { $result = Update-WorkerCheckout $Form $target $settings $currentMarker }
     else {
-        if ($Form.action -ceq 'propose-template') {
-            if ($Form.checkoutHead -cne $Form.coordinatorHead) { throw 'Update the local checkout to private main before proposing template changes.' }
-            if (!$repo.permissions.push) { throw 'Proposing a template update requires write access to the private coordinator.' }
-        }
         . "$PSScriptRoot/WorkerTemplate.ps1"
-        $options = @{Checkout=$target; Repository=$Form.coordinator; Head=$Form.checkoutHead; AppVersion=$Form.appVersion}
+        if ($Form.checkoutHead -cne $Form.coordinatorHead) { Get-ReviewedWorkerTip $Form $target }
+        $result = Get-WorkerUpdateReview $Form $target $repo.permissions.push
+        if ($Form.action -ceq 'apply-template' -or ($Form.action -ceq 'propose-template' -and $Form.reviewId)) {
+            if ($Form.reviewId -cne $result.reviewId) { throw 'The update differs from the reviewed files or revisions. Refresh the update.' }
+        }
         if ($Form.action -ceq 'propose-template') {
-            $url = New-WorkerTemplateProposal @options
-            $pattern = '\Ahttps://github\.com/' + [regex]::Escape($Form.coordinator) + '/pull/[1-9][0-9]*\z'
-            if ($url -cnotmatch $pattern) { throw 'GitHub did not confirm a pull request in the private coordinator.' }
-            $result = @{message="Review the worker template pull request in $($Form.coordinator)."; pullRequest=$url}
-        } else {
-            $status = Get-WorkerTemplateStatus @options
-            $safe = @($status.outdated) + @($status.missing)
-            $kind = if ($safe.Count) { 'available' } elseif ($status.customized.Count) { 'customized' } else { 'current' }
-            $message = "Compared local checkout $($Form.checkoutHead.Substring(0,7)) with this app's worker template."
-            if ($safe.Count) { $message += " Available to update: $($safe -join ', ')." }
-            if ($status.customized.Count) { $message += " Review customized files manually: $($status.customized -join ', ')." }
-            if ('signbouncer-worker.json' -cin $status.customized) {
-                $message += ' After reviewing your customized worker, declare its minimum supported SignBouncer version in signbouncer-worker.json.'
+            if (!$repo.permissions.push) { throw 'Creating a pull request requires write access to the private coordinator.' }
+            if (!$result.files.Count) { throw 'No standard worker files need updating.' }
+            if (!$result.pullRequest) {
+                $result.pullRequest = New-WorkerTemplateProposal -Checkout $target -Repository $Form.coordinator -Head $Form.coordinatorHead -AppVersion $Form.appVersion -LocalHead $Form.checkoutHead
+                $result.message = "Review the worker changes in $($Form.coordinator)."
             }
-            if ($kind -ceq 'current') { $message += ' All managed files are current.' }
-            $result = @{message=$message; templateStatus=$kind}
+        }
+        if ($Form.action -ceq 'apply-template' -and !$result.reviewRequired) {
+            if (!$repo.permissions.push -and $result.files.Count) { throw 'Installing worker files on the coordinator requires write access.' }
+            $tip = $Form.coordinatorHead
+            if ($Form.checkoutHead -cne $tip) {
+                $null = Update-WorkerCheckout $Form $target $settings $currentMarker
+                $settings = Read-CommittedSigningHost $target $tip $Form.coordinator
+                $currentMarker = Get-CompatibleWorkerMarker $target $tip $Form.appVersion
+            }
+            if ($result.files.Count) {
+                $lock = Open-WorkerUpdateLock $settings
+                try {
+                    Assert-WorkerCheckoutState $target $tip
+                    Assert-WorkerRevisions $Form
+                    foreach ($status in 'queued','in_progress','waiting','pending','requested') {
+                        $active = Get-Resource "repos/$($Form.coordinator)/actions/workflows/sign.yml/runs?status=$status&per_page=1"
+                        if ($null -eq $active.total_count -or $active.workflow_runs -isnot [array]) { throw 'Could not verify current signing jobs. Check the worker update again.' }
+                        if ($active.total_count -gt 0) {
+                            $result.deferred = $true
+                            $result.message = "A signing job is $status on this coordinator. The worker update will be checked again after it finishes."
+                            return ($result | ConvertTo-Json -Depth 4 -Compress)
+                        }
+                    }
+                    # A pull request can be opened or edited while the PC syncs or queries active signing jobs.
+                    # Revalidate its contents immediately before committing. GitHub atomically enforces the main SHA.
+                    $latestContent = $null
+                    $latest = Get-WorkerUpdateReview $Form $target $repo.permissions.push ([ref]$latestContent)
+                    if ($latest.reviewId -cne $Form.reviewId) { throw 'The reviewed worker files changed. Refresh the update.' }
+                    if ($latest.reviewRequired) { return ($latest | ConvertTo-Json -Depth 4 -Compress) }
+                    try { $commit = Install-WorkerTemplateFiles $Form $latestContent }
+                    catch {
+                        if (!$_.Exception.Data['WorkerReviewRequired']) { throw }
+                        $result.reviewRequired = $true
+                        $result.message = 'GitHub requires a pull request or passing checks for this worker update. Submit the listed files for review.'
+                        return ($result | ConvertTo-Json -Depth 4 -Compress)
+                    }
+                    $sync = $Form.Clone()
+                    $sync.checkoutHead = $tip
+                    $sync.coordinatorHead = $commit
+                    try { $null = Update-WorkerCheckout $sync $target $settings $currentMarker -AlreadyLocked }
+                    catch { throw "The coordinator was updated at $($commit.Substring(0,7)). Sync this PC from its latest private main. $($_.Exception.Message)" }
+                    $result.message = "Installed $($result.files.Count) worker files on $($Form.coordinator) and this PC at $($commit.Substring(0,7))."
+                } finally { $lock.Dispose() }
+            } else { $result.message = "The worker on this PC is current with $($Form.coordinator) at $($tip.Substring(0,7))." }
+            $result.templateStatus = if ($result.customized.Count) { 'customized' } else { 'current' }
         }
     }
     $result | ConvertTo-Json -Depth 4 -Compress
@@ -570,7 +611,7 @@ function Invoke-ProjectSetup($Form) {
             }
         }
     }
-    if ($Form.action -cin 'update-worker','check-template','propose-template') {
+    if ($Form.action -cin 'update-worker','check-template','propose-template','apply-template') {
         Invoke-WorkerMaintenance $Form
         return
     }

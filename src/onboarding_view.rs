@@ -152,97 +152,164 @@ pub(crate) fn view(s: &Console, cx: &ViewContext<Console>, worker: View) -> View
 }
 
 fn worker_updates(s: &Console, cx: &ViewContext<Console>) -> View {
-    use updates::{Message as Update, Operation, TemplateStatus};
+    use updates::{Message as Update, Operation};
     let state = &s.onboarding.updates;
     let mut fields: Vec<View> = vec![bold("Worker script updates", 20.).into()];
+    fields.push(instructions("SignBouncer automatically updates the active queue’s worker files and this PC while the worker is idle."));
     let Some(rev) = &state.revisions else {
         fields.push(instructions(if s.config.worker_checkout.is_empty() {
-            "Register a worker checkout to check its scripts."
+            "Register this worker to check its files."
         } else {
-            "Refresh the worker connection to check its local and private main revisions."
+            "Refresh the GitHub connection to check this PC and its coordinator."
         }));
         return card(StackPanel::new().spacing(8.).children(fields)).into();
     };
     fields.push(instructions(&rev.repo));
-    fields.push(code(&format!("This PC     {}", rev.local)));
-    fields.push(code(&format!("Private main     {}", rev.main)));
-    let online = s.connected && !s.onboarding.busy && s.review.is_none();
-    let can_change = online
-        && s.compatibility_error.is_none()
-        && matches!(
-            s.active,
-            None | Some((
-                crate::backend::Mode::Status | crate::backend::Mode::Queue,
-                _
-            ))
-        );
     if let Some(reason) = &s.compatibility_error {
+        fields.push(bold("Signing paused", 16.).into());
         fields.push(instructions(reason));
-    }
-    if state.differs() {
-        fields.push(instructions("Private main has newer worker scripts. Updating fast-forwards this PC’s clean checkout to the reviewed revision."));
-        fields.push(
-            horizontal()
-                .children((
-                    command("Review changes", Message::Updates(Update::Review), cx)
-                        .style(ButtonStyle::TextLink),
-                    command(
-                        "Update worker scripts",
-                        Message::Updates(Update::Run(Operation::Update)),
-                        cx,
-                    )
-                    .is_enabled(can_change && state.can_run(Operation::Update)),
-                ))
+        if s.required_app_version.is_some() {
+            fields.push(
+                crate::views::button(
+                    "Get a compatible SignBouncer release",
+                    Msg::OpenCompatibleReleases,
+                    cx,
+                )
                 .into(),
-        );
-    } else {
-        fields.push(instructions(
-            "The local checkout matches the last checked private main revision.",
-        ));
+            );
+        }
+    } else if s.projects.needs_worker_update {
+        fields.push(bold("Update required before signing", 16.).into());
+        fields.push(instructions("The coordinator's signing policy has changed. Signing resumes after the automatic update on this PC."));
+    } else if s.connected {
+        fields.push(instructions("The current worker version supports signing."));
     }
     if !s.connected {
         fields.push(instructions(
-            "Offline. Reconnect to check or update the worker.",
+            "GitHub is disconnected. Reconnect to update this worker.",
         ));
     }
-    fields.push(bold("Public coordinator template", 17.).into());
-    fields.push(instructions("Compare the worker scripts bundled with this app to this checkout. Once it matches private main, you can propose template changes in a private pull request."));
-    if !state.template_message.is_empty() {
-        fields.push(instructions(&state.template_message));
+    if !s.listening {
+        fields.push(instructions(
+            "Automatic updates are paused while listening is paused.",
+        ));
     }
-    fields.push(
+    if state.differs() {
+        fields.push(instructions(&format!(
+            "This PC is on {}. The coordinator has newer changes at {}.",
+            &rev.local[..7],
+            &rev.main[..7]
+        )));
+        fields.push(link(
+            "See changes already on the coordinator",
+            Message::Updates(Update::Review),
+            cx,
+        ));
+    } else {
+        fields.push(instructions(&format!(
+            "This PC matches the coordinator at {}.",
+            &rev.main[..7]
+        )));
+    }
+    if let Some(plan) = &state.plan {
+        fields.push(
+            bold(
+                format!(
+                    "Worker files included with this app · v{}",
+                    plan.bundle_version
+                ),
+                16.,
+            )
+            .into(),
+        );
+        if !plan.files.is_empty() {
+            fields.push(instructions("Files included in this update"));
+            fields.push(code(&plan.files.join("\n")));
+        } else if plan.customized.is_empty() {
+            fields.push(instructions(
+                "The coordinator already has these worker files.",
+            ));
+        }
+        if !plan.customized.is_empty() {
+            fields.push(instructions("These files differ from the supplied versions or depend on a customized file. Your team maintains them."));
+            fields.push(code(&plan.customized.join("\n")));
+            fields.push(link(
+                "View the coordinator’s files on GitHub",
+                Message::Updates(Update::ViewProjectFiles),
+                cx,
+            ));
+        }
+        if !plan.can_write && !plan.files.is_empty() {
+            fields.push(instructions("A coordinator maintainer can publish these changes. Your GitHub account can download updates that have reached the coordinator."));
+        }
+    }
+    if !state.checked.is_empty() {
+        fields.push(instructions(&state.checked));
+    }
+    if let Some(minutes) = state.retry_minutes(std::time::Instant::now()) {
+        fields.push(instructions(&format!(
+            "SignBouncer will retry in about {minutes} {} when the worker is idle.",
+            if minutes == 1 { "minute" } else { "minutes" }
+        )));
+    }
+    let blocked = updates::activity_block(s);
+    if let Some(reason) = blocked {
+        fields.push(instructions(reason));
+    }
+    let available = s.connected && blocked.is_none() && s.compatibility_error.is_none();
+    let control = |label: &str, op| {
         command(
-            "Check template",
-            Message::Updates(Update::Run(Operation::Check)),
+            label,
+            Message::Updates(Update::Run(op, state.generation)),
             cx,
         )
-        .is_enabled(online && state.can_run(Operation::Check))
-        .into(),
-    );
-    if state.template == Some(TemplateStatus::Available) {
+        .is_enabled(available && state.can_run(op))
+    };
+    if let Some(op) = state.primary() {
         fields.push(
-            command(
-                "Propose template update",
-                Message::Updates(Update::Run(Operation::Propose)),
-                cx,
+            control(
+                if op == Operation::Sync {
+                    "Update this PC now"
+                } else {
+                    "Update worker now"
+                },
+                op,
             )
-            .is_enabled(can_change && state.can_run(Operation::Propose))
+            .style(ButtonStyle::Accent)
             .into(),
         );
     }
+    for url in &state.pull_requests {
+        let number = url.rsplit('/').next().unwrap_or_default();
+        fields.push(link(
+            &format!(
+                "{} #{number}",
+                if state.needs_review {
+                    "Open GitHub review"
+                } else {
+                    "View related pull request"
+                }
+            ),
+            Message::Updates(Update::PullRequest(url.clone())),
+            cx,
+        ));
+    }
+    if state.needs_review
+        && state.pull_requests.is_empty()
+        && state
+            .plan
+            .as_ref()
+            .is_some_and(|p| !p.files.is_empty() && p.can_write)
+    {
+        fields.push(
+            control("Create a pull request for review", Operation::Propose)
+                .style(ButtonStyle::TextLink)
+                .into(),
+        );
+    }
+    fields.push(control("Check for worker updates", Operation::Check).into());
     if !state.outcome.is_empty() {
         fields.push(instructions(&state.outcome));
-    }
-    if state.pull_request.is_some() {
-        fields.push(
-            command(
-                "Open private pull request",
-                Message::Updates(Update::PullRequest),
-                cx,
-            )
-            .style(ButtonStyle::TextLink)
-            .into(),
-        );
     }
     card(StackPanel::new().spacing(8.).children(fields)).into()
 }

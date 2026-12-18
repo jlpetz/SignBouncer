@@ -29,6 +29,12 @@ function Invoke-GitHub([string[]]$Arguments, [string]$InputText, [switch]$AllowM
         $details = $diagnostic.GetAwaiter().GetResult()
         if ($process.ExitCode) {
             if ($AllowMissing -and $details -match 'HTTP 404') { return }
+            if ($Arguments[0] -ceq 'api' -and $Arguments[1] -ceq 'graphql' -and $InputText -cmatch '\bcreateCommitOnBranch\s*\(' -and
+                $details -imatch 'changes must be made through a pull request|pull request (?:reviews? )?(?:is |are )?required|required status check .{0,160}(?:is expected|has not|must pass)|required approving review') {
+                $failure = [InvalidOperationException]::new('GitHub requires a pull request or passing checks for this worker update.')
+                $failure.Data['WorkerReviewRequired'] = $true
+                throw $failure
+            }
             $reason = if ($details -match 'HTTP \d{3}') { $Matches[0] } else { "exit $($process.ExitCode)" }
             if ($details -match 'HTTP (409|422)') { throw "GitHub declined this update ($reason). Refresh and review the current policy, permissions and branch rules before retrying." }
             throw "GitHub CLI $($Arguments[0]) failed ($reason). Check gh auth status and your repository permissions."

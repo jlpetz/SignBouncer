@@ -2,6 +2,8 @@
 
 The **source repository** builds and publishes the application. The **private coordinator** holds the approved project names, executable names and certificate fingerprint. A **worker** is the Windows computer where you review a request and use the hardware key. You can move the worker without changing either repository.
 
+**For a new installation**, [prepare the workstation](#prepare-the-workstation), then follow [Set up signing in the app](#set-up-signing-in-the-app). You publish a certificate once per queue and give each project its repository address once. For a reissue, [replace the queue certificate in SignBouncer](#check-a-key-and-renew-a-queue-certificate). Every connected project picks it up on its next build.
+
 ## Prepare the workstation
 
 Use Windows 11 x64, an interactive desktop and a PowerShell 7.6 or newer terminal. Install missing packages with WinGet. Windows Terminal is a convenient host for the setup commands.
@@ -31,15 +33,16 @@ Open **Setup** and choose a **Setup task**. You can do administration on the com
 | When | In SignBouncer |
 | --- | --- |
 | Starting a signing system | Choose **Create or reuse a private coordinator**. Enter the private repository name and a local checkout path. For a new coordinator, enter the first public source repository, select the exported **public** code-signing certificate, and list the application executables and optional installer. Confirm to create and populate the coordinator. |
+| Publishing the queue’s certificate | Create a public repository with an initial commit on `main` for this queue. Open **Setup → Queue certificate**, insert the key and select its certificate. Enter the public repository, choose **Review selected queues**, compare the fingerprint and confirm. Allow public disclosure of the holder information in this certificate. Keep the coordinator private. |
 | Giving the signer access to build inputs | Choose **Set the artifact reader**. Follow **Create fine-grained token on GitHub**, select the public source repositories and grant **Actions → Read-only**. Paste the token into the masked field and save it to the private coordinator. |
-| Connecting a source repository | Choose **Configure the source environment**. The coordinator owner registers the dispatch App on GitHub, installs it on the private coordinator and generates the PEM. The source administrator enters the client ID, reviewer and public certificate. They can select the PEM here or supply it later. |
+| Connecting a source repository | Choose **Configure the source environment**. The coordinator owner registers the dispatch App on GitHub, installs it on the private coordinator and generates the PEM. The source administrator enters the client ID, reviewer and **Queue’s public certificate repository**. Open this form from **Projects → Signing environment** to prefill the address when SignBouncer has read the active queue’s publication. Otherwise enter its public repository name. They can select the PEM here or supply it later. |
 | Supplying a missing PEM | On the computer holding the PEM, choose **Check a project or set its App key**. Enter the source and coordinator names, choose **Check project**, browse to the PEM, then choose **Save verified App key** and confirm. This task requires source administration access. You can leave the YubiKey on the signing PC. |
 | Connecting the signing PC | Insert the YubiKey, choose **Register this worker**, select the private checkout and choose **Save and check worker**. The default worker name is the computer name. On a replacement PC, first use **Create or reuse a private coordinator** to clone your existing coordinator. |
 | Testing the integration | Choose **Connect a release workflow and rehearse**. Open the workflow template, adapt the project's build and packaging commands, and merge that workflow into the source repository. Choose **Start rehearsal on main**. The signing PC shows the release in **Waiting** when its signing gate opens. |
 
 ![Project setup with source and coordinator fields, a project check and a file picker for the GitHub App PEM](screenshots/project-setup.png)
 
-For additional projects in the same signing team, open **Projects → Add project**. Enter the exact public repository, application executable names, optional installer and artifact reader secret name. Choose **Add project to policy → Confirm** and look for **Setup result** near the top of the form. Update the private checkout on other signing PCs. Configure the source environment and add its release workflow. One private coordinator and one worker can serve multiple trusted public source projects.
+For additional projects in the same signing team, open **Projects → Add project**. Enter the exact public repository, application executable names, optional installer and artifact reader secret name. Choose **Add project to policy → Confirm** and look for **Setup result** near the top of the form. Select the new project’s **Signing environment**, enter the queue’s public certificate repository and configure its dispatch credentials. Install the queue-aware release workflow and start a rehearsal. Other listening signing PCs pick up the new project automatically when their queue is active and idle. One private coordinator and one worker can serve multiple trusted public source projects.
 
 The hosted signing job uses the saved artifact reader to download build inputs. Fine-grained tokens include read access to public repositories, so an existing reader can already work for a new public source. Test a real artifact download or run a rehearsal before changing the token. If the reader lacks access, add the source to its repository selection with **Actions → Read-only**. Editing that selection keeps the token value. [GitHub token permissions](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) · [Artifact downloads](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact)
 
@@ -61,11 +64,12 @@ Revoking a project removes its entry from the signing policy. When retiring the 
 
 ## First coordinator from PowerShell
 
-Start PowerShell in the extracted SignBouncer folder or at the root of a SignBouncer source checkout. Replace the example values below. `$publicCert` is an exported **public** code-signing certificate in DER or PEM format. A Windows certificate export should use *No, do not export the private key*.
+The GUI steps above are the usual setup. For a scripted installation, start PowerShell in the extracted SignBouncer folder or at the root of a SignBouncer source checkout. Replace the example values below. `$publicCert` is an exported **public** code-signing certificate in DER or PEM format. A Windows certificate export should use *No, do not export the private key*.
 
 ```powershell
 $coordinator = 'signing-team/private-signing'
 $source = 'application-team/desktop-app'
+$certificateRepository = 'signing-team/signing-certificates'
 $publicCert = 'C:\Certificates\publisher.cer'
 $checkout = Join-Path $env:USERPROFILE 'private-signing'
 ```
@@ -84,6 +88,8 @@ git -C $checkout push -u origin main
 
 Omit `-InstallerFile` when signing just one executable and pass that filename to `-AppFiles`. For SignBouncer itself, use `-AppFiles 'signbouncer.exe','uninstaller.exe' -InstallerFile 'setup.exe'`. Its signing requests use the lowercase filename, and the installer and portable ZIP deliver `SignBouncer.exe`. Check `signing-policy.json` against the certificate's SHA-256 fingerprint through a trusted channel. The private repository's writers control code executed on the signing host.
 
+Publish the public certificate from **Setup → Queue certificate** in `$certificateRepository` before configuring a source workflow. This is also the screen for future renewals.
+
 ## Connect GitHub
 
 1. **Coordinator owner — create the dispatch App.** Use the registration link for a personal account, or open your organisation's **Settings → Developer settings → GitHub Apps → New GitHub App**. Pick a unique App name, set the homepage to your project, disable the webhook, set **Actions → Read and write** and **Contents → Read-only**, and choose **Only on this account**. Register it, open **Install App**, and install on **Only select repositories → your private coordinator**. Save the **Client ID** from the App's General page. Under **Private keys**, choose **Generate a private key**. Keep the downloaded PEM with the GitHub administrator. [Prefilled App registration](https://github.com/settings/apps/new?webhook_active=false&public=false&actions=write&contents=read) · [Manage GitHub Apps](https://github.com/settings/apps)
@@ -96,13 +102,13 @@ Omit `-InstallerFile` when signing just one executable and pass that filename to
    gh secret set SIGNING_SOURCE_READ_TOKEN --repo $coordinator
    ```
 
-3. **Source administrator — connect the release workflow.** Adapt the [source workflow example](../template/source/README.md) or use SignBouncer's release workflow directly for SignBouncer. From the computer with the App key, run the command below. It protects the `signing` environment with a human reviewer, restricts it to `main` and version tags, verifies the App key against the coordinator installation, and stores the source certificate and dispatch settings. The reviewer can approve their own releases with this configuration. Pass `-Reviewer other-login` to choose another reviewer.
+3. **Source administrator — connect the release workflow.** Adapt the [source workflow example](../template/source/README.md) or use SignBouncer's release workflow directly for SignBouncer. From the computer with the App key, run the command below. It protects the `signing` environment with a human reviewer, restricts it to `main` and version tags, verifies the App key against the coordinator installation, and stores the queue’s public certificate repository address and dispatch settings. The reviewer can approve their own releases with this configuration. Pass `-Reviewer other-login` to choose another reviewer.
 
    ```powershell
-   .\tools\Configure-Source.ps1 -SourceRepository $source -CoordinatorRepository $coordinator -ClientId 'YOUR_APP_CLIENT_ID' -CertificatePath $publicCert -AppKeyPath 'C:\Keys\dispatch-app.pem'
+   .\tools\Configure-Source.ps1 -SourceRepository $source -CoordinatorRepository $coordinator -ClientId 'YOUR_APP_CLIENT_ID' -CertificateRepository $certificateRepository -AppKeyPath 'C:\Keys\dispatch-app.pem'
    ```
 
-   To inspect the result, open the source repository's **Settings → Environments → signing**. It should show the required reviewer, a `main` branch rule and a `v*.*.*` tag rule. The environment has the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. The source repository's **Settings → Secrets and variables → Actions** has either the queue’s `SIGNING_CERTIFICATE_REPOSITORY` variable or the legacy `SIGNING_CERTIFICATE_BASE64` secret. GitHub shows secret names after saving. Re-run setup with `-VerifyOnly` to check presence, and rehearse to exercise the actual credentials. Save the original App PEM in restricted, encrypted storage for future projects.
+   To inspect the result, open the source repository's **Settings → Environments → signing**. It should show the required reviewer, a `main` branch rule and a `v*.*.*` tag rule. The environment has the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. The source repository's **Settings → Secrets and variables → Actions** shows the `SIGNING_CERTIFICATE_REPOSITORY` variable with the queue’s public repository address. GitHub shows secret names after saving. Re-run setup with `-VerifyOnly` to check presence, and rehearse to exercise the actual credentials. Save the original App PEM in restricted, encrypted storage for future projects.
 
 ### When the two owners differ
 
@@ -129,13 +135,21 @@ On a workstation that already has the checkout, **Setup → Worker script update
 
 **Install a desktop update.** The bottom-left corner shows the version running on this PC. At startup and every 24 hours while running, the app checks the latest stable public release. The title bar reports the result. To check immediately, open **Setup**, select **Register this worker** and choose **Check for app updates**. When the sidebar offers **Open v… release**, follow it, download the signed installer and install it on the signing PC. For a portable installation, extract the new ZIP into a fresh folder and launch its executable. [Signed releases](https://github.com/jlpetz/SignBouncer/releases)
 
-**Apply a team update on a signing PC.** The normal connection check compares the local private checkout with private `main`. When Waiting shows an update, choose **Review worker updates**. You can also choose **Worker script updates** from the Setup task list. **Review changes** opens the GitHub comparison between **This PC** and **Private main**. After reviewing the changes, choose **Update worker scripts**. The update fast-forwards the clean checkout on its local `main` branch to the commit you reviewed. Resolve pending edits or unfinished Git operations first. If the commits change while you are reviewing them, refresh and review the new comparison. Each signing PC has its own checkout.
+Worker updates run automatically for the active queue while listening is on and the worker is idle. **Waiting → Worker updates** or **Setup → Worker script updates** shows the outcome. Each signing PC has its own checkout. An app release can include the same compatible worker as the previous release.
 
-![Worker script updates shows this PC and private main, the GitHub comparison, the local update and the public template check](screenshots/worker-updates.png)
+| Situation | What happens |
+| --- | --- |
+| The app includes updated worker files | With write access, SignBouncer applies the compatible bundled files to the private coordinator and syncs this PC. It adds any missing settings with documented defaults and keeps your configured values. |
+| Your team already updated the coordinator | Each listening, idle PC downloads the team's revision, including PCs whose GitHub account only has read access. |
+| Your GitHub account only has read access and the coordinator needs new files | A maintainer can open the same app release on their PC to update the coordinator. |
+| A signing job is running | The update waits. Transient update failures are retried automatically. You can inspect the reason and retry from this screen. |
+| A GitHub rule requires review or a change conflicts with custom worker code | The screen identifies the files or rule and links to an existing review or offers to create one. After the team resolves it, the worker checks again. |
+| The local checkout has edits or an unfinished Git operation | Resolve those changes in the checkout so the update can proceed. |
+| The coordinator requires a newer desktop | Install a compatible SignBouncer release before signing. |
 
-**Bring public template changes into your private coordinator.** The app checks the bundled template the first time it sees a connected checkout and whenever the checked revisions change. To repeat the check, choose **Check template**. A desktop-only release may bundle the previous compatible template, so installing the GUI can leave the worker scripts current. If eligible stock files have updates, bring this PC up to private `main` and choose **Propose template update**, then **Open private pull request**. A maintainer with write access creates the draft PR. Review its file changes in the private repository, follow the team's approval rules and merge when ready. Then each signing PC can use **Update worker scripts**.
+Worker code comes from the installed desktop release. SignBouncer checks the private revision again before writing. Project authorizations, chosen certificates and credentials stay under your team's control. [Maintaining a customized coordinator](../template/signer/README.md#move-a-customized-coordinator-to-the-bundled-worker)
 
-The proposal covers recognized stock worker scripts, the signing workflow and eligible compatibility metadata. It lists customized files for manual review. Project allowlists, certificate pins, secrets and workstation settings stay under team control. If either checked revision declares a newer required app or an unsupported worker protocol, Waiting explains why signing is paused. Follow the release link to install a compatible app, or ask the coordinator maintainer to review the declaration. [Coordinator maintenance details](../template/signer/README.md#maintain-the-private-coordinator)
+![Worker update screen showing the result of an automatic update](screenshots/worker-updates.png)
 
 ## Rehearse and release
 
@@ -181,16 +195,20 @@ Every coordinator added on this PC can run worker code as the current Windows us
 
 ## Check a key and renew a queue certificate
 
-Look above **Worker** in the left sidebar. **No key detected** means Windows sees no card in this session. **No cert on key** means Windows could read the card and found no supported RSA code-signing certificate. **Cert unknown** identifies a certificate the queue does not use, or says **Couldn’t read certificate** if the card or provider is unavailable. A matched, valid certificate shows **Ready to sign for queue** when the worker and GitHub connection are ready. A PIN or touch may still be needed when signing. On an RDP host, check that smart-card redirection and the Yubico driver are active. [Remote Desktop setup](../README.md#use-a-yubikey-over-remote-desktop)
+Look above **Worker** in the left sidebar. Open **Signing Key/Cert** to compare **Expected by queue** with **Detected on key**. Each shows the full SHA-256 fingerprint, holder and expiry when available. Even a queue that has never migrated has an expected fingerprint. For that queue, a matching public certificate in the signing user’s Windows store can supply its name and dates.
 
-**Existing installations can sign with their current setup immediately after upgrading.** To adopt a single certificate update point later, first finish signing any releases prepared under the existing policy.
+**Cert unknown** can mean Windows read a different certificate or could only complete part of the check. Setup lists the certificates actually read and any Windows reader error. Trace records a reader error when it changes. **No key detected** means Windows sees no card in the app’s session. A matched, valid certificate shows **Ready to sign for queue** once the worker and GitHub connection are ready. When the key is forwarded over RDP, check it in the Windows session running SignBouncer. [Remote Desktop setup](../README.md#use-a-yubikey-over-remote-desktop)
 
-1. Update the private coordinator's worker template to the version with live certificate checks. On each signing PC, refresh the private checkout from **Setup → Worker script updates**. A customized coordinator needs the same checks immediately before key use and before returning signatures.
+![An unmatched signing key shows its holder and expiry in the sidebar and both full fingerprints in Setup](screenshots/queue-certificate.png)
+
+**One-time migration for existing projects.** If a source workflow reads a checked-in certificate or a per-project certificate secret, finish any signing runs that depend on it. A queue already set up with the shared publication can skip straight to renewal.
+
+1. Open SignBouncer and leave listening on so the active queue and this PC receive compatible worker updates. **Setup → Worker script updates** shows the outcome. A customized coordinator needs the same checks immediately before key use and before returning signatures.
 2. Open **Setup → Queue certificate**, insert the current key, and select its certificate. For first publication, give each queue its own public GitHub repository with a `main` branch. Each queue publishes to `signbouncer/certificate.json` in its repository, even when several queues use the same certificate. The administrator needs write access to that repository and its private coordinator.
 3. Select the queues that should adopt this certificate. Choose **Review selected queues** and compare each current fingerprint with the proposed certificate, its validity dates and its publication destination. Finish or cancel the listed active runs before replacing their queue’s certificate. The confirmation names the eligible queues. Each queue is updated independently and has its own result. If publication is interrupted, open the review again with the active key to finish it.
-4. Migrate each source workflow once to the queue-aware template. Under **Projects → Signing environment**, enter the **Queue’s public certificate repository** and confirm. Run a fresh rehearsal. A project with a hard-coded certificate file needs its workflow updated to use the queue setting. [Source workflow integration](../template/source/README.md#use-the-queues-public-certificate)
+4. Migrate each source workflow once to the queue-aware template. Under **Projects → Signing environment**, enter the **Queue’s public certificate repository** and confirm. Run a fresh rehearsal. After a successful rehearsal, remove the obsolete certificate secret or file from the source project. Older workflow revisions that still rely on that copy need it for a fresh build. [Source workflow integration](../template/source/README.md#use-the-queues-public-certificate)
 
-For the next reissue, click the new certificate's fingerprint under **Cert unknown** and choose **Review replacement**. The public repository and queue are already set. Migrated projects read the new public certificate on their next build. Each build retains the certificate it used, so a build prepared for a retired certificate needs fresh signing inputs. SignBouncer updates the signing PC’s clean checkout to its own certificate change. If the checkout has other changes or the worker is busy, use **Setup → Worker script updates** when ready. Refresh other signing PCs there too.
+**Renew an established queue.** When your certificate is reissued, click the new certificate's fingerprint under **Cert unknown** and choose **Review replacement**. The public repository and queue are already set. Migrated projects read the new public certificate on their next build. Each build retains the certificate it used, so a build prepared for a retired certificate needs fresh signing inputs. SignBouncer updates the signing PC’s clean checkout to its own certificate change. Other signing PCs download the new private policy when their queue is active, listening and idle. **Setup → Worker script updates** shows progress or a local edit that needs attention.
 
 ## PIN prompts
 

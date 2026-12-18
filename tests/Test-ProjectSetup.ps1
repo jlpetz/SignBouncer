@@ -54,6 +54,30 @@ function Invoke-GitHub([string[]]$Arguments, [string]$InputText, [switch]$AllowM
             }
         }
         api {
+            if ($Arguments[1] -ceq 'graphql') {
+                Assert (($Arguments -join ' ') -ceq 'api graphql --input -') 'Unexpected GraphQL request.'
+                $payload = $InputText | ConvertFrom-Json
+                $change = $payload.variables.input
+                Assert ($payload.query -match 'createCommitOnBranch' -and $change.branch.repositoryNameWithOwner -ceq 'owner/signer' -and
+                    $change.branch.branchName -ceq 'main' -and $change.expectedHeadOid -ceq (Run-TestGit @("--git-dir=$bare",'rev-parse','main')) -and
+                    $change.fileChanges.additions.Count -eq 1 -and $change.fileChanges.additions[0].path -ceq 'signbouncer-worker.json') 'Unreviewed commit target, parent or files.'
+                $bytes = [Convert]::FromBase64String($change.fileChanges.additions[0].contents)
+                Assert ([Text.Encoding]::UTF8.GetString($bytes) -ceq (Read-WorkerTemplateText 'signbouncer-worker.json')) 'Installed bytes differ from the bundle.'
+                if ($state.denyReview) {
+                    $failure = [InvalidOperationException]::new('Fixture required check.')
+                    $failure.Data['WorkerReviewRequired'] = $true
+                    throw $failure
+                }
+                if ($state.compareAndSwapFails) { throw 'Fixture main changed after review; expectedHeadOid failed.' }
+                $tempClone = Join-Path $fixture.FullName ("worker-" + [guid]::NewGuid())
+                $null = Run-TestGit @('clone',$bare,$tempClone)
+                [IO.File]::WriteAllBytes((Join-Path $tempClone 'signbouncer-worker.json'),$bytes)
+                $null = Run-TestGit @('-C',$tempClone,'commit','-am','Install reviewed worker files')
+                $null = Run-TestGit @('-C',$tempClone,'push','origin','main')
+                $state.installs++
+                $oid = Run-TestGit @('-C',$tempClone,'rev-parse','HEAD')
+                return @{data=@{createCommitOnBranch=@{commit=@{oid=$oid;parents=@{nodes=@(@{oid=$change.expectedHeadOid})}}}}} | ConvertTo-Json -Depth 8
+            }
             Assert (($Arguments -join ' ') -ceq 'api --method PUT repos/owner/signer/contents/signing-projects.json --input -') 'Unexpected API write'
             $payload = $InputText | ConvertFrom-Json
             Assert ($payload.sha -ceq (Run-TestGit @("--git-dir=$bare",'rev-parse','main:signing-projects.json'))) 'Missing expected prior policy blob'
@@ -94,6 +118,27 @@ function Get-Resource([string]$Path, [switch]$AllowMissing) {
         '\Arepos/owner/signer/git/ref/heads/main\z' {
             return @{ref='refs/heads/main'; object=@{type='commit'; sha=(Run-TestGit @("--git-dir=$bare",'rev-parse','main'))}}
         }
+        '\Arepos/owner/signer/branches/main\z' {
+            return @{name='main'; protected=[bool]$state.protected; commit=@{sha=(Run-TestGit @("--git-dir=$bare",'rev-parse','main'))}}
+        }
+        '\Arepos/owner/signer/rules/branches/main\z' { return @{type=$state.ruleType} }
+        '\Arepos/owner/signer/branches/main/protection\z' {
+            if ($state.hideRules) { throw 'Fixture permission failure reading branch protection.' }
+            return @{allow_force_pushes=@{enabled=$false}}
+        }
+        '\Arepos/owner/signer/pulls\?state=open&base=main&sort=created&direction=asc&per_page=100&page=1\z' {
+            if ($state.hasOverlaps) { foreach ($number in 5,6) { @{state='open';base=@{ref='main';repo=@{full_name='owner/signer'}};number=$number} } }
+            return
+        }
+        '\Arepos/owner/signer/pulls/(5|6)/files\?per_page=100&page=1\z' {
+            if ($state.identical) {
+                if ($Matches[1] -ceq '5') { @{filename='team-extra.ps1';status='modified';sha=('c'*40)} }
+                return @{filename='signbouncer-worker.json';status='modified';sha=$state.bundledBlob}
+            }
+            if ($Matches[1] -ceq '5') { @{filename='team.ps1'}; @{filename='moved-marker.json';previous_filename='signbouncer-worker.json'} }
+            else { @{filename='signbouncer-worker.json'} }
+            return
+        }
         '\Arepos/owner/signer/compare/main\.\.\.([0-9a-f]{40})\?per_page=1\z' {
             $head = $Matches[1]
             $tip = Run-TestGit @("--git-dir=$bare",'rev-parse','main')
@@ -123,6 +168,10 @@ function Get-Resource([string]$Path, [switch]$AllowMissing) {
                 @{id=32;run_number=2;status='in_progress';display_title='next 12/1 setup'}
                 @{id=31;run_number=1;status='waiting';display_title='source/demo 11/1 app'}
                 @{id=30;run_number=4;status='waiting';display_title='customized run name'})}
+        }
+        '\Arepos/owner/signer/actions/workflows/sign\.yml/runs\?status=([a-z_]+)&per_page=1\z' {
+            if ($state.busySigning -and $Matches[1] -ceq 'in_progress') { return @{total_count=1;workflow_runs=@(@{id=42;status='in_progress'})} }
+            return @{total_count=0;workflow_runs=@()}
         }
         '\Arepos/source/next/environments/signing\z' { return @{deployment_branch_policy=@{custom_branch_policies=$true};protection_rules=@(@{type='required_reviewers';reviewers=@(1)})} }
         '\Arepos/source/next/environments/signing/deployment-branch-policies\?per_page=100&page=1\z' { return @{branch_policies=@(@{type='branch';name='main'},@{type='tag';name='v*.*.*'})} }
@@ -212,9 +261,10 @@ try {
         (Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $before) 'Certificate automation pulled an unrelated checkout update.'
     $check = $update.Clone(); $check.action = 'check-template'
     $inspection = Invoke-ProjectSetup $check | ConvertFrom-Json
-    Assert ($inspection.templateStatus -ceq 'current' -and $inspection.message.Contains($before.Substring(0,7))) 'Checking a reader checkout behind main should report its local stock template.'
+    Assert ($inspection.templateStatus -ceq 'current' -and !$inspection.files.Count -and !$inspection.canWrite -and
+        $inspection.reviewId -cmatch '\A[a-f0-9]{64}\z' -and $inspection.bundleVersion -ceq $appVersion) 'A reader must be able to check private main without changing the local checkout.'
     $check.action = 'propose-template'
-    Expect-Failure { Invoke-ProjectSetup $check } 'Update the local checkout'
+    Expect-Failure { Invoke-ProjectSetup $check } 'write access'
     $invalid = $update.Clone(); $invalid.Remove('appVersion')
     Expect-Failure { Invoke-ProjectSetup $invalid } 'application version'
     foreach ($invalidVersion in 'broken','0.1.0') {
@@ -328,6 +378,61 @@ try {
             Assert ((Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $after) 'Existing setup fast-forward bypassed compatibility.'
         }
     }
+
+    # The installed app compares against private main, including when a PC has not fetched its latest commit.
+    $oldMarker = [ordered]@{schema=1; templateVersion='0.2.3'; minimumAppVersion='0.2.3'; workerProtocol=1}
+    [IO.File]::WriteAllText($markerPath, ($oldMarker | ConvertTo-Json).Replace("`r`n","`n") + "`n")
+    $null = Run-TestGit @('-C',$maker,'commit','-am','Fixture stock 0.2.3 worker declaration')
+    $null = Run-TestGit @('-C',$maker,'push','origin','main')
+    $target = Join-Path $fixture.FullName 'older stock worker'
+    $null = Run-TestGit @('clone',$bare,$target)
+    $null = Run-TestGit @('-C',$target,'remote','set-url','origin','https://github.com/owner/signer.git')
+    $null = Run-TestGit @('-C',$maker,'commit','--allow-empty','-m','Independently reviewed private main')
+    $null = Run-TestGit @('-C',$maker,'push','origin','main')
+    $plan = $update.Clone()
+    $plan.checkout = $target; $plan.checkoutHead = Run-TestGit @('-C',$target,'rev-parse','HEAD')
+    $plan.action = 'check-template'; $plan.coordinatorHead = Run-TestGit @('-C',$maker,'rev-parse','HEAD')
+    $state.readOnly = $false
+    $inspection = Invoke-ProjectSetup $plan | ConvertFrom-Json
+    Assert ($inspection.files.Count -eq 1 -and $inspection.files[0] -ceq 'signbouncer-worker.json' -and
+        !$inspection.reviewRequired -and $inspection.canWrite -and (Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $plan.checkoutHead) 'Review must find the remote stock update before syncing the PC.'
+    $apply = $plan.Clone(); $apply.action = 'apply-template'; $apply.reviewId = '0'*64
+    Expect-Failure { Invoke-ProjectSetup $apply } 'differs from the reviewed'
+    $apply.reviewId = $inspection.reviewId
+    $state.protected = $true; $state.ruleType = 'pull_request'
+    $blocked = Invoke-ProjectSetup $apply | ConvertFrom-Json
+    Assert ($blocked.reviewRequired -and !$state.installs -and !$blocked.pullRequest) 'Protected main received a direct write or unrequested pull request.'
+    $state.ruleType = 'non_fast_forward'; $state.hideRules = $true; $state.hasOverlaps = $true
+    $covered = Invoke-ProjectSetup $apply | ConvertFrom-Json
+    Assert ($covered.reviewRequired -and $covered.pullRequests.Count -eq 2 -and $covered.pullRequest -ceq 'https://github.com/owner/signer/pull/5' -and
+        $covered.pullRequests[1] -ceq 'https://github.com/owner/signer/pull/6' -and !$state.installs) 'An existing review or rename was overlooked.'
+    $manual = $apply.Clone(); $manual.action = 'propose-template'
+    Assert ((Invoke-ProjectSetup $manual | ConvertFrom-Json).pullRequest -ceq $covered.pullRequest) 'Explicit review duplicated an existing change.'
+    $state.identical = $true
+    $state.bundledBlob = Run-TestGit @('-C',$root,'rev-parse','HEAD:template/signer/signbouncer-worker.json')
+    $informational = Invoke-ProjectSetup $plan | ConvertFrom-Json
+    Assert (!$informational.reviewRequired -and $informational.pullRequests.Count -eq 2 -and $informational.message -match 'same file contents') 'Matching bundled changes and extra team files on existing PRs unnecessarily blocked installation.'
+    $state.hasOverlaps = $false; $state.denyReview = $true
+    $denied = Invoke-ProjectSetup $apply | ConvertFrom-Json
+    Assert ($denied.reviewRequired -and !$denied.pullRequest -and $denied.message -match 'GitHub requires' -and !$state.installs) 'A confirmed GitHub rejection should offer manual review.'
+    $apply.checkoutHead = $plan.checkoutHead = $plan.coordinatorHead
+    $inspection = Invoke-ProjectSetup $plan | ConvertFrom-Json
+    Assert (!$inspection.reviewRequired) 'Force-push protection alone must allow an ordinary direct update.'
+    $apply.reviewId = $inspection.reviewId
+    $state.denyReview = $false; $state.busySigning = $true
+    $busyResult = Invoke-ProjectSetup $apply | ConvertFrom-Json
+    Assert ($busyResult.deferred -and !$busyResult.reviewRequired -and !$state.installs) 'An active private signing job should defer the worker update.'
+    $state.busySigning = $false; $state.compareAndSwapFails = $true
+    Expect-Failure { Invoke-ProjectSetup $apply } 'expectedHeadOid'
+    Assert (!$state.installs -and (Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq $plan.coordinatorHead) 'Failed coordinator update did not preserve the reviewed local sync.'
+    $state.compareAndSwapFails = $false
+    $installed = Invoke-ProjectSetup $apply | ConvertFrom-Json
+    Assert ($installed.templateStatus -ceq 'current' -and $state.installs -eq 1 -and
+        (Run-TestGit @('-C',$target,'rev-parse','HEAD')) -ceq (Run-TestGit @("--git-dir=$bare",'rev-parse','main'))) 'Direct install did not synchronize the reviewed commit.'
+    $plan.checkoutHead = $plan.coordinatorHead = Run-TestGit @('-C',$target,'rev-parse','HEAD')
+    $done = Invoke-ProjectSetup $plan | ConvertFrom-Json
+    Assert ($done.templateStatus -ceq 'current' -and !$done.files.Count) 'A completed worker update was offered again.'
+    $null = Run-TestGit @('-C',$maker,'pull','--ff-only','origin','main')
 
     # Use the real source setup control flow and redirect only its GitHub CLI / JWT transport in an isolated copy.
     $sourceFixture = [IO.Directory]::CreateDirectory((Join-Path $fixture.FullName 'source')).FullName

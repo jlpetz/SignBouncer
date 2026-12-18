@@ -163,10 +163,23 @@ function Invoke-QueueCertificate($Form) {
         $policy.certificateSha256 -cnotmatch '\A[0-9a-fA-F]{64}\z') { throw 'Invalid queue certificate policy on private main.' }
     $active = $policy.certificateSha256.ToUpperInvariant()
     $managed = $policy.Contains('certificateRepository') -or $policy.Contains('certificateBase64') -or $policy.Contains('certificateQueueId')
-    if ($managed) {
+    $old = if ($managed) {
         if ($policy.certificateRepository -isnot [string] -or $policy.certificateQueueId -cnotmatch '\A[a-f0-9]{32}\z' -or
             $policy.certificatePreviousSha256 -cnotmatch '\A[A-Fa-f0-9]{64}\z') { throw 'The managed queue certificate policy is incomplete.' }
-        $old = Read-QueueLeaf $policy.certificateBase64 $active
+        Read-QueueLeaf $policy.certificateBase64 $active
+    } else {
+        # A fingerprint-only queue can display the public details from an exact match in this account's
+        # Windows certificate store. A cached leaf is never evidence that the key is inserted or usable.
+        try {
+            $cached = Get-ChildItem -LiteralPath Cert:\CurrentUser\My -ErrorAction Stop |
+                Where-Object { $_.GetCertHashString('SHA256') -ceq $active } | Select-Object -First 1
+            if ($cached) {
+                @{holder=$cached.GetNameInfo('SimpleName',$false)
+                    notBefore=$cached.NotBefore.ToUniversalTime().ToString('o'); notAfter=$cached.NotAfter.ToUniversalTime().ToString('o')}
+            }
+        } catch {
+            # Keep showing the configured fingerprint when Windows cannot supply the optional public details.
+        }
     }
     $publicationPath = 'signbouncer/certificate.json'
     $local = Get-QueueWorkerStatus $Form $file.sha $active
@@ -174,16 +187,6 @@ function Invoke-QueueCertificate($Form) {
         certificateRepository=[string]$policy.certificateRepository; holder=[string]$old.holder; notBefore=$old.notBefore; notAfter=$old.notAfter
         canWrite=($repo.permissions.push -eq $true); published=$false; legacy=!$managed
         toolsReady=$local.toolsReady; workerRegistered=$local.workerRegistered; workerIssue=$local.workerIssue; localPolicyCurrent=$local.localPolicyCurrent}
-    # Legacy queues store only a fingerprint. Public metadata from a matching cached certificate is suitable for
-    # the before/after comparison. Live key presence is established separately by the reader-qualified desktop probe.
-    if (!$managed -and $Form.action -cne 'certificate-status') {
-        $cached = Get-ChildItem -LiteralPath Cert:\CurrentUser\My | Where-Object { $_.GetCertHashString('SHA256') -ceq $active } | Select-Object -First 1
-        if ($cached) {
-            $status.holder = $cached.GetNameInfo('SimpleName',$false)
-            $status.notBefore = $cached.NotBefore.ToUniversalTime().ToString('o')
-            $status.notAfter = $cached.NotAfter.ToUniversalTime().ToString('o')
-        }
-    }
     $isStatus = $Form.action -ceq 'certificate-status'
     if ($isStatus -and !$managed) { return $status }
 

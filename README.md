@@ -4,9 +4,7 @@
 
 SignBouncer is a Windows 11 desktop app that brings release signing requests from multiple GitHub projects into shared signing queues. On the PC with your YubiKey, **Waiting** shows requests from all your saved queues, with the active queue first. Review the build and its changes, then approve one or more releases from that queue. Before each signing round, the app lists the files and asks you to confirm that it can use the key. Each project’s release workflow keeps its executables and receives a small signature file for each one.
 
-![Waiting with the Signal Monitor release selected and a request from a second signing queue](docs/screenshots/waiting.png)
-
-*This 0.2.5 preview shows two queues. In the released layout, requests from inactive queues share an **Other queues** section, and each request has its own **Use queue** button.*
+![SignBouncer shows the queue’s expected certificate and the certificate detected on the signing key](docs/screenshots/queue-certificate.png)
 
 ## Get the app
 
@@ -35,11 +33,19 @@ Open **Queues** to add a private coordinator’s local checkout, select the acti
 
 ![Queues showing two private coordinators with one active and a startup preference](docs/screenshots/queues.png)
 
-## Connect a worker
+## Set up signing once per queue
 
-Open **Setup**. A new signing team starts with **Create or reuse a private coordinator**. If yours is already set up, choose **Register this worker**, select the trusted local checkout and keep the suggested computer name or enter your own. Setup also lets you add a public release project, configure its GitHub environment, supply the GitHub App PEM on the PC where you keep it, and start a rehearsal. [Illustrated setup guide](docs/setup.md#set-up-signing-in-the-app)
+1. In **Setup → Create or reuse a private coordinator**, create the queue with your first project and the public certificate from your signing key. On the signing PC, use **Register this worker**.
+2. Create a public GitHub repository for that queue’s certificate with an initial commit on `main`. In **Setup → Queue certificate**, select the certificate on your key, enter that repository, review the fingerprint and confirm publication. Anyone can read the published certificate, including the holder’s name. The private key stays on your YubiKey.
+3. For each project, use **Projects → Add project** if it is new, then **Signing environment**. Check the prefilled public certificate repository (or enter its name), configure the GitHub App and use the queue-aware release workflow. Start a rehearsal from **main**. Each project keeps this same repository address through future renewals.
 
-![SignBouncer Setup showing the private checkout path and editable worker name](docs/screenshots/setup.png)
+**When the certificate is reissued**, insert the key, open **Signing Key/Cert → Review replacement**, compare the old and new fingerprints for the selected queues, and confirm. New builds pick up the renewed certificate automatically. Compatible worker scripts also update automatically while the active queue is listening and idle. [First-time setup](docs/setup.md#set-up-signing-in-the-app) · [Renew or migrate an existing queue](docs/setup.md#check-a-key-and-renew-a-queue-certificate)
+
+## Connect another signing PC
+
+On the new PC, open **Setup → Create or reuse a private coordinator** to clone the existing queue. Insert the key, choose **Register this worker**, select that checkout and confirm the worker name. Open **Signing Key/Cert** to check the key against the queue. All existing projects use the same publication on the new PC. [Illustrated setup guide](docs/setup.md#set-up-signing-in-the-app)
+
+![The signing worker registration form](docs/screenshots/setup.png)
 
 ### Use a YubiKey over Remote Desktop
 
@@ -63,7 +69,7 @@ The expected value is `ykmd.dll`. Open SignBouncer normally in your RDP session 
 
 ## Manage signing projects
 
-**Signing Key/Cert** sits above the worker details in the left sidebar. It checks the card visible to this Windows session even when the queue is empty. A match shows the queue, certificate holder, fingerprint and expiry. Select an unknown fingerprint to review a reissue, or open **Setup → Queue certificate**. [Check a key and renew a queue certificate](docs/setup.md#check-a-key-and-renew-a-queue-certificate)
+**Signing Key/Cert** sits above the worker details in the left sidebar. It checks the card visible to this Windows session even when the queue is empty. Open **Setup → Queue certificate** to compare the queue’s expected SHA-256 fingerprint with each certificate Windows detected on the key. You can see the holder and expiry for a different key too. If the reader fails, the queue’s expected details and the reader diagnostic help you tell which side of the comparison is missing. [Check a key and renew a queue certificate](docs/setup.md#check-a-key-and-renew-a-queue-certificate)
 
 Open **Projects** to see which repositories may request signatures from your coordinator. Each entry lists the exact application and installer filenames it can submit. **Add project** opens the existing setup form. For a listed project, you can check its GitHub setup, configure its signing environment or start a rehearsal with the repository already filled in.
 
@@ -75,7 +81,7 @@ Open **Projects** to see which repositories may request signatures from your coo
 
 **App updates.** The running version appears at the bottom left, below the worker and connection status. SignBouncer checks GitHub’s latest stable release at startup and every 24 hours. Use **Setup → Register this worker → Check for app updates** to check immediately. If a newer release is available, the title bar shows its version and the sidebar opens its GitHub release page. Download and install the signed update from that page.
 
-**Worker script updates.** When the checkout on this PC is behind private `main`, choose **Review worker updates** on Waiting. In **Setup → Worker script updates**, **Review changes** opens the specific commits and **Update worker scripts** fast-forwards the local checkout. The same screen can propose a draft private pull request for updates to the public template bundled with the app. [Update instructions and team-owned files](docs/setup.md#update-the-app-and-worker-scripts)
+**Worker updates.** While the active queue is listening and idle, SignBouncer automatically installs compatible worker files from this app release on the private coordinator and syncs this PC. Your existing settings carry forward. Open **Waiting → Worker updates** to see what changed or follow a review required by your team’s GitHub rules or custom code. [Worker update guide](docs/setup.md#update-the-app-and-worker-scripts)
 
 **Waiting** reads the release workflows in your coordinator’s project list. Open **Build** for the exact GitHub run or **Changes** to inspect its source changes. The worker processes selected releases in sequence. With an updated coordinator, a retained build whose signing authorization failed also appears here. Choose **Project setup** to repair its credentials, then **Retry failed job**. GitHub opens a fresh approval for that build.
 

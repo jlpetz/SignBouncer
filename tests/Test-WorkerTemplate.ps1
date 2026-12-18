@@ -16,6 +16,7 @@ function Get-Resource([string]$Path, [switch]$AllowMissing) {
     switch -Regex ($Path) {
         '^repos/example/private$' { return @{private=$true;permissions=@{push=$true};full_name=$repo;default_branch='main'} }
         '/git/ref/heads/main$' { return @{ref='refs/heads/main';object=@{type='commit';sha=$state.main}} }
+        '/pulls\?state=open&base=main&sort=created&direction=asc&per_page=100&page=1$' { return }
         '/git/ref/heads/signbouncer/update-[0-9a-f]{12}-[0-9a-f]{12}$' { return $state.ref }
         '/git/commits/[0-9a-f]{40}$' {
             if ($Path.EndsWith("/$head")) { return @{sha=$head;tree=@{sha=(Test-Git @('rev-parse',"${head}^{tree}"))}} }
@@ -30,7 +31,14 @@ function Write-TemplateGitHub([string]$Path, [hashtable]$Body) {
         '/git/trees$' {
             Assert ($Body.base_tree -ceq (Test-Git @('rev-parse',"${head}^{tree}"))) 'Missing the original base tree.'
             Assert (@($Body.tree.path | Sort-Object) -join ',' -ceq $state.expected) 'Proposal included private files or omitted an expected change.'
-            foreach ($e in $Body.tree) { Assert ($e.type -ceq 'blob' -and $e.mode -ceq '100644' -and $e.content -ceq (Read-WorkerTemplateText $e.path)) 'Unexpected file content.' }
+            foreach ($e in $Body.tree) {
+                Assert ($e.type -ceq 'blob' -and $e.mode -ceq '100644') 'Unexpected file mode.'
+                if ($e.path -ceq 'signing-policy.json') {
+                    $changed = $e.content | ConvertFrom-Json -AsHashtable
+                    Assert ($changed.privatePolicy -eq $true -and $changed.Count -eq 2 -and $changed.renewalReminder.afterMonths -eq 12 -and
+                        $changed.renewalReminder.beforeExpiryDays -eq 75) 'Private settings were overwritten by the stock template.'
+                } else { Assert ($e.content -ceq (Read-WorkerTemplateText $e.path)) 'Unexpected stock file content.' }
+            }
             $state.treeWrites++
             return @{sha='b'*40}
         }
@@ -62,7 +70,7 @@ $checkout = Join-Path $tmp.FullName 'coordinator'
 try {
     $bundle = Join-Path $tmp.FullName 'app'
     $null = New-Item -ItemType Directory -Path "$bundle/tools",$checkout
-    Copy-Item -LiteralPath "$PSScriptRoot/../tools/WorkerTemplate.ps1","$PSScriptRoot/../tools/worker-template-history.json" -Destination "$bundle/tools"
+    Copy-Item -LiteralPath "$PSScriptRoot/../tools/WorkerTemplate.ps1","$PSScriptRoot/../tools/WorkerSettings.ps1","$PSScriptRoot/../tools/worker-template-history.json" -Destination "$bundle/tools"
     Copy-Item -LiteralPath "$PSScriptRoot/../template" -Destination $bundle -Recurse
     $mockWrite = ${function:Write-TemplateGitHub}
     . "$bundle/tools/WorkerTemplate.ps1"
@@ -219,7 +227,7 @@ try {
     Assert ($markerName -cin $status.customized -and $markerName -cnotin $status.missing) 'Mixed legacy team would be declared fully stock.'
     Assert ('signing-policy.json' -cnotin @($status.Values | ForEach-Object { $_ })) 'Read a team policy as template data.'
 
-    $state = @{main=$head;treeWrites=0;commits=0;ref=$null;pull=$null;branchTree='b'*40;lostRefReply=$true;lostPullReply=$true;expected='SigningProgress.ps1,SigningQueue.ps1'}
+    $state = @{main=$head;treeWrites=0;commits=0;ref=$null;pull=$null;branchTree='b'*40;lostRefReply=$true;lostPullReply=$true;expected='signing-policy.json,SigningProgress.ps1,SigningQueue.ps1'}
     Assert ((New-WorkerTemplateProposal $checkout $repo $head) -ceq "https://github.com/$repo/pull/7") 'Missing canonical private PR link.'
     Assert ((New-WorkerTemplateProposal $checkout $repo $head) -ceq "https://github.com/$repo/pull/7" -and $state.commits -eq 1) 'Retry created another branch or PR.'
     $state.branchTree = 'd'*40
@@ -242,6 +250,36 @@ try {
     $linkHead = Test-Git @('commit-tree',$treeWithLink,'-p',$head,'-m','Team-owned symbolic link')
     $status = Get-WorkerTemplateStatus $checkout $repo $linkHead
     Assert ('SigningQueue.ps1' -cin $status.customized -and !$status.outdated.Count) 'Classified a symlink to a known blob as an upgradable script.'
+    # Preserve the original bytes on both sides of each added field, including CRLF, BOM, comments,
+    # escape spelling, project order, a huge integer, empty objects, explicit nulls, and a missing final newline.
+    $firstProject = '{"repository":"équipe/工具", "private":1.230000000000000000000000001}'
+    $legacyProject = '{"sourceTokenSecret":null,"arbitrary":' + ('9' * 700) + '}'
+    $eol = "`r`n"
+    $policyText = [char]0xfeff + ' /* {"renewalReminder":{"beforeExpiryDays":12}} */ {' + $eol +
+        '  "unknown\u0056alue"  : /* keep */ "family 🐾",' + $eol +
+        '  "renewal\u0052eminder" : /* before brace */ {' + $eol + '    "afterMonths" : 8, // keep threshold' + $eol + '  },' + $eol + '}'
+    $projectsText = "/* $firstProject */ [${eol}  $firstProject, // { }${eol}  $legacyProject, /* {} */ {},]"
+    [IO.File]::WriteAllText("$checkout/signing-host.json", '{}')
+    [IO.File]::WriteAllText("$checkout/signing-policy.json", $policyText)
+    [IO.File]::WriteAllText("$checkout/signing-projects.json", $projectsText)
+    $null = Test-Git @('add','-A')
+    $null = Test-Git @('commit','-m','Fixture settings with layout, Unicode and comments')
+    $settingsHead = Test-Git @('rev-parse','HEAD')
+    $migration = Get-WorkerSettingsChanges $checkout $settingsHead
+    $expectedPolicy = $policyText.Replace('/* before brace */ {', '/* before brace */ {' + $eol + '    "beforeExpiryDays": 75,')
+    $field = '"sourceTokenSecret": "SIGNING_SOURCE_READ_TOKEN"'
+    $expectedProjects = $projectsText.Replace("  $firstProject", "  {" + $field + ',' + $firstProject.Substring(1)).Replace('/* {} */ {}', '/* {} */ {' + $field + '}')
+    Assert ($migration.Count -eq 2 -and $migration['signing-policy.json'] -ceq $expectedPolicy -and
+        $migration['signing-projects.json'] -ceq $expectedProjects) 'Default migration rewrote independent bytes or inferred a host value.'
+    foreach ($path in $migration.Keys) { [IO.File]::WriteAllText((Join-Path $checkout $path),$migration[$path]) }
+    Assert ((Get-WorkerSettingsChanges $checkout $settingsHead)['signing-projects.json'] -ceq $expectedProjects) 'Migration depended on worktree data.'
+    $null = Test-Git @('commit','-am','Adopt additive default settings')
+    Assert ((Get-WorkerSettingsChanges $checkout (Test-Git @('rev-parse','HEAD'))).Count -eq 0) 'Repeated migration proposed extra edits.'
+    foreach ($bad in '{"x":{"a":1,"a":2}}','{"renewalReminder":{"AfterMonths":24}}','{"RenewalReminder":{}}','{invalid JSON}') {
+        [IO.File]::WriteAllText("$checkout/signing-policy.json", $bad)
+        $null = Test-Git @('commit','-am','Ambiguous fixture policy')
+        Expect-Error { Get-WorkerSettingsChanges $checkout (Test-Git @('rev-parse','HEAD')) } 'Could not add missing default settings'
+    }
     Write-Host 'Worker template classification, private adaptations, safe proposals and interrupted retries passed.'
 } finally {
     if ($tmp.Parent.FullName -ine [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -or !$tmp.Name.StartsWith('signbouncer-template-')) { throw 'Unexpected fixture directory.' }

@@ -5,8 +5,8 @@ use std::io::Read;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    CRYPT_E_NOT_FOUND, FILETIME, GetLastError, SCARD_E_NO_READERS_AVAILABLE, SCARD_E_NO_SERVICE,
-    SCARD_E_SERVICE_STOPPED,
+    CRYPT_E_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, GetLastError, SCARD_E_NO_READERS_AVAILABLE,
+    SCARD_E_NO_SERVICE, SCARD_E_SERVICE_STOPPED,
 };
 use windows_sys::Win32::Security::{Credentials::*, Cryptography::*};
 
@@ -25,8 +25,8 @@ pub(crate) struct CardCert {
 #[derive(Clone, Debug)]
 pub(crate) struct Snapshot {
     pub cards_present: bool,
-    /// False if an unavailable reader or provider prevented a conclusive scan of every card.
-    pub complete: bool,
+    /// The first reader or provider error. Other readable certificates remain available.
+    pub issue: Option<String>,
     pub certs: Vec<CardCert>,
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn scan() -> Result<Snapshot, String> {
     let names = readers(&context)?;
     let mut result = Snapshot {
         cards_present: false,
-        complete: true,
+        issue: None,
         certs: Vec::new(),
     };
     // Each slice includes its terminating NUL. Keep the multi-string alive while Windows uses the reader pointers.
@@ -105,25 +105,20 @@ pub(crate) fn scan() -> Result<Snapshot, String> {
             ..Default::default()
         };
         let status = unsafe { SCardGetStatusChangeW(context.0, 0, &mut state, 1) };
-        if status != 0 {
-            result.complete = false;
-            continue;
-        }
-        let flags = state.dwEventState;
-        if flags & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE) != 0 {
-            result.complete = false;
-        } else if flags & SCARD_STATE_PRESENT != 0 {
-            result.cards_present = true;
-            if flags & (SCARD_STATE_EXCLUSIVE | SCARD_STATE_MUTE | SCARD_STATE_UNPOWERED) != 0 {
-                result.complete = false;
-                continue;
-            }
-            match reader_certificates(reader) {
-                Ok(certs) => result.certs.extend(certs),
-                Err(_) => result.complete = false,
-            }
-        } else if flags & SCARD_STATE_EMPTY == 0 {
-            result.complete = false;
+        let observed = if status == 0 {
+            inspect_reader(&mut result, state.dwEventState, |certs| {
+                reader_certificates(reader, certs)
+            })
+        } else {
+            Err(card_error(status))
+        };
+        if let Err(message) = observed {
+            result.issue.get_or_insert_with(|| {
+                format!(
+                    "{} · {message}",
+                    String::from_utf16_lossy(&reader[..reader.len() - 1])
+                )
+            });
         }
     }
     result.certs.sort_by(|a, b| a.sha256.cmp(&b.sha256));
@@ -131,7 +126,37 @@ pub(crate) fn scan() -> Result<Snapshot, String> {
     Ok(result)
 }
 
-fn reader_certificates(reader: &[u16]) -> Result<Vec<CardCert>, String> {
+fn inspect_reader(
+    result: &mut Snapshot,
+    flags: u32,
+    read: impl FnOnce(&mut Vec<CardCert>) -> Result<(), String>,
+) -> Result<(), String> {
+    if flags & (SCARD_STATE_UNKNOWN | SCARD_STATE_UNAVAILABLE) != 0 {
+        return Err(format!(
+            "Windows reported the reader unavailable (state 0x{flags:08X})."
+        ));
+    }
+    if flags & SCARD_STATE_PRESENT != 0 {
+        result.cards_present = true;
+        if flags & SCARD_STATE_EXCLUSIVE != 0 {
+            return Err("Another application has exclusive access to the card.".into());
+        }
+        if flags & SCARD_STATE_MUTE != 0 {
+            return Err("The card is present but did not respond to the reader.".into());
+        }
+        // Windows may power down an idle card. Allow the reader-qualified CSP to reconnect silently.
+        return read(&mut result.certs);
+    }
+    if flags & SCARD_STATE_EMPTY != 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Windows returned an indeterminate reader state (0x{flags:08X})."
+        ))
+    }
+}
+
+fn reader_certificates(reader: &[u16], certs: &mut Vec<CardCert>) -> Result<(), String> {
     // Type II container: \\.\Reader name\ . Never fall back to the default reader or CurrentUser\My.
     let container: Vec<u16> = r"\\.\"
         .encode_utf16()
@@ -150,7 +175,10 @@ fn reader_certificates(reader: &[u16]) -> Result<Vec<CardCert>, String> {
         )
     } == 0
     {
-        return Err("Windows could not silently access this card.".into());
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "Windows could not silently open this card’s provider (0x{code:08X})."
+        ));
     }
     let provider = Provider(handle);
     let mut store: HCERTSTORE = null_mut();
@@ -164,28 +192,41 @@ fn reader_certificates(reader: &[u16]) -> Result<Vec<CardCert>, String> {
             0,
         )
     } == 0
-        || store.is_null()
     {
-        return Err("Windows could not read this card’s public certificates.".into());
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "Windows could not open this card’s public certificate store (0x{code:08X})."
+        ));
+    }
+    if store.is_null() {
+        return Err("The card provider returned no public certificate store.".into());
     }
     let store = Store(store);
-    let mut certs = Vec::new();
+    certificates_in_store(&store, certs)
+}
+
+fn certificates_in_store(store: &Store, certs: &mut Vec<CardCert>) -> Result<(), String> {
+    let mut issue = None;
     let mut current = null_mut();
     loop {
         // CertEnumCertificatesInStore releases its previous result, also at the end of the enumeration.
         current = unsafe { CertEnumCertificatesInStore(store.0, current) };
         if current.is_null() {
-            if unsafe { GetLastError() } == CRYPT_E_NOT_FOUND as u32 {
-                return Ok(certs);
+            let code = unsafe { GetLastError() };
+            if code == CRYPT_E_NOT_FOUND as u32 || code == ERROR_NO_MORE_FILES {
+                return issue.map_or(Ok(()), Err);
             }
-            return Err("Windows could not finish reading the certificate store.".into());
+            return Err(format!(
+                "Windows could not finish reading the card’s certificate store (0x{code:08X})."
+            ));
         }
         match public_leaf(unsafe { &*current }) {
             Ok(Some(cert)) => certs.push(cert),
             Ok(None) => {}
             Err(err) => {
-                unsafe { CertFreeCertificateContext(current) };
-                return Err(err);
+                // Windows owns the enumeration context until the next iteration.
+                // Continue so an unreadable entry cannot hide other signing certificates on this card.
+                issue.get_or_insert(err);
             }
         }
     }
@@ -423,13 +464,46 @@ mod tests {
     fn local_reader_snapshot() {
         match scan() {
             Ok(snapshot) => println!(
-                "cards present = {}, complete = {}, eligible certificates = {}",
+                "cards present = {}, diagnostic = {:?}, eligible certificates = {}",
                 snapshot.cards_present,
-                snapshot.complete,
+                snapshot.issue,
                 snapshot.certs.len()
             ),
             Err(report) => println!("{report}"),
         }
+    }
+
+    #[test]
+    fn present_idle_readers_can_reconnect_and_busy_or_absent_readers_are_left_alone() {
+        let mut snapshot = Snapshot {
+            cards_present: false,
+            issue: None,
+            certs: vec![],
+        };
+        let mut reads = 0;
+        inspect_reader(
+            &mut snapshot,
+            SCARD_STATE_PRESENT | SCARD_STATE_UNPOWERED,
+            |_| {
+                reads += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(snapshot.cards_present);
+        assert_eq!(reads, 1);
+        for (flags, reason) in [
+            (SCARD_STATE_PRESENT | SCARD_STATE_EXCLUSIVE, "exclusive"),
+            (SCARD_STATE_PRESENT | SCARD_STATE_MUTE, "did not respond"),
+            (SCARD_STATE_UNAVAILABLE, "unavailable"),
+        ] {
+            assert!(
+                inspect_reader(&mut snapshot, flags, |_| panic!("reader unavailable"))
+                    .unwrap_err()
+                    .contains(reason)
+            );
+        }
+        inspect_reader(&mut snapshot, SCARD_STATE_EMPTY, |_| panic!("reader empty")).unwrap();
     }
 
     #[test]
@@ -455,12 +529,16 @@ mod tests {
 $ErrorActionPreference = 'Stop'
 $rsa = [Security.Cryptography.RSA]::Create(2048)
 try {
-    foreach ($usage in 'sign','client','ca') {
+    foreach ($usage in 'sign','client','ca','invalid-constraints') {
         $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=Probe fixture',$rsa,'SHA256',[Security.Cryptography.RSASignaturePadding]::Pkcs1)
         $oids = [Security.Cryptography.OidCollection]::new()
         $null = $oids.Add([Security.Cryptography.Oid]::new($(if ($usage -eq 'client') { '1.3.6.1.5.5.7.3.2' } else { '1.3.6.1.5.5.7.3.3' })))
         $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($oids,$false))
-        $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new(($usage -eq 'ca'),$false,0,$true))
+        if ($usage -eq 'invalid-constraints') {
+            $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509Extension]::new('2.5.29.19',[byte[]](255,255),$true))
+        } else {
+            $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new(($usage -eq 'ca'),$false,0,$true))
+        }
         $leaf = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1),[DateTimeOffset]::UtcNow.AddDays(1))
         try {
             [IO.File]::WriteAllBytes("$usage.cer",$leaf.RawData)
@@ -496,11 +574,46 @@ try {
         for file in ["client.cer", "ca.cer"] {
             assert!(read_public_file(&dir.join(file)).is_err());
         }
+        let raw_store = unsafe { CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, null()) };
+        assert!(!raw_store.is_null());
+        let store = Store(raw_store);
+        // Providers may enumerate certificates for several uses and slots in either order.
+        for file in ["sign.cer", "invalid-constraints.cer", "client.cer"] {
+            let bytes = std::fs::read(dir.join(file)).unwrap();
+            assert_ne!(
+                unsafe {
+                    CertAddEncodedCertificateToStore(
+                        store.0,
+                        X509_ASN_ENCODING,
+                        bytes.as_ptr(),
+                        bytes.len() as u32,
+                        CERT_STORE_ADD_ALWAYS,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+        }
+        let mut found = Vec::new();
+        assert!(
+            certificates_in_store(&store, &mut found)
+                .unwrap_err()
+                .contains("basic constraints")
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sha256, expected_sha);
         let mut mixed = std::fs::read_to_string(dir.join("sign.pem")).unwrap();
         mixed.push_str("\n-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----");
         std::fs::write(dir.join("mixed.pem"), mixed).unwrap();
         assert!(read_public_file(&dir.join("mixed.pem")).is_err());
-        for file in ["sign.cer", "client.cer", "ca.cer", "sign.pem", "mixed.pem"] {
+        for file in [
+            "sign.cer",
+            "client.cer",
+            "ca.cer",
+            "invalid-constraints.cer",
+            "sign.pem",
+            "mixed.pem",
+        ] {
             std::fs::remove_file(dir.join(file)).unwrap();
         }
         std::fs::remove_dir(dir).unwrap();
