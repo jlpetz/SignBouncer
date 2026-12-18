@@ -9,10 +9,14 @@ param(
     [Parameter(Mandatory)][string[]]$AppFiles,
     [string]$InstallerFile,
     [string]$DisplayName,
-    [string]$StorageDirectory = 'Signing Worker',
+    [string]$StorageDirectory,
     [string]$SourceTokenSecret = 'SIGNING_SOURCE_READ_TOKEN'
 )
 $ErrorActionPreference = 'Stop'
+if (!$StorageDirectory) {
+    $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Coordinator.ToLowerInvariant()))
+    $StorageDirectory = 'Signing Worker-' + [Convert]::ToHexStringLower($hash).Substring(0,24)
+}
 $template = (Get-Item -LiteralPath "$PSScriptRoot/../template/signer").FullName
 $target = [IO.Path]::GetFullPath($Destination, (Get-Location -PSProvider FileSystem).Path)
 $parent = [IO.Directory]::GetParent($target)

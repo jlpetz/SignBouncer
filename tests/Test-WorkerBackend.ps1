@@ -16,6 +16,15 @@ try {
     $project = @(Get-SigningProjects (Join-Path $checkout 'signing-projects.json'))
     Assert-Result ($project.Count -eq 1 -and $project[0].sourceTokenSecret -ceq 'SIGNING_SOURCE_READ_TOKEN_PARTNER') 'Cross-owner reader configuration failed.'
     Assert-Result ((Get-SigningHost (Join-Path $checkout 'signing-host.json')).Coordinator -ceq $inputs.Coordinator) 'Coordinator setup failed.'
+    $storageNames = foreach ($id in 'fixture-owner/a-b','fixture-owner-a/b') {
+        $newQueue = $inputs.Clone()
+        $newQueue.Remove('StorageDirectory')
+        $newQueue.Coordinator = $id
+        $newQueue.Destination = Join-Path $temp.FullName ($id.Replace('/','+'))
+        & $initializer @newQueue 6>$null
+        (Get-Content (Join-Path $newQueue.Destination 'signing-host.json') -Raw | ConvertFrom-Json).storageDirectory
+    }
+    Assert-Result ($storageNames.Count -eq 2 -and $storageNames[0] -cne $storageNames[1]) 'New queues shared runner storage.'
     Assert-Result ((Get-SigningPolicy (Join-Path $checkout 'signing-policy.json')).Sha256 -ceq ('A' * 64)) 'Fingerprint was not normalized.'
     try { & $initializer @inputs; throw 'overwritten' } catch { if ($_.Exception.Message -eq 'overwritten') { throw } }
     $invalid = $inputs.Clone()
@@ -107,7 +116,8 @@ function gh {
         default { throw "Unexpected GitHub operation: $($args[-1])" }
     }
 }
-& $Adapter -Mode $Action -WorkerName Custom-Worker -WorkerCheckout $Checkout -Repository other-owner/app -RunId 777 -Attempt $SelectedAttempt `
+$queue = if ($env:SIGNBOUNCER_TEST_DIFFERENT_QUEUE) { 'other-owner/signer' } else { 'fixture-owner/signer' }
+& $Adapter -Mode $Action -WorkerName Custom-Worker -WorkerCheckout $Checkout -ExpectedCoordinator $queue -Repository other-owner/app -RunId 777 -Attempt $SelectedAttempt `
     -WithRetention:$WithRetention -ExpectedDays 90 -ExpectedRecords 120 -ArchiveDays 33 -ArchiveRecords 5
 if (!$?) { exit 1 }
 '@ | Set-Content -LiteralPath (Join-Path $temp.FullName 'mock.ps1')
@@ -151,6 +161,13 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
     $status = Invoke-AdapterFixture Status
     Assert-Result ($status.coordinator -ceq 'fixture-owner/signer' -and $status.checkoutHead -ceq ('1'*40) -and $status.coordinatorHead -ceq ('2'*40)) 'Missing trusted private revision information.'
     Assert-Result ($status.type -ceq 'status' -and $status.connected -and $status.worker -ceq 'Custom-Worker') 'Invalid Status protocol.'
+    $env:SIGNBOUNCER_TEST_DIFFERENT_QUEUE = '1'
+    try {
+        foreach ($mode in 'Queue','Sign','Setup','Reject','Retry','Dismiss','Archive','Retention') {
+            $blocked = @(Invoke-AdapterFixture $mode 2 1)
+            Assert-Result ($blocked[-1].message -match 'different signing queue') "A repurposed checkout accepted $mode."
+        }
+    } finally { Remove-Item Env:SIGNBOUNCER_TEST_DIFFERENT_QUEUE }
     $env:SIGNBOUNCER_TEST_COMPAT = '1'
     try {
         $blocked = Invoke-AdapterFixture Status

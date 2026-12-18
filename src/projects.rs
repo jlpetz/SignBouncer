@@ -136,10 +136,10 @@ impl Review {
 pub(super) enum Message {
     Refresh,
     Loaded(u64, Result<Policy, String>),
-    Review(String),
+    Review(String, String),
     Reviewed(u64, Result<Review, String>),
     Cancel,
-    Confirm,
+    Confirm(u64),
     Revoked(u64, Result<Policy, String>),
     Link(String),
 }
@@ -153,7 +153,6 @@ enum Stage {
 }
 
 pub(super) struct State {
-    coordinator: Option<String>,
     generation: u64,
     policy: Option<Policy>,
     // Set only if a read of private main completes during a queue poll that started earlier.
@@ -164,13 +163,8 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(demo: bool, checkout: &str) -> Self {
+    pub(super) fn new(demo: bool) -> Self {
         Self {
-            coordinator: if demo {
-                Some("northstar-labs/signing".into())
-            } else {
-                onboarding::configured_coordinator(checkout)
-            },
             generation: 0,
             policy: demo.then(Policy::demo),
             queue_policy: None,
@@ -185,10 +179,27 @@ impl State {
             Stage::Checking(_) | Stage::Confirming(_) | Stage::Saving(_)
         )
     }
-    pub(super) fn reset(&mut self, checkout: &str) {
+    pub(super) fn switch(&mut self, demo: bool, coordinator: &str) {
         let generation = self.generation + 1;
-        *self = Self::new(false, checkout);
+        *self = Self::new(false);
         self.generation = generation;
+        if demo && !coordinator.is_empty() {
+            let mut policy = Policy::demo();
+            if coordinator != policy.coordinator {
+                policy.coordinator = coordinator.to_owned();
+                policy.projects = crate::waiting_queues::demo_releases(coordinator, Utc::now())
+                    .into_iter()
+                    .map(|r| Project {
+                        repository: r.repository,
+                        display_name: r.title,
+                        workflow: "release.yml".into(),
+                        environment: "signing".into(),
+                        batches: r.batches,
+                    })
+                    .collect();
+            }
+            self.policy = Some(policy);
+        }
     }
     pub(super) fn begin_queue(&mut self) {
         self.queue_policy = None;
@@ -201,12 +212,10 @@ impl State {
 }
 
 fn coordinator(s: &Console) -> Option<String> {
-    s.onboarding
-        .updates
-        .revisions
-        .as_ref()
-        .map(|r| r.repo.clone())
-        .or_else(|| s.projects.coordinator.clone())
+    s.queues
+        .active()
+        .filter(|p| !p.coordinator.is_empty())
+        .map(|p| p.coordinator.clone())
 }
 
 fn changes_allowed(s: &Console) -> bool {
@@ -301,8 +310,10 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                 }
             }
         }
-        Message::Review(project)
-            if changes_allowed(s) && matches!(s.projects.stage, Stage::Idle) =>
+        Message::Review(queue, project)
+            if s.queues.active_for(&queue).is_some()
+                && changes_allowed(s)
+                && matches!(s.projects.stage, Stage::Idle) =>
         {
             let Some(policy) = &s.projects.policy else {
                 return;
@@ -347,7 +358,9 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
             }
         }
         Message::Cancel => leave(s, cx),
-        Message::Confirm if s.active.is_none() && changes_allowed(s) => {
+        Message::Confirm(generation)
+            if generation == s.projects.generation && s.active.is_none() && changes_allowed(s) =>
+        {
             let Stage::Confirming(review) = &s.projects.stage else {
                 return;
             };

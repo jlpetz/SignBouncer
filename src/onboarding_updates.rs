@@ -118,7 +118,7 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn replace_revisions(&mut self, revisions: Option<Revisions>) {
+    pub(super) fn replace_revisions(&mut self, revisions: Option<Revisions>) {
         let updated_locally =
             self.revisions
                 .as_ref()

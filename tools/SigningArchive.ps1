@@ -83,7 +83,7 @@ function Get-ArchiveFloor($Rows, $Cutoff, [int]$Records) {
     return $Cutoff
 }
 
-function Write-SigningArchive($Projects, [int]$Days, [int]$Records, $Known, [string]$PolicyRevision, [string[]]$Skipped = @(), $PageHints = $null, [switch]$UseLocalArchive) {
+function Write-SigningArchive($Projects, [int]$Days, [int]$Records, $Known, [string]$PolicyRevision, [string[]]$Skipped = @(), $PageHints = $null, [switch]$UseLocalArchive, [string]$ArchiveFile) {
     $cutoff = [DateTimeOffset]::UtcNow.AddDays(-$Days)
     $runs = [Collections.Generic.List[object]]::new()
     $rows = @{}
@@ -91,7 +91,7 @@ function Write-SigningArchive($Projects, [int]$Days, [int]$Records, $Known, [str
     $partial = [Collections.Generic.List[string]]::new()
     if ($UseLocalArchive) {
         # Read the atomic local snapshot directly. Large retained histories never traverse the child process input pipe.
-        $index = Join-Path $env:LOCALAPPDATA 'SignBouncer/archive.json'
+        $index = if ($ArchiveFile) { $ArchiveFile } else { Join-Path $env:LOCALAPPDATA 'SignBouncer/archive.json' }
         if (Test-Path -LiteralPath $index -PathType Leaf) {
             $stream = [IO.File]::Open($index, 'Open', 'Read', [IO.FileShare]'ReadWrite,Delete')
             try {

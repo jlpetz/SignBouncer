@@ -98,9 +98,13 @@ function Get-QueueWorkerStatus($Form, [string]$Sha, [string]$Fingerprint) {
     return @{localPolicyCurrent=$validLocal; workerRegistered=$registered; toolsReady=!$issue; workerIssue=$issue}
 }
 
-function Test-QueueWorkerProtocol([string]$Repo, [string]$Head) {
+function Test-QueueWorkerProtocol([string]$Repo, [string]$Head, [string]$AppVersion) {
     $marker = Get-QueueFile $Repo 'signbouncer-worker.json' $Head -AllowMissing
-    if (!$marker -or ($marker.text | ConvertFrom-Json).queueCertificateProtocol -ne 1) { return $false }
+    if (!$marker) { return $false }
+    $declaration = Read-WorkerMarker $marker.text
+    if ($declaration.queueCertificateProtocol -ne 1) { return $false }
+    $compatibility = Get-WorkerCompatibility $declaration $AppVersion
+    if (!$compatibility.Compatible) { throw $compatibility.Reason }
     # Customized coordinators may keep their own worker scripts. The declaration and both live enforcement entry points are required.
     foreach ($name in 'Source-Request.ps1','SigningConfirmation.ps1','Invoke-SigningBatch.ps1') {
         $file = Get-QueueFile $Repo $name $Head -AllowMissing
@@ -221,7 +225,7 @@ function Invoke-QueueCertificate($Form) {
         'Certificate replacement requires write access to the private coordinator and the public certificate repository.'
     } elseif ($runs.Count -and !$status.publishingOnly) {
         'Finish or cancel the listed runs before changing the queue certificate, then refresh this review.'
-    } elseif (!(Test-QueueWorkerProtocol $repo.full_name $head)) {
+    } elseif (!(Test-QueueWorkerProtocol $repo.full_name $head $Form.appVersion)) {
         'Update the coordinator worker template to the version with live queue certificate checks before activating certificate management.'
     } elseif ($pointer -and $pointer.fingerprint -cne $active -and !($managed -and
         $pointer.fingerprint -ieq $policy.certificatePreviousSha256 -and $next.sha256 -ceq $active)) {

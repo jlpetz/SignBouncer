@@ -98,9 +98,13 @@ fn project_card(s: &Console, policy: &Policy, p: &Project, cx: &ViewContext<Cons
         ]
     };
     actions.push(
-        command("Revoke…", Message::Review(repo.clone()), cx)
-            .automation_name(format!("Revoke signing for {repo}"))
-            .is_enabled(enabled && policy.can_revoke),
+        command(
+            "Revoke…",
+            Message::Review(policy.coordinator.clone(), repo.clone()),
+            cx,
+        )
+        .automation_name(format!("Revoke signing for {repo}"))
+        .is_enabled(enabled && policy.can_revoke),
     );
     let buttons: Vec<View> = actions
         .into_iter()
@@ -215,8 +219,12 @@ fn confirmation(s: &Console, policy: &Policy, review: &Review, cx: &ViewContext<
     rows.push(
         horizontal()
             .children((
-                command("Revoke signing access", Message::Confirm, cx)
-                    .is_enabled(s.active.is_none() && changes_allowed(s)),
+                command(
+                    "Revoke signing access",
+                    Message::Confirm(s.projects.generation),
+                    cx,
+                )
+                .is_enabled(s.active.is_none() && changes_allowed(s)),
                 command("Back", Message::Cancel, cx),
             ))
             .into(),

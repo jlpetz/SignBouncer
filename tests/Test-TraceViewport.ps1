@@ -32,20 +32,35 @@ function Is-Bottom {
     $scroll = Get-Viewport
     $scroll -and $scroll.Current.VerticallyScrollable -and $scroll.Current.VerticalScrollPercent -ge 99.9
 }
+function Scroll-To([int]$Percent) {
+    # An append can remeasure the native repeater between the requested offset and the ScrollPattern readback.
+    $null = Await {
+        $scroll = Get-Viewport
+        if (!$scroll) { return $false }
+        if ([Math]::Abs($scroll.Current.VerticalScrollPercent - $Percent) -le 0.1) { return $true }
+        $scroll.SetScrollPercent(-1, $Percent)
+        return $false
+    } "Could not scroll to $Percent percent."
+}
 function Click([string]$Name) {
     $button = Await { Find-Name $Name } "Missing $Name button."
     $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 function Latest-Message {
-    $rows = (Find-Id 'PART_ScrollPresenter').FindAll($descendants, (By $element::ClassNameProperty 'TextBlock'))
-    $rows[-1].Current.Name
+    $presenter = Find-Id 'PART_ScrollPresenter'
+    if ($presenter) {
+        $rows = $presenter.FindAll($descendants, (By $element::ClassNameProperty 'TextBlock'))
+        if ($rows.Count) { $rows[-1].Current.Name }
+    }
 }
 function Choose-Filter([string]$Name) {
-    $combo = Find-Id 'trace-filter'
-    $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
     $choice = Await {
+        $combo = Find-Id 'trace-filter'
+        if (!$combo) { return }
+        $expand = $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
+        if ($expand.Current.ExpandCollapseState -eq [Windows.Automation.ExpandCollapseState]::Collapsed) { $expand.Expand() }
         $items = $window.FindAll($descendants, (By $element::NameProperty $Name))
-        $items | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::ListItem } | Select-Object -First 1
+        $items | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::ListItem -and !$_.Current.IsOffscreen } | Select-Object -First 1
     } "Missing $Name filter option."
     $choice.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
 }
@@ -60,8 +75,7 @@ try {
     Click 'Resume listening'
     $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Started listening for requests.' } 'Trace stopped following the next append.'
 
-    (Get-Viewport).SetScrollPercent(-1, 0)
-    $null = Await { (Get-Viewport).Current.VerticalScrollPercent -le 0.1 } 'Could not scroll up.'
+    Scroll-To 0
     $first = Find-Name 'Connected to GitHub as release-operator.'
     $initialTop = $first.Current.BoundingRectangle.Top
     $text = $first.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
@@ -72,12 +86,11 @@ try {
         $text.GetSelection()[0].GetText(-1) -cne 'Connected to GitHub as release-operator.') {
         throw 'Appending while reading moved the viewport or lost the selected text.'
     }
-    (Get-Viewport).SetScrollPercent(-1, 100)
-    $null = Await { Is-Bottom } 'Could not return to the bottom.'
+    Scroll-To 100
     Click 'Resume listening'
     $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Started listening for requests.' } 'Returning to the bottom did not resume following.'
 
-    Choose-Filter 'northstar-labs/relay · run 7798 · attempt 1'
+    Choose-Filter 'northstar-labs/signing · northstar-labs/relay · run 7798 · attempt 1'
     $null = Await { (Latest-Message) -ceq 'GitHub verified the signed installer. Relay Agent 1.8.1 completed.' } 'Filtering did not show the selected job in order.'
     Choose-Filter 'All session events'
     $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Started listening for requests.' } 'Returning to the session trace did not open at the newest event.'

@@ -3,6 +3,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Status','Queue','Sign','Reject','Retry','Dismiss','Retention','Setup','Archive')][string]$Mode,
     [Parameter(Mandatory)][string]$WorkerCheckout,
+    [string]$ExpectedCoordinator,
     [string]$AppVersion,
     [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z')][string]$WorkerName = [Environment]::MachineName,
     [string]$Repository,
@@ -14,6 +15,7 @@ param(
     [string[]]$ArchiveSkipped = @(),
     [hashtable]$ArchivePages,
     [switch]$UseLocalArchive,
+    [string]$ArchiveFile,
     [switch]$WithRetention,
     [int]$ExpectedDays,
     [int]$ExpectedRecords
@@ -51,6 +53,11 @@ function Get-TrustedCheckout {
     if (!(Test-Path -LiteralPath $configPath -PathType Leaf)) { throw 'Update the private signer checkout to the version with signing-host.json and GUI support.' }
     $coordinator = (Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json).coordinator
     if ($coordinator -cnotmatch $repoPattern) { throw 'Set coordinator to owner/repository in signing-host.json.' }
+    if ($ExpectedCoordinator) {
+        if ($ExpectedCoordinator -cnotmatch $repoPattern -or $ExpectedCoordinator -ine $coordinator) {
+            throw 'This checkout belongs to a different signing queue. Review the saved checkout in Queues.'
+        }
+    }
     $remote = & git -C $checkout remote get-url origin 2>$null
     if ($LASTEXITCODE -or $remote -inotmatch ('\A(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)' +
         [regex]::Escape($coordinator) + '(?:\.git)?/?\z')) { throw 'The checkout origin must be the configured private GitHub coordinator repository.' }
@@ -77,7 +84,7 @@ function Get-TrustedCheckout {
     $script:checkoutHead = $head
     $script:coordinatorHead = $ancestry.base_commit.sha
     $script:coordinatorName = $repoInfo.full_name
-    if ($Mode -ceq 'Archive') { $script:archivePolicyRevision = $head }
+    if ($Mode -ceq 'Archive') { $script:archivePolicyRevision = "$coordinatorName/${head}" }
     return $checkout
 }
 
@@ -158,14 +165,18 @@ try {
     }
     . (Join-Path $checkout 'SigningHost.ps1')
     $settings = Get-SigningHost
+    if ($settings.Coordinator -ine $coordinatorName) { throw 'The worker settings differ from the selected signing queue.' }
+    $registered = Join-Path $settings.Root 'actions-runner/.runner'
+    $hasRunner = Test-Path -LiteralPath $registered -PathType Leaf
+    if ($hasRunner -and $Mode -cin 'Status','Sign','Setup','Reject') {
+        $registration = Get-Content -LiteralPath $registered -Raw | ConvertFrom-Json
+        if (!$registration.gitHubUrl -or $registration.gitHubUrl.TrimEnd('/') -ine "https://github.com/$coordinatorName" -or
+            $registration.agentName -ine $WorkerName) { throw 'The local runner registration belongs to a different repository or worker name. Review the worker folder and name for this queue.' }
+    }
     if ($Mode -eq 'Status') {
         $account = (Read-GitHub 'user').login
-        $registered = Join-Path $settings.Root 'actions-runner/.runner'
         $message = "Connected to $($settings.Coordinator). Run Setup to register this worker."
-        if (Test-Path -LiteralPath $registered -PathType Leaf) {
-            $registration = Get-Content -LiteralPath $registered -Raw | ConvertFrom-Json
-            if ($registration.gitHubUrl.TrimEnd('/') -ine "https://github.com/$($settings.Coordinator)" -or
-                $registration.agentName -ine $WorkerName) { throw 'The local runner registration belongs to a different repository or worker name. Check Settings.' }
+        if ($hasRunner) {
             $message = "Connected to $($settings.Coordinator). Worker registered. The hardware listener starts when you approve a release."
         }
         Send-Record @{ type = 'status'; connected = $true; account = $account; worker = $WorkerName; message = $message
@@ -180,7 +191,7 @@ try {
             if (!(Get-Command -Name Write-SigningArchive -CommandType Function -ErrorAction SilentlyContinue)) {
                 . (Join-Path $PSScriptRoot 'SigningArchive.ps1')
             }
-            Write-SigningArchive $projects $ArchiveDays $ArchiveRecords $ArchiveKnown $archivePolicyRevision $ArchiveSkipped $ArchivePages -UseLocalArchive:$UseLocalArchive
+            Write-SigningArchive $projects $ArchiveDays $ArchiveRecords $ArchiveKnown $archivePolicyRevision $ArchiveSkipped $ArchivePages -UseLocalArchive:$UseLocalArchive -ArchiveFile $ArchiveFile
             return
         }
         # Older coordinator checkouts still support ordinary approvals. Only opted-in clients receive setup failures.

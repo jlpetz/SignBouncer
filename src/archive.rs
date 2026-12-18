@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retention {
@@ -207,22 +207,60 @@ impl Archive {
             })
     }
 
-    pub fn load() -> io::Result<Self> {
-        Self::update(&[], None)
+    pub fn folder_for(coordinator: &str) -> io::Result<PathBuf> {
+        let root = Config::folder()?;
+        let legacy = Config::load()
+            .ok()
+            .and_then(|c| crate::onboarding::configured_coordinator(&c.worker_checkout));
+        Self::queue_folder(&root, coordinator, legacy.as_deref())
     }
 
-    pub fn update(observations: &[Entry], retention: Option<Retention>) -> io::Result<Self> {
-        Self::update_at(&Config::folder()?, observations, retention, Utc::now())
+    fn queue_folder(root: &Path, coordinator: &str, legacy: Option<&str>) -> io::Result<PathBuf> {
+        if !crate::onboarding::valid_repo(coordinator) {
+            return Err(io::Error::other(
+                "Select a signing queue to open its archive.",
+            ));
+        }
+        // The pre-0.2.5 archive stays at its original location so an older app can still finish a release.
+        // Bind it to its original coordinator once. Other queues get independent files and retention locks.
+        fs::create_dir_all(root)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join("archive.lock"))?;
+        lock.lock()?;
+        let marker = root.join("archive-coordinator.txt");
+        let owner = match fs::read_to_string(&marker) {
+            Ok(saved) => Some(saved),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(name) = legacy.filter(|s| crate::onboarding::valid_repo(s)) {
+                    let temporary = root.join("archive-coordinator.tmp");
+                    fs::write(&temporary, name)?;
+                    fs::rename(temporary, marker)?;
+                    Some(name.to_owned())
+                } else {
+                    None
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if owner
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(coordinator))
+        {
+            return Ok(root.to_owned());
+        }
+        let mut path = root.join("queues");
+        for part in coordinator.to_ascii_lowercase().split('/') {
+            // Prefix reserved Windows device names and encode trailing dots.
+            path.push(format!("q-{}", part.replace('.', "%2e")));
+        }
+        Ok(path)
     }
 
-    pub fn record(
-        observations: &[Entry],
-        approval: Option<Approval>,
-    ) -> io::Result<(Self, Vec<Entry>)> {
-        Self::transaction(&Config::folder()?, observations, None, approval, Utc::now())
-    }
-
-    fn update_at(
+    pub(super) fn update_at(
         folder: &Path,
         observations: &[Entry],
         retention: Option<Retention>,
@@ -231,7 +269,7 @@ impl Archive {
         Self::transaction(folder, observations, retention, None, now).map(|(archive, _)| archive)
     }
 
-    fn transaction(
+    pub(super) fn transaction(
         folder: &Path,
         observations: &[Entry],
         retention: Option<Retention>,
@@ -456,6 +494,28 @@ mod tests {
     }
 
     struct Folder(PathBuf);
+
+    #[test]
+    fn the_old_archive_and_approval_timing_stay_with_the_original_queue() {
+        let temp = Folder::create();
+        let first = Archive::queue_folder(&temp.0, "Org/Release", Some("Org/Release")).unwrap();
+        let second = Archive::queue_folder(&temp.0, "org/next", Some("org/next")).unwrap();
+        assert_eq!(first, temp.0);
+        assert_ne!(first, second);
+        assert_eq!(
+            Archive::queue_folder(&temp.0, "ORG/RELEASE", None).unwrap(),
+            first
+        );
+        let request = entry(42, 1, 5, "failure");
+        Archive::update_at(&first, std::slice::from_ref(&request), None, at(6)).unwrap();
+        let isolated = Archive::update_at(&second, &[], None, at(6)).unwrap();
+        assert!(isolated.entries.is_empty() && isolated.approval_at(&request.identity()).is_none());
+        assert_ne!(
+            Archive::queue_folder(&temp.0, "org/next.", None).unwrap(),
+            second
+        );
+        assert!(Archive::queue_folder(&temp.0, "../next", None).is_err());
+    }
 
     impl Folder {
         fn create() -> Self {
