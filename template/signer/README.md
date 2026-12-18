@@ -4,6 +4,10 @@ Keep this repository private, set its default branch to `main`, and limit write 
 
 ## First setup
 
+Use **Setup → Create or reuse a private coordinator**, then **Setup → Queue certificate** to publish the public signing certificate in a public repository dedicated to this queue. Connect each source through **Projects → Signing environment** using that same public repository address. At renewal, replace the certificate from the queue once. [Set up signing in the app](https://github.com/jlpetz/SignBouncer/blob/main/docs/setup.md#set-up-signing-in-the-app)
+
+### Scripted coordinator setup
+
 1. Create a private repository with an empty `main` branch or clone a new empty repository. From the public SignBouncer checkout, generate the private repository files. Set the executable names to the exact names your release produces. Omit `-InstallerFile` for an application without an installer.
 
    ```powershell
@@ -20,7 +24,7 @@ Keep this repository private, set its default branch to `main`, and limit write 
    gh secret set SIGNING_SOURCE_READ_TOKEN --repo example-owner/private-signer
    ```
 
-4. In the application repository, integrate the public project's `template/source` workflow. Its owner runs the public project's `tools/Configure-Source.ps1` with the coordinator repository, App client ID, public certificate and App PEM. This configures the protected `signing` environment and reviewer. Keep the environment accessible only to reviewed `main` and release tags. For split ownership, the private owner may perform the secret-writing step using authorized access to that environment, or securely hand the dedicated App key to the source owner. Every holder of the App key can exercise its installed repository permissions.
+4. Use **Setup → Queue certificate** to publish the queue certificate first. In the application repository, integrate the public project's `template/source` workflow. Its owner runs `tools/Configure-Source.ps1` with the coordinator repository, App client ID, `-CertificateRepository 'example-owner/signing-certificates'` and App PEM. This configures the protected `signing` environment and reviewer. Keep the environment accessible only to reviewed `main` and release tags. For split ownership, the private owner may perform the secret-writing step using authorized access to that environment, or securely hand the dedicated App key to the source owner. Every holder of the App key can exercise its installed repository permissions.
 
 ## Connect a Windows worker
 
@@ -110,6 +114,6 @@ Private intake reports the source reader's expiry when GitHub includes it in the
 
 ## Renew the certificate
 
-For a queue with managed certificates, open **Setup → Queue certificate**, review the new leaf from the key, then confirm the named queue. The app updates the private policy and the queue's published public certificate. The app updates its own clean checkout when it can. Refresh other signing PCs in **Setup → Worker script updates**. A source workflow that uses the queue's certificate repository automatically uses the new leaf for its next build. A legacy workflow that still reads a local certificate or per-project secret needs that copy updated or its workflow migrated. [Migration and renewal](https://github.com/jlpetz/SignBouncer/blob/main/docs/setup.md#check-a-key-and-renew-a-queue-certificate)
+For a queue with managed certificates, open **Setup → Queue certificate**, review the new leaf from the key, then confirm the named queue. The app updates the private policy and the queue's published public certificate. The app updates its own clean checkout when it can. Other signing PCs synchronize while the queue is active, listening and idle. A source workflow that uses the queue's certificate repository automatically uses the new leaf for its next build. A legacy workflow that still reads a local certificate or per-project secret needs that copy updated or its workflow migrated. [Migration and renewal](https://github.com/jlpetz/SignBouncer/blob/main/docs/setup.md#check-a-key-and-renew-a-queue-certificate)
 
 The worker checks validity at use, reports calendar age and time remaining, and requests a native acknowledgement after the configured age or expiry thresholds. An expired certificate blocks signing. The source's RFC 3161 timestamp records the signing time for later verification.
