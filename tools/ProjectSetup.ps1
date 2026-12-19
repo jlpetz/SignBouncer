@@ -627,7 +627,10 @@ function Invoke-ProjectSetup($Form) {
     if (!$Form.sourceTokenSecret) { $Form.sourceTokenSecret = 'SIGNING_SOURCE_READ_TOKEN' }
     if ($Form.sourceTokenSecret -cnotmatch '\ASIGNING_SOURCE_READ_TOKEN(?:_[A-Z0-9_]+)?\z') { throw 'Choose a SIGNING_SOURCE_READ_TOKEN secret name.' }
     switch -CaseSensitive ($Form.action) {
-        check { Get-ProjectSetupStatus $Form }
+        check {
+            Get-ProjectSetupStatus $Form
+            if ($Form.appKeyPath) { Set-ProjectSource $Form -KeyOnly -VerifyOnly }
+        }
         coordinator { Connect-Coordinator $Form $false }
         allowlist { Connect-Coordinator $Form $true }
         source { Set-ProjectSource $Form }
@@ -651,8 +654,8 @@ function Invoke-ProjectSetup($Form) {
     }
 }
 
-function Set-ProjectSource($Form, [switch]$KeyOnly) {
-    $options = @{ SourceRepository = $Form.project; CoordinatorRepository = $Form.coordinator; KeyOnly = $KeyOnly }
+function Set-ProjectSource($Form, [switch]$KeyOnly, [switch]$VerifyOnly) {
+    $options = @{ SourceRepository = $Form.project; CoordinatorRepository = $Form.coordinator; KeyOnly = $KeyOnly; VerifyOnly = $VerifyOnly }
     foreach ($name in 'appKeyPath','clientId','certificatePath','certificateRepository','reviewer') {
         if ($Form[$name]) { $options[$name] = $Form[$name] }
     }

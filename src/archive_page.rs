@@ -793,6 +793,7 @@ pub(super) fn settings(s: &Console, cx: &ViewContext<Console>) -> View {
 }
 
 pub(super) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
+    let clock = crate::display_time::Clock::user_preference();
     let h = &s.history;
     let entries: Vec<_> = h.matching_entries().collect();
     let count = entries.len();
@@ -830,10 +831,7 @@ pub(super) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
                 .is_text_selection_enabled(true)
                 .into(),
             txt(
-                format!(
-                    "{status} · {}",
-                    crate::journal::local_stamp(entry.updated_at)
-                ),
+                format!("{status} · {}", clock.format(entry.updated_at)),
                 14.,
             )
             .is_text_selection_enabled(true)

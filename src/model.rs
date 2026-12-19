@@ -215,8 +215,21 @@ pub enum Event {
 pub struct Line {
     pub queue: String,
     pub at: DateTime<Utc>,
+    pub github_at: Option<DateTime<Utc>>,
     pub text: String,
     pub request: Option<Identity>,
+}
+
+impl Line {
+    pub fn message(
+        &self,
+        stamp: impl FnOnce(DateTime<Utc>) -> String,
+    ) -> std::borrow::Cow<'_, str> {
+        match self.github_at {
+            Some(at) => format!("{} · GitHub {}", self.text, stamp(at)).into(),
+            None => self.text.as_str().into(),
+        }
+    }
 }
 
 pub fn age(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
@@ -329,6 +342,7 @@ pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
     .map(|(mins, request, text)| Line {
         queue: "northstar-labs/signing".into(),
         at: now - Duration::minutes(mins),
+        github_at: None,
         request,
         text: text.into(),
     })

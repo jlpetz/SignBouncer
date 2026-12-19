@@ -24,8 +24,18 @@ function Await($Condition, [string]$Failure) {
 function By($Property, $Value) { [Windows.Automation.PropertyCondition]::new($Property, $Value) }
 function Find-Id([string]$Id) { $window.FindFirst($descendants, (By $element::AutomationIdProperty $Id)) }
 function Find-Name([string]$Name) { $window.FindFirst($descendants, (By $element::NameProperty $Name)) }
+function Get-TracePresenter {
+    # WinUI exposes the inner presenter, while the theme selector owns another presenter with the same ID.
+    $presenters = $window.FindAll($descendants, (By $element::AutomationIdProperty 'PART_ScrollPresenter'))
+    foreach ($presenter in $presenters) {
+        $texts = $presenter.FindAll($descendants, (By $element::ClassNameProperty 'TextBlock'))
+        if ($texts | Where-Object { $_.Current.Name -match '^\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}:\d{2}( [AP]M)?$' } | Select-Object -First 1) {
+            return $presenter
+        }
+    }
+}
 function Get-Viewport {
-    $presenter = Find-Id 'PART_ScrollPresenter'
+    $presenter = Get-TracePresenter
     if ($presenter) { $presenter.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern) }
 }
 function Is-Bottom {
@@ -47,7 +57,7 @@ function Click([string]$Name) {
     $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 function Latest-Message {
-    $presenter = Find-Id 'PART_ScrollPresenter'
+    $presenter = Get-TracePresenter
     if ($presenter) {
         $rows = $presenter.FindAll($descendants, (By $element::ClassNameProperty 'TextBlock'))
         if ($rows.Count) { $rows[-1].Current.Name }
@@ -66,7 +76,11 @@ function Choose-Filter([string]$Name) {
 }
 
 try {
-    $window = Await { $element::RootElement.FindFirst($children, (By $element::ProcessIdProperty $proc.Id)) } 'Demo window did not open.'
+    $window = Await {
+        $element::RootElement.FindAll($children, (By $element::ProcessIdProperty $proc.Id)) |
+            Where-Object { $_.Current.ClassName -ceq 'WinUIDesktopWin32WindowClass' -and $_.Current.Name -like 'SignBouncer * — Demo*' } |
+            Select-Object -First 1
+    } 'Demo window did not open.'
     $null = Await { (Is-Bottom) -and (Latest-Message) -ceq 'Updated the sample coordinator and this PC.' } 'Opening Trace did not show the automatic update completing as its newest event.'
 
     Click 'Pause listening'

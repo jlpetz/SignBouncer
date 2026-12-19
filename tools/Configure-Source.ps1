@@ -25,10 +25,14 @@ if ($visibleCoordinator -and ($visibleCoordinator.private -ne $true -or $visible
 }
 $path = "repos/$SourceRepository/environments/signing"
 if ($KeyOnly) {
-    if (!$AppKeyPath -or $VerifyOnly) { throw 'Select a GitHub App PEM to configure the source key.' }
-    $saved = (Get-Resource "$path/variables/SIGNING_APP_CLIENT_ID" -AllowMissing).value
-    if (!$saved -or ($ClientId -and $saved -cne $ClientId)) { throw 'Configure the signing environment and its GitHub App client ID before adding the PEM.' }
-    $ClientId = $saved
+    if (!$AppKeyPath) { throw 'Select a GitHub App PEM to check the source key.' }
+    # A first-time read-only check can inspect the App entered on the form.
+    # Saving a key always binds it to the client ID stored in the source environment.
+    if (!$VerifyOnly -or !$ClientId) {
+        $saved = (Get-Resource "$path/variables/SIGNING_APP_CLIENT_ID" -AllowMissing).value
+        if (!$saved -or ($ClientId -and $saved -cne $ClientId)) { throw 'Configure the signing environment and its GitHub App client ID before adding the PEM.' }
+        $ClientId = $saved
+    }
 } elseif (!$ClientId -or (!$CertificatePath -and !$CertificateRepository) -or ($CertificatePath -and $CertificateRepository)) {
     throw 'Enter the GitHub App client ID and choose one source for the certificate (published queue repository or public certificate file).'
 }
@@ -71,6 +75,7 @@ try {
         if ($pemFile.Extension -ine '.pem' -or $pemFile.Length -gt 65536) { throw 'Select the downloaded GitHub App PEM file.' }
         $keyText = [IO.File]::ReadAllText($pemFile.FullName)
         Test-DispatchKey $keyText $ClientId $CoordinatorRepository
+        if ($KeyOnly -and $VerifyOnly) { return }
     }
     $environment = Get-Resource $path -AllowMissing
     if (!$environment -or (!$environment.protection_rules -and !$environment.deployment_branch_policy)) {

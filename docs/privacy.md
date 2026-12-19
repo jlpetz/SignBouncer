@@ -8,7 +8,7 @@ SignBouncer keeps these files under `%LOCALAPPDATA%\SignBouncer` for the Windows
 
 | File | What it contains and why |
 | --- | --- |
-| `queues.json` | The private coordinator names, local checkout paths, worker names, runner storage directory names and startup preference saved for this PC. When upgrading, SignBouncer imports the worker in the previous `settings.json`. |
+| `queues.json` | The private coordinator names, local checkout paths, worker names, runner storage directory names, startup preference and app theme saved for this Windows user. When upgrading, SignBouncer imports the worker in the previous `settings.json`. |
 | `archive.json` for the original queue, or `queues\…\archive.json` for other queues | Repository and release names, branch or tag, commit, run and attempt numbers, build links, filenames, outcome, failed step and available approval and completion times. **Archive** uses these to show what happened to a release and how long it took. |
 | `logs\YYYY-MM-DD.log` | Timestamped worker activity, queue names and errors for troubleshooting. Logs can identify projects, builds, accounts or local paths. **Trace → Open log folder** shows the files. Review a log before sharing it with anyone. |
 

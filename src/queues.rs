@@ -1,4 +1,4 @@
-use crate::{Console, Msg, Page, model::Config, onboarding};
+use crate::{Console, Msg, Page, appearance::Theme, model::Config, onboarding};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -91,6 +91,8 @@ struct Saved {
     last_active: Option<String>,
     // None opens the queue used most recently. A fixed startup queue never changes the current session.
     startup_queue: Option<String>,
+    #[serde(default)]
+    theme: Theme,
 }
 
 impl Default for Saved {
@@ -100,6 +102,7 @@ impl Default for Saved {
             profiles: Vec::new(),
             last_active: None,
             startup_queue: None,
+            theme: Theme::System,
         }
     }
 }
@@ -318,6 +321,17 @@ impl State {
     pub(crate) fn profiles(&self) -> &[Profile] {
         &self.data.profiles
     }
+
+    pub(crate) fn theme(&self) -> Theme {
+        self.data.theme
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.theme = theme;
+        self.persist(next)
+    }
+
     pub(crate) fn active(&self) -> Option<&Profile> {
         self.active_id.as_ref().and_then(|id| self.data.find(id))
     }
@@ -417,12 +431,19 @@ pub(super) enum Message {
     Remove(String),
     ConfirmRemove(String),
     Startup(Option<String>),
+    Theme(Theme),
     Reload,
     WorkerSetup,
     Create,
 }
 
 pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Console>) {
+    if let Message::Theme(theme) = msg {
+        if let Err(e) = s.queues.set_theme(theme) {
+            s.issue(format!("Could not save the app theme. {e}"));
+        }
+        return;
+    }
     if let Message::Picked(result) = msg {
         if s.queues.picking {
             s.queues.picking = false;
@@ -476,13 +497,11 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
             }
             Message::Pick if s.queues.add.is_some() && !demo => {
                 s.queues.picking = true;
-                cx.spawn_background(|_| {
-                    Msg::Queues(Message::Picked(onboarding::pick(
-                        onboarding::Field::Checkout,
-                    )))
+                onboarding::pick(onboarding::Field::Checkout, cx, |result| {
+                    Msg::Queues(Message::Picked(result))
                 });
             }
-            Message::Pick | Message::Picked(_) => {}
+            Message::Pick | Message::Picked(_) | Message::Theme(_) => {}
             Message::Save => {
                 let config = s
                     .queues
@@ -661,6 +680,35 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn theme_defaults_for_old_settings_and_survives_queue_changes_and_restart() {
+        let tmp = Temp::new("theme");
+        fs::write(
+            tmp.0.join("queues.json"),
+            r#"{"schema":1,"profiles":[],"lastActive":null,"startupQueue":null}"#,
+        )
+        .unwrap();
+        let load = || State::new(disk(&tmp.0, None, None).unwrap(), Some(tmp.0.clone()));
+        let mut state = load();
+        let mut stale = load();
+        assert_eq!(state.theme(), Theme::System);
+        state.set_theme(Theme::Dark).unwrap();
+        state
+            .save_worker(tmp.checkout("one", "example/one", "Worker One"), false)
+            .unwrap();
+        state
+            .save_worker(tmp.checkout("two", "example/two", "Worker Two"), false)
+            .unwrap();
+        assert!(stale.set_theme(Theme::Light).is_err());
+        let mut relaunched = load();
+        assert_eq!(relaunched.active().unwrap().coordinator, "example/two");
+        assert_eq!(relaunched.theme(), Theme::Dark);
+        relaunched.set_theme(Theme::Light).unwrap();
+        assert_eq!(load().theme(), Theme::Light);
+        relaunched.set_theme(Theme::System).unwrap();
+        assert_eq!(load().theme(), Theme::System);
     }
 
     #[test]

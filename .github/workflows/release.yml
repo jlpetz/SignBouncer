@@ -37,33 +37,6 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
-      - name: Validate the source setup script
-        run: |
-          $issues = $null
-          $null = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./tools/Configure-Source.ps1).Path, [ref]$null, [ref]$issues)
-          if ($issues.Count) { throw ($issues -join [Environment]::NewLine) }
-      - name: Test the worker protocol and project setup
-        run: ./tests/Test-WorkerBackend.ps1
-      - name: Test project administration with an offline GitHub fixture
-        run: ./tests/Test-ProjectSetup.ps1
-      - name: Test worker template upgrades
-        run: ./tests/Test-WorkerTemplate.ps1
-      - name: Test read-only signing archive discovery
-        run: ./tests/Test-SigningArchive.ps1
-      - name: Test the local signing confirmation
-        run: ./tests/Test-SigningConfirmation.ps1
-      - name: Test interactive signing progress and final release timing
-        run: ./tests/Test-SigningProgress.ps1
-      - name: Test overlapping releases, round approval and scoped cancellation
-        run: ./tests/Test-SigningRounds.ps1
-      - name: Test Remote Desktop minidriver detection
-        run: ./tests/Test-RdpMinidriver.ps1
-      - name: Test certificate publication and source resolution
-        run: |
-          ./tests/Test-QueueCertificate.ps1
-          ./tests/Test-ReleaseCertificate.ps1
-      - name: Exercise the detached signing protocol with disposable keys
-        run: ./packaging/Test-Signing.ps1
       - name: Read the Cargo package version
         id: version
         run: |
@@ -98,8 +71,46 @@ jobs:
       - name: Record signing input ${{ steps.input.outputs.artifact-id }}
         run: Write-Output 'Ready for signing.'
 
+  worker-checks:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394
+        with:
+          toolchain: stable
+      - name: Validate the source setup script
+        run: |
+          $issues = $null
+          $null = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./tools/Configure-Source.ps1).Path, [ref]$null, [ref]$issues)
+          if ($issues.Count) { throw ($issues -join [Environment]::NewLine) }
+      - name: Test the worker protocol and project setup
+        run: ./tests/Test-WorkerBackend.ps1
+      - name: Test project administration with an offline GitHub fixture
+        run: ./tests/Test-ProjectSetup.ps1
+      - name: Test worker template upgrades
+        run: ./tests/Test-WorkerTemplate.ps1
+      - name: Test read-only signing archive discovery
+        run: ./tests/Test-SigningArchive.ps1
+      - name: Test the local signing confirmation
+        run: ./tests/Test-SigningConfirmation.ps1
+      - name: Test interactive signing progress and final release timing
+        run: ./tests/Test-SigningProgress.ps1
+      - name: Test overlapping releases, round approval and scoped cancellation
+        run: ./tests/Test-SigningRounds.ps1
+      - name: Test Remote Desktop minidriver detection
+        run: ./tests/Test-RdpMinidriver.ps1
+      - name: Test certificate publication and source resolution
+        run: |
+          ./tests/Test-QueueCertificate.ps1
+          ./tests/Test-ReleaseCertificate.ps1
+      - name: Exercise the detached signing protocol with disposable keys
+        run: ./packaging/Test-Signing.ps1
+
   sign-app:
-    needs: build
+    needs: [build, worker-checks]
     uses: ./.github/workflows/request-signatures.yml
     secrets:
       SIGNING_REPOSITORY: ${{ secrets.SIGNING_REPOSITORY }}

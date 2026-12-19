@@ -238,13 +238,14 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signbouncer"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "chrono",
  "find-msvc-tools",
  "log",
  "serde",
  "serde_json",
+ "windows-pickers",
  "windows-reactor",
  "windows-sys",
 ]
@@ -403,6 +404,16 @@ name = "windows-link"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-pickers"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5956035fb86957850ffcea7cc4463a5e6874729cedaaabf7a82d951ab0baf2fc"
+dependencies = [
+ "windows-core 0.101.0",
+ "windows-reactor",
+]
 
 [[package]]
 name = "windows-reactor"

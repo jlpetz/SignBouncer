@@ -57,9 +57,9 @@ In SignBouncer, open **Setup**, select the **private** local checkout and enter 
 .\SigningWorker.ps1 -Mode Register -WorkerName $env:COMPUTERNAME
 ```
 
-The `storageDirectory` setting is the per-user folder name below `%LOCALAPPDATA%`. It contains the runner registration. Choose a distinct folder for each coordinator. Use the configured runner label in both `signing-host.json` and `.github/workflows/sign.yml`. Run one attended listener for a selected release at a time. SignBouncer launches it on demand after you select **Sign**. Open the app in the Windows account that owns the registration and token's certificate. A CLI session can also select requests with `.\SigningWorker.ps1`. Keep the worker's checkout, registration and desktop account under the operator's control.
+The `storageDirectory` setting names the folder under `%LOCALAPPDATA%` that holds the runner registration. Use a distinct folder for each coordinator and match the runner label in `signing-host.json` and `.github/workflows/sign.yml`. Open SignBouncer in the Windows account that owns the registration and the token's certificate. In **Waiting**, select one or more releases from the active queue and choose **Approve…**. One attended listener handles that selection. The key signs one confirmed round at a time. Keep one signing PC active per coordinator when using the shared runner label. A CLI session can also select requests with `.\SigningWorker.ps1`.
 
-For a replacement PC, repeat the worker steps, select its new name or deregister the former PC before reusing a name, and insert the YubiKey. Runner credentials stay on the PC that registered them.
+On a replacement PC, clone this coordinator and register a new runner. Remove the former runner in the coordinator's **Settings → Actions → Runners** before reusing its name. Insert the existing YubiKey, check **Signing Key/Cert** and rehearse a source release from `main`. The queue's policy and source credentials are already in GitHub. Each PC has its own runner credentials and local archive.
 
 ## Maintain the private coordinator
 
@@ -78,7 +78,7 @@ SignBouncer recognizes published versions of the managed scripts and signing wor
 
 ## Review and sign
 
-The Waiting list shows matching live approval gates and recoverable signing failures for retained source builds from the preceding 30 days. It shows submission and waiting times, the expected filenames and links to the release run and changes. An approval covers the selected attempt's application batch and configured follow-up installer. With the desktop app, GitHub can prepare another selected release while it packages the first. The worker shows one local confirmation and uses the key for one batch at a time. **Cancel signing attempt** applies to the named release. **Reject** declines a waiting GitHub approval.
+The Waiting list shows matching live approval gates and recoverable signing failures for retained source builds from the preceding 30 days. It shows submission and waiting times, the expected filenames and links to the release run and changes. An approval covers the selected attempt's application batch and configured follow-up installer. With the desktop app, GitHub can prepare another selected release while it packages the first. The worker shows one local confirmation and uses the key for one batch at a time. **Cancel signing job…** applies to the named release. **Reject** declines a waiting GitHub approval.
 
 When the signing digests are ready on the worker, a desktop dialog shows the source repository, branch or tag, run, attempt and all executable names in this batch. Choose **OK** or press **Enter** to start SignTool. Choose **Cancel** or press **Esc** to fail this step before key use. The packaged installer gets a separate dialog. Windows may reuse a PIN or prompt more than once. Enter the PIN in the Windows prompt and touch the key if requested.
 
@@ -100,7 +100,9 @@ When upgrading an existing coordinator, cancel any outstanding private signing r
 
 ### Add another project
 
-Add an entry in `signing-projects.json` on private `main` using the same structure as the first. Set `repository` to its exact GitHub slug, `workflow` to its release workflow filename, and `batches.app` and optional `batches.setup` to flat executable names. Each project needs the compatible source workflow and protected environment. List public source repositories only. The hardware step reads public source state without a GitHub reader credential.
+In **Projects → Add project**, enter the public repository and its exact executable names, then confirm **Add project to policy**. Open that project's **Signing environment** to connect its workflow to the queue's public certificate and dispatch App. Choose **Rehearse…** to test the integration. [Project setup](https://github.com/jlpetz/SignBouncer/blob/main/docs/setup.md#set-up-signing-in-the-app)
+
+For manual configuration, add an entry in `signing-projects.json` on private `main` using the first project as an example. Set `repository` to its exact GitHub slug, `workflow` to its release workflow filename, and `batches.app` and optional `batches.setup` to flat executable names. Each project needs a compatible source workflow and protected environment. The hardware step reads public source state without a GitHub reader credential.
 
 For a source under another resource owner, create a separate least-privilege source-reader token. Set that project's `sourceTokenSecret` to a distinct name such as `SIGNING_SOURCE_READ_TOKEN_PARTNER` and save the value under the same name on this coordinator. The permission is scoped to selected repositories of that owner. Only hosted intake receives the selected secret.
 

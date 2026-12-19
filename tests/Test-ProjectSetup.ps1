@@ -17,6 +17,19 @@ function Run-TestGit([string[]]$Arguments) {
     if ($LASTEXITCODE) { throw "Fixture Git failed: $($Arguments -join ' ')" }
     return ($output -join [Environment]::NewLine).Trim()
 }
+$install = [pscustomobject]@{
+    repository_selection='selected'
+    permissions=[pscustomobject]@{ actions='write'; contents='read'; metadata='read' }
+}
+$warnings = @(Test-DispatchInstallation $install 3>&1 6>$null)
+Assert ($warnings.Count -eq 0) 'Minimum dispatch permissions should pass quietly.'
+$install.permissions.contents = 'write'
+$install.repository_selection = 'all'
+$warnings = (Test-DispatchInstallation $install 3>&1 6>$null) -join ' '
+Assert ($warnings.Contains('contents write') -and $warnings.Contains('all repositories')) 'Setup missed excess dispatch access.'
+$install.permissions.actions = 'read'
+Expect-Failure { Test-DispatchInstallation $install } 'Actions write'
+
 # Keep local worker locking in the fixture even when verifying the existing Setup connect/allowlist paths.
 $hostReader = ${function:Get-SigningHost}
 function Get-SigningHost([string]$Path) {
@@ -484,12 +497,16 @@ function Invoke-GitHub([string[]]$Arguments,[string]$InputText) {
     $src = @{effects=[Collections.Generic.List[string]]::new();rules=[Collections.Generic.List[object]]::new();broad=$false}
     $parameters = @{SourceRepository='source/next';CoordinatorRepository='owner/signer';ClientId='fixture-id';CertificatePath=$certPath;Reviewer='reviewer'}
     $sourceTool = Join-Path $sourceFixture 'Configure-Source.ps1'
-    & $sourceTool @parameters 3>$null 6>$null
-    Assert (($src.effects -join ',') -ceq 'environment,SIGNING_CERTIFICATE_BASE64,SIGNING_REPOSITORY,SIGNING_APP_CLIENT_ID') 'Unexpected source configuration writes'
-    Assert ($src.rules.Count -eq 2) 'Missing source branch/tag restrictions'
     $pem = Join-Path $sourceFixture 'sample.pem'
     [IO.File]::WriteAllText($pem,'synthetic-pem-input')
     $key = @{SourceRepository='source/next';CoordinatorRepository='owner/signer';AppKeyPath=$pem;KeyOnly=$true}
+    $null = & $sourceTool @key -VerifyOnly -ClientId 'fixture-id' 6>&1
+    Assert ($src.effects.Count -eq 0) 'Checking an App on first setup must not require or alter an existing signing environment.'
+    & $sourceTool @parameters 3>$null 6>$null
+    Assert (($src.effects -join ',') -ceq 'environment,SIGNING_CERTIFICATE_BASE64,SIGNING_REPOSITORY,SIGNING_APP_CLIENT_ID') 'Unexpected source configuration writes'
+    Assert ($src.rules.Count -eq 2) 'Missing source branch/tag restrictions'
+    $null = & $sourceTool @key -VerifyOnly 6>&1
+    Assert ($src.effects.Count -eq 4) 'Checking the selected dispatch PEM must not store a secret or change source settings.'
     $src.broad=$true
     Expect-Failure { & $sourceTool @key } 'also permits branch'
     $src.broad=$false

@@ -1,6 +1,6 @@
 # Connect a release workflow
 
-A source repository builds and retains the original x64 Windows executables. Its protected GitHub environment requests hardware signatures from the coordinator. The source workflow attaches each signature to a copy of the same executable, adds an RFC 3161 timestamp, verifies the certificate and checks that the underlying executable bytes are intact.
+Use this template to connect a public project to an existing SignBouncer queue. The example builds one x64 Windows executable, requests a signature through the project's protected GitHub environment, then attaches it, adds an RFC 3161 timestamp and verifies the signed executable. The unsigned executable stays in the source project's workflow artifacts.
 
 ## Add the source workflow
 
@@ -17,18 +17,18 @@ For an existing integration, adopt the updated `SigningEnvironment.ps1` and the 
 3. Copy `release.example.yml` to `.github/workflows/release.yml`. It is a working single-binary example for a Rust package with an x64 binary named `example-app`. Substitute your build commands and executable name in the build and verify jobs. A successful signing rehearsal leaves a verified executable in the workflow artifacts. Add your own publication job behind `needs: verify` and restrict publication to version tags.
 4. In **Projects → Add project**, enter the source repository and its exact executable names, then confirm **Add project to policy**. The private coordinator records an entry like the following. The filenames and capitalization must match the upload exactly.
 
-```json
-{
-  "repository": "example-owner/example-app",
-  "displayName": "Example App",
-  "workflow": "release.yml",
-  "environment": "signing",
-  "batches": { "app": ["example-app.exe"] }
-}
-```
+   ```json
+   {
+     "repository": "example-owner/example-app",
+     "displayName": "Example App",
+     "workflow": "release.yml",
+     "environment": "signing",
+     "batches": { "app": ["example-app.exe"] }
+   }
+   ```
 
-5. Follow SignBouncer's setup guide to protect the source environment and provision the GitHub App. Choose the queue’s public certificate repository during setup. The `signing` environment holds the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. Configure the coordinator's read credential for the new source repository. The source owner can be different from the signing owner.
-6. Start the worker, then dispatch **Release Build** from `main`. Approve the selected request on the worker. Check the verified artifact before tagging a production release.
+5. In **Projects → Signing environment**, configure the source's reviewer, queue certificate repository and dispatch App. The `signing` environment holds the `SIGNING_REPOSITORY` and `SIGNING_APP_PRIVATE_KEY` secrets and the `SIGNING_APP_CLIENT_ID` variable. Give the coordinator's artifact reader Actions read access to the source. [GitHub setup and permissions](https://github.com/jlpetz/SignBouncer/blob/main/docs/setup.md#connect-github)
+6. From **Projects**, choose **Rehearse… → Start rehearsal on main**, or dispatch **Release Build** from `main` on GitHub. On the signing PC, inspect the build, approve it in **Waiting**, then confirm the filenames when the local dialog opens. Check the verified artifact before tagging a production release.
 
 From the SignBouncer installation, extracted ZIP or source checkout, this PowerShell block copies the sample into a new application checkout. Set the destination first. Existing workflow files cause the copy to stop so you can merge them by hand.
 

@@ -154,6 +154,7 @@ pub(super) enum Message {
     Answer(bool),
     Select(String),
     Pick,
+    ReadFile(String),
     Picked(Result<Option<CardCert>, String>),
     Renewal(renewal::Message),
     Cancel,
@@ -546,12 +547,19 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                 return;
             }
             s.certificate.work = Some(Work::Pick);
-            cx.spawn_background(|_| {
-                let picked = onboarding::pick(onboarding::Field::Certificate).and_then(|path| {
-                    path.map(|p| card_probe::read_public_file(Path::new(&p)))
-                        .transpose()
-                });
-                Msg::Certificate(Message::Picked(picked))
+            onboarding::pick(onboarding::Field::Certificate, cx, |result| {
+                Msg::Certificate(match result {
+                    Ok(Some(path)) => Message::ReadFile(path),
+                    Ok(None) => Message::Picked(Ok(None)),
+                    Err(error) => Message::Picked(Err(error)),
+                })
+            });
+        }
+        Message::ReadFile(path) if s.certificate.work == Some(Work::Pick) => {
+            cx.spawn_background(move |_| {
+                Msg::Certificate(Message::Picked(
+                    card_probe::read_public_file(Path::new(&path)).map(Some),
+                ))
             });
         }
         Message::Picked(result) if s.certificate.work == Some(Work::Pick) => {

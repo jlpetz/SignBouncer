@@ -46,6 +46,26 @@ function Get-Resource([string]$Path, [switch]$AllowMissing) {
     $json = Invoke-GitHub @('api', $Path) -AllowMissing:$AllowMissing
     if ($json) { $json | ConvertFrom-Json }
 }
+function Test-DispatchInstallation($Installation) {
+    $permissions = $Installation.permissions
+    if ($Installation.suspended_at -or $permissions.actions -ne 'write' -or $permissions.contents -notin 'read','write') {
+        throw 'The App installation must be active and have Actions write and Contents read on the coordinator.'
+    }
+    $extra = foreach ($grant in $permissions.PSObject.Properties) {
+        if ($grant.Name -eq 'actions' -or $grant.Value -eq 'none' -or
+            ($grant.Name -in 'contents','metadata' -and $grant.Value -eq 'read')) { continue }
+        "$($grant.Name) $($grant.Value)"
+    }
+    if ($extra) {
+        Write-Warning "The dispatch App grants more access than signing needs: $($extra -join ', '). Anyone holding this PEM can request those permissions. Set the App to Actions write and Contents read, then review its installation on the coordinator."
+    } else {
+        Write-Host 'Verified dispatch permissions: Actions write and Contents read.'
+    }
+    if ($Installation.repository_selection -eq 'all') {
+        Write-Warning 'This App is installed on all repositories for its owner. Limit this installation to the intended private coordinator.'
+    }
+}
+
 function Test-DispatchKey([string]$Pem, [string]$ClientId, [string]$CoordinatorRepository) {
     function ConvertTo-UrlBase64([byte[]]$Bytes) {
         [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
@@ -68,9 +88,7 @@ function Test-DispatchKey([string]$Pem, [string]$ClientId, [string]$CoordinatorR
         try {
             if (!$response.IsSuccessStatusCode) { throw "GitHub did not confirm the App key, client ID and coordinator installation (HTTP $([int]$response.StatusCode))." }
             $installation = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
-            if ($installation.suspended_at -or $installation.permissions.actions -ne 'write' -or $installation.permissions.contents -notin 'read','write') {
-                throw 'The App installation must be active and have Actions write and Contents read on the coordinator.'
-            }
+            Test-DispatchInstallation $installation
         } finally { $response.Dispose() }
     } finally { $http.Dispose(); $rsa.Dispose() }
 }

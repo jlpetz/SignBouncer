@@ -1,10 +1,13 @@
 #![windows_subsystem = "windows"]
 
 mod app_update;
+mod appearance;
 mod archive;
 mod archive_page;
 mod backend;
 mod card_probe;
+mod demo_scenes;
+mod display_time;
 mod journal;
 mod model;
 mod onboarding;
@@ -39,6 +42,7 @@ enum Page {
 struct Options {
     demo: bool,
     page: Option<Page>,
+    scene: Option<demo_scenes::Scene>,
 }
 #[derive(Clone)]
 enum Msg {
@@ -253,7 +257,7 @@ impl Console {
 
     fn trace_for(&mut self, request: Option<Identity>, at: DateTime<Utc>, text: impl Into<String>) {
         let queue = self.active_coordinator().to_owned();
-        self.trace_queue(&queue, request, at, text);
+        self.trace_queue(&queue, request, at, None, text);
     }
 
     fn trace_queue(
@@ -261,11 +265,19 @@ impl Console {
         queue: &str,
         request: Option<Identity>,
         at: DateTime<Utc>,
+        github_at: Option<DateTime<Utc>>,
         text: impl Into<String>,
     ) {
-        let text = text.into();
+        let line = Line {
+            at,
+            text: text.into(),
+            github_at,
+            request,
+            queue: queue.to_owned(),
+        };
         if !self.demo {
-            if let Some(id) = &request {
+            let text = line.message(journal::local_stamp);
+            if let Some(id) = &line.request {
                 log::info!(target: "signbouncer::worker", "event={} queue={queue} repo={} run={} attempt={} {text}", journal::local_stamp(at), id.0, id.1, id.2);
             } else {
                 log::info!(target: "signbouncer::worker", "event={} queue={queue} {text}", journal::local_stamp(at));
@@ -275,12 +287,7 @@ impl Console {
             self.lines.pop_front();
             self.first_line += 1;
         }
-        self.lines.push_back(Line {
-            at,
-            text,
-            request,
-            queue: queue.to_owned(),
-        });
+        self.lines.push_back(line);
     }
 
     fn issue(&mut self, text: impl Into<String>) {
@@ -788,7 +795,7 @@ impl Component for Console {
         } else {
             cx.spawn_background(|_| Msg::AppUpdateResult(app_update::check()));
         }
-        if input.demo {
+        if input.demo && input.scene.is_none() {
             let revision = onboarding::updates::Revisions::new(
                 &console.config.worker_checkout,
                 console.active_coordinator().to_owned(),
@@ -810,6 +817,9 @@ impl Component for Console {
             .sender()
             .send(Msg::Certificate(queue_certificate::Message::Tick));
         waiting_queues::profiles_changed(&mut console, cx);
+        if let Some(scene) = input.scene {
+            scene.show(&mut console, cx);
+        }
         console
     }
 
@@ -1135,11 +1145,8 @@ impl Component for Console {
                 {
                     p.last_trace = Some(message.clone());
                 }
-                let message = match github_at {
-                    Some(github) => format!("{message} · GitHub {}", journal::local_stamp(github)),
-                    None => message,
-                };
-                self.trace_for(request, at, message)
+                let queue = self.active_coordinator().to_owned();
+                self.trace_queue(&queue, request, at, github_at, message)
             }
             Msg::Event(_, request, Event::Progress(update)) => {
                 let id = Identity(update.repository.clone(), update.run_id, update.attempt);
@@ -1286,6 +1293,10 @@ fn main() {
     }
     let options = Options {
         demo: args.iter().any(|a| a == "--demo"),
+        scene: demo_scenes::Scene::from_args(&args).unwrap_or_else(|message| {
+            eprintln!("{message}");
+            std::process::exit(2)
+        }),
         page: args
             .windows(2)
             .find(|p| p[0] == "--page")

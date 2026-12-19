@@ -2,7 +2,7 @@ use super::{Console, Msg, Page, backend, setup_bundle};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use windows_reactor::*;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -175,7 +175,9 @@ impl State {
         if op != Action::Reader && !source_optional && !valid_repo(self.project.trim()) {
             return Err("Enter the public source as owner/repository.");
         }
-        if (op != Action::Check && op != Action::Rehearse || !self.coordinator.trim().is_empty())
+        let coordinator_optional =
+            op == Action::Rehearse || (op == Action::Check && self.key_path.trim().is_empty());
+        if (!coordinator_optional || !self.coordinator.trim().is_empty())
             && !valid_repo(self.coordinator.trim())
         {
             return Err("Enter the private coordinator as owner/repository.");
@@ -232,8 +234,13 @@ impl State {
             p["clientId"] = self.client_id.trim().into();
             p["reviewer"] = self.reviewer.trim().into();
         }
-        if matches!(op, Action::Key | Action::Source) && !self.key_path.trim().is_empty() {
+        if matches!(op, Action::Key | Action::Source | Action::Check)
+            && !self.key_path.trim().is_empty()
+        {
             p["appKeyPath"] = self.key_path.trim().into();
+            if op == Action::Check && self.task == Task::Source {
+                p["clientId"] = self.client_id.trim().into();
+            }
         }
         if op == Action::Reader {
             p["readerToken"] = std::mem::take(&mut self.reader_token).into();
@@ -350,8 +357,27 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
             return;
         }
         Message::Done(action, result) => {
-            if result.is_ok() && action == Action::Coordinator && !s.demo {
-                s.draft.worker_checkout = s.onboarding.checkout.trim().to_owned();
+            if result.is_ok() {
+                match action {
+                    Action::Coordinator => {
+                        s.draft.worker_checkout = s.onboarding.checkout.trim().to_owned();
+                        s.onboarding.task = Task::Worker;
+                    }
+                    Action::Allowlist => {
+                        let form = &mut s.onboarding;
+                        form.task = Task::Source;
+                        form.key_path.clear();
+                        form.client_id.clear();
+                        form.reviewer.clear();
+                        form.certificate.clear();
+                        form.certificate_repository = s
+                            .certificate
+                            .published_repository(form.coordinator.trim())
+                            .unwrap_or_default()
+                            .to_owned();
+                    }
+                    _ => {}
+                }
             }
             s.onboarding.outcome = result.unwrap_or_else(|e| e);
             s.onboarding.busy = false;
@@ -469,7 +495,9 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
         }
         Message::Pick(field) => {
             form.busy = true;
-            cx.spawn_background(move |_| Msg::Onboarding(Message::Picked(field, pick(field))));
+            pick(field, cx, move |result| {
+                Msg::Onboarding(Message::Picked(field, result))
+            });
             return;
         }
         Message::Run(op) => {
@@ -563,44 +591,60 @@ pub(super) fn run(payload: Value) -> Result<String, String> {
     })
 }
 
-pub(super) fn pick(field: Field) -> Result<Option<String>, String> {
-    let filter = match field {
-        Field::Checkout => "",
-        Field::KeyPath => "GitHub App private key (*.pem)|*.pem",
-        Field::Certificate => {
-            "Public code-signing certificate (*.cer;*.crt;*.pem)|*.cer;*.crt;*.pem"
-        }
-        _ => return Err("Unknown file selection.".into()),
+fn picked_path(result: windows_pickers::Result<Option<PathBuf>>) -> Result<Option<String>, String> {
+    let path = result.map_err(|e| format!("Could not open the Windows picker. {e}"))?;
+    path.map(|p| {
+        p.into_os_string()
+            .into_string()
+            .map_err(|_| "The selected path contains invalid Unicode.".to_string())
+    })
+    .transpose()
+}
+
+pub(super) fn pick(
+    field: Field,
+    cx: &ComponentContext<Console>,
+    reply: impl Fn(Result<Option<String>, String>) -> Msg + Copy + 'static,
+) {
+    use windows_pickers::{FolderPicker, OpenFilePicker};
+    let selected = move |result| reply(picked_path(result));
+    let staged = match field {
+        Field::Checkout => FolderPicker::new()
+            .title("Select the private coordinator checkout")
+            .request(cx, selected),
+        Field::KeyPath => OpenFilePicker::new()
+            .title("Select the GitHub App private key")
+            .filter_extensions("GitHub App private key (*.pem)", ["pem"])
+            .request(cx, selected),
+        Field::Certificate => OpenFilePicker::new()
+            .title("Select the public code-signing certificate")
+            .filter_extensions(
+                "Public certificate (*.cer;*.crt;*.pem)",
+                ["cer", "crt", "pem"],
+            )
+            .request(cx, selected),
+        _ => false,
     };
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Windows.Forms
-$folder = [string]::IsNullOrEmpty($env:SIGNBOUNCER_FILE_FILTER)
-$dialog = if ($folder) { [Windows.Forms.FolderBrowserDialog]::new() } else { [Windows.Forms.OpenFileDialog]::new() }
-try {
-    if ($folder) { $dialog.Description = 'Select the private coordinator checkout.' }
-    else { $dialog.Filter = $env:SIGNBOUNCER_FILE_FILTER }
-    if ($dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) {
-        if ($folder) { [Console]::Write($dialog.SelectedPath) } else { [Console]::Write($dialog.FileName) }
+    if !staged {
+        let _ = cx.sender().send(reply(Err(
+            "Could not open the Windows picker. Close any open dialog and try again.".into(),
+        )));
     }
-} finally { $dialog.Dispose() }
-"#;
-    let output = powershell()
-        .args(["-STA", "-Command", script])
-        .env("SIGNBOUNCER_FILE_FILTER", filter)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Could not open the Windows file picker. Enter the file path instead.".into());
-    }
-    let path = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
-    Ok((!path.is_empty()).then_some(path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_picker_preserves_unicode_paths_and_cancellation() {
+        let path = r"C:\作業\équipe 🔑\app.pem";
+        assert_eq!(
+            picked_path(Ok(Some(path.into()))).unwrap().as_deref(),
+            Some(path)
+        );
+        assert_eq!(picked_path(Ok(None)).unwrap(), None);
+    }
 
     #[test]
     fn repair_needs_no_worker_checkout_or_hardware_certificate() {

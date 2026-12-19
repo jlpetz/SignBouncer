@@ -398,7 +398,7 @@ fn project_task(s: &Console, cx: &ViewContext<Console>) -> View {
                     .into(),
             );
             rows.push(key());
-            rows.push(instructions("Choose the original PEM from your secure storage. GitHub only offers the download when a new key is generated. Keep an encrypted backup for future projects or recovery."));
+            rows.push(instructions("With a PEM selected, Check project verifies its App installation and shows excess permissions before you save the key. Keep an encrypted backup of the original PEM."));
             rows.push(command(Action::Key.label(), Message::Run(Action::Key), cx).into());
         }
         Task::Coordinator | Task::Policy => {
@@ -501,6 +501,20 @@ fn project_task(s: &Console, cx: &ViewContext<Console>) -> View {
                 rows.push(cert());
             }
             rows.push(key());
+            rows.push(
+                command(
+                    "Check project and App permissions",
+                    Message::Run(Action::Check),
+                    cx,
+                )
+                .is_enabled(
+                    valid_repo(f.project.trim())
+                        && valid_repo(f.coordinator.trim())
+                        && !f.client_id.trim().is_empty()
+                        && !f.key_path.trim().is_empty(),
+                )
+                .into(),
+            );
             rows.push(instructions("When GitHub downloads the PEM, move it out of Downloads into restricted, encrypted storage and keep a secure backup. You’ll need it again for another project. Keep it out of repositories, logs and chat."));
             rows.push(instructions("The signer owner authorizes the App installation. A source administrator configures this environment. You can save the PEM later on the computer holding it. Use a dedicated coordinator and dispatch App for independently administered projects that must be isolated."));
             rows.push(run(Action::Source, cx));

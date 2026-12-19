@@ -463,13 +463,14 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
             };
             row.review = None;
             let message = format!("Queue certificate · {id} · {}", row.outcome);
-            s.trace_queue(&id, None, Utc::now(), message);
+            s.trace_queue(&id, None, Utc::now(), None, message);
             if key_removed {
                 for pending in s.certificate.renewal.skip_remaining() {
                     s.trace_queue(
                         &pending,
                         None,
                         Utc::now(),
+                        None,
                         format!("Queue certificate · {pending} · Skipped after card check."),
                     );
                 }

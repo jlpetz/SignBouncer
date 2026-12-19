@@ -2,132 +2,96 @@
 
 ![SignBouncer](docs/images/signbouncer-banner.svg)
 
-SignBouncer is a Windows 11 desktop app that brings release signing requests from multiple GitHub projects into shared signing queues. On the PC with your YubiKey, **Waiting** shows requests from all your saved queues, with the active queue first. Review the build and its changes, then approve one or more releases from that queue. Before each signing round, the app lists the files and asks you to confirm that it can use the key. Each project’s release workflow keeps its executables and receives a small signature file for each one.
+Sign Windows releases from several public GitHub projects at one Windows 11 workstation. Each project builds its own executables. SignBouncer brings their requests into one queue where you can inspect the build, approve a release and confirm the files your YubiKey will sign. GitHub can package one project's installer while you sign another project's application.
 
-![SignBouncer shows the queue’s expected certificate and the certificate detected on the signing key](docs/screenshots/queue-certificate.png)
+![Relay Agent and Orbit CLI selected for approval in the same signing queue](docs/screenshots/waiting.png)
+
+*The screenshots show the 0.2.9 demo. The projects, signing certificate and available-update notice are sample data.*
 
 ## Get the app
 
-Install the x64 Windows App Runtime 2 (2.6.4 or later) and the x64 Visual C++ runtime. The signing workstation also uses PowerShell 7.6+, Git, GitHub CLI, the YubiKey Smart Card Minidriver and the Windows SDK SignTool. An existing compatible SDK installation works. [Workstation setup](docs/setup.md#prepare-the-workstation)
+Download the signed x64 installer or portable ZIP. Each release includes `SHA256SUMS.txt`. Install the x64 Windows App Runtime 2 (2.6.4 or later in the 2.x series) and the x64 Visual C++ runtime. [Signed releases](https://github.com/jlpetz/SignBouncer/releases/latest) · [Unsigned CI previews](https://github.com/jlpetz/SignBouncer/actions/workflows/ci.yml)
 
 ```powershell
 winget install --id Microsoft.WindowsAppRuntime.2 --exact --architecture x64 --source winget
 winget install --id Microsoft.VCRedist.2015+.x64 --exact --source winget
 ```
 
-Download the signed installer or portable ZIP from the latest release. Each release includes SHA-256 checksums. The **Build and test** workflow also publishes unsigned previews for testing. [Latest signed release](../../releases/latest) · [Windows preview builds](../../actions/workflows/ci.yml)
-
-SignBouncer stores history on your PC and sends signing decisions to GitHub. You can review what it records and how to delete it in the [privacy statement](docs/privacy.md).
-
-To explore the real interface with sample data, open PowerShell in the extracted directory.
+To try the same demo before connecting a queue, extract the ZIP and run this command in its folder.
 
 ```powershell
 .\SignBouncer.exe --demo
 ```
 
-The screenshots use sample projects and illustrative update notices from the desktop demo.
+Choose **System**, **Light** or **Dark** at the bottom of the sidebar. SignBouncer remembers the choice across queues and restarts. On short displays, navigation uses two columns to leave room for the worker and signing-key details.
 
-## Work with several signing queues
+## Set up a signing queue
 
-Open **Queues** to add a private coordinator’s local checkout, select the active queue or choose which one to open at startup. An existing installation picks up its original queue automatically. **Projects**, **Archive** and the sidebar’s **Signing Key/Cert** follow the active queue. **Waiting** shows the other saved queues as well. Choose **Use queue** to review their requests for signing. [Set up and switch queues](docs/setup.md#work-with-several-signing-queues)
+A **queue** is a private GitHub repository called the *coordinator*. It records which projects can request signatures, the exact filenames each may submit and the certificate the worker must use. One coordinator and one worker can serve several projects maintained by the same trusted team.
 
-![Queues showing two private coordinators with one active and a startup preference](docs/screenshots/queues.png)
+1. **Prepare the worker.** On the signing PC, install PowerShell 7.6+, Git, GitHub CLI, the YubiKey Smart Card Minidriver and Windows SDK SignTool. Sign in with `gh auth login` as the person who will approve releases. Run SignBouncer in that user's interactive Windows session. [Workstation setup](docs/setup.md#prepare-the-workstation)
+2. **Create the coordinator.** In **Setup → Create or reuse a private coordinator**, enter the first source repository, its filenames and the exported public signing certificate. Use **Register this worker** for that checkout. [Queue setup](docs/setup.md#set-up-signing-in-the-app)
+3. **Publish the public certificate.** Create a separate public GitHub repository with an initial commit on `main`. In **Setup → Queue certificate**, review the fingerprint and confirm publication there. The public certificate discloses its holder's details. The private key stays on the YubiKey.
+4. **Connect GitHub.** Install the dispatch GitHub App on the coordinator with Actions write and Contents read. In **Setup → Set the artifact reader**, save a fine-grained token with Actions read access to the source artifacts. [GitHub App, reviewer and token setup](docs/setup.md#connect-github)
 
-## Set up signing once per queue
+## Connect a project
 
-1. In **Setup → Create or reuse a private coordinator**, create the queue with your first project and the public certificate from your signing key. On the signing PC, use **Register this worker**.
-2. Create a public GitHub repository for that queue’s certificate with an initial commit on `main`. In **Setup → Queue certificate**, select the certificate on your key, enter that repository, review the fingerprint and confirm publication. Anyone can read the published certificate, including the holder’s name. The private key stays on your YubiKey.
-3. For each project, use **Projects → Add project** if it is new, then **Signing environment**. Check the prefilled public certificate repository (or enter its name), configure the GitHub App and use the queue-aware release workflow. Start a rehearsal from **main**. Each project keeps this same repository address through future renewals.
+The first project is already on the queue's allowlist. For each additional project, choose **Projects → Add project** and enter its repository and exact application and installer filenames. From the project's **Signing environment**, configure its reviewer, App credentials and the queue's public certificate repository. [Project permissions](docs/setup.md#review-or-revoke-a-project)
 
-**When the certificate is reissued**, insert the key, open **Signing Key/Cert → Review replacement**, compare the old and new fingerprints for the selected queues, and confirm. New builds pick up the renewed certificate automatically. Compatible worker scripts also update automatically while the active queue is listening and idle. [First-time setup](docs/setup.md#set-up-signing-in-the-app) · [Renew or migrate an existing queue](docs/setup.md#check-a-key-and-renew-a-queue-certificate)
+![Projects showing which application and installer files each sample repository can submit](docs/screenshots/projects.png)
 
-## Connect another signing PC
+Adapt the example release workflow to the project's build and packaging commands. From **Projects**, choose **Rehearse… → Start rehearsal on main**. A rehearsal signs and verifies real build output without publishing a release. [Source workflow example](template/source/README.md) · [Rehearse and release](docs/setup.md#rehearse-and-release)
 
-On the new PC, open **Setup → Create or reuse a private coordinator** to clone the existing queue. Insert the key, choose **Register this worker**, select that checkout and confirm the worker name. Open **Signing Key/Cert** to check the key against the queue. All existing projects use the same publication on the new PC. [Illustrated setup guide](docs/setup.md#set-up-signing-in-the-app)
+## Sign a release
 
-![The signing worker registration form](docs/screenshots/setup.png)
+1. Open **Waiting**. Follow **Build** to the GitHub run and **Changes** to its source changes. Select one or more releases from the active queue, choose **Approve…**, check the list and choose **Confirm signing**. SignBouncer submits the GitHub environment review with your login when the worker listener is ready.
+2. When a round is ready, the signing PC shows the repository, ref, run, attempt and filenames. Confirm that list to use the key. Windows may prompt for the PIN. An installer built from signed application files gets its own round and confirmation.
+3. Follow the current and next steps in **Waiting**. If a round stalls, **Trace** distinguishes runner pickup from time spent in SignTool. **Cancel signing job…** targets the affected release. **Archive → Retry signing** can reuse an eligible retained build. Approve the new attempt when it returns to Waiting. [PIN prompts and troubleshooting](docs/setup.md#pin-prompts) · [History and retention](docs/setup.md#find-an-earlier-signing-attempt)
+
+![The worker rechecks the approved Orbit Desktop installer before using the hardware key in round two](docs/screenshots/signing-progress.png)
+
+If you also manage independent queues, add their private checkouts in **Queues**. **Waiting** shows all saved queues. Choose **Use queue** before acting on another queue's releases. **Projects**, **Archive** and **Signing Key/Cert** follow the active queue. [Working with several queues](docs/setup.md#work-with-several-signing-queues)
+
+## Renew a certificate or replace a worker
+
+**Certificate reissue.** Insert the key and open **Signing Key/Cert → Review replacement**. Compare the old and new fingerprints and publication destinations. Finish or cancel outstanding runs before confirming the change for the selected queues. Projects using the queue's publication pick up the new leaf on their next build. A build prepared with the retired leaf needs fresh signing inputs. [Renewal and migration from per-project certificates](docs/setup.md#check-a-key-and-renew-a-queue-certificate)
+
+![Queue certificate details in the demo show the expected certificate alongside the certificate detected on the card](docs/screenshots/queue-certificate.png)
+
+**Replacement PC, same key.** Prepare the new PC and sign in to GitHub CLI. Retire the lost PC's runner in the coordinator's **Settings → Actions → Runners**. In SignBouncer, clone the existing coordinator through **Setup → Create or reuse a private coordinator**, then choose **Register this worker**. Check **Signing Key/Cert** and rehearse from `main`. The projects, certificate policy and GitHub secrets are already configured. Keep one signing PC active per coordinator when using the shared runner label. Local logs and any archive history beyond GitHub's retention need a backup if you want them on the new PC. [Connect the desktop](docs/setup.md#connect-the-desktop) · [Local data and retirement](docs/privacy.md#retention-and-deletion)
+
+**Updates.** The sidebar links to a newer desktop release when available. Compatible worker scripts update while the active queue is listening and idle. **Waiting → Worker updates** shows when custom changes or repository rules need a maintainer's review. [Update the app and worker scripts](docs/setup.md#update-the-app-and-worker-scripts)
 
 ### Use a YubiKey over Remote Desktop
 
-On the **client PC**, install the YubiKey Smart Card Minidriver and plug in the key. Before connecting, open **Remote Desktop Connection → Show Options → Local Resources → More…** and select **Smart cards or Windows Hello for Business**.
-
-On the **remote Windows host** where SignBouncer runs, open PowerShell as administrator and install the minidriver with Yubico’s Remote Desktop option.
+Install the YubiKey Smart Card Minidriver on the client and enable **Smart cards or Windows Hello for Business** in the RDP connection's **Local Resources → More…** settings. On the remote host, install the minidriver from an elevated PowerShell with Yubico's RDP option.
 
 ```powershell
 winget install Yubico.YubiKeySmartCardMinidriver --custom "INSTALL_LEGACY_NODE=1"
 ```
 
-This creates the Windows device entry that loads Yubico’s driver for the forwarded key. With a default installation, Windows can show the certificate and accept the PIN through its generic driver, yet SignTool can still fail at **Digest sign** with `0x80100004`. If you already installed the package with its defaults, one way to apply the option is to run `winget uninstall Yubico.YubiKeySmartCardMinidriver` on the remote host, then run the install command above. [Yubico’s remote installation instructions](https://docs.yubico.com/software/yubikey/tools/minidriver/md_manual_install.html#md-command-line-msi-install-label)
-
-Check which driver Windows registered on the remote host.
-
-```powershell
-Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography\Calais\SmartCards\YubiKey Smart Card' -Name '80000001'
-```
-
-The expected value is `ykmd.dll`. Open SignBouncer normally in your RDP session to register the worker or retry a signing request.
-
-## Manage signing projects
-
-**Signing Key/Cert** sits above the worker details in the left sidebar. It checks the card visible to this Windows session even when the queue is empty. Open **Setup → Queue certificate** to compare the queue’s expected SHA-256 fingerprint with each certificate Windows detected on the key. You can see the holder and expiry for a different key too. If the reader fails, the queue’s expected details and the reader diagnostic help you tell which side of the comparison is missing. [Check a key and renew a queue certificate](docs/setup.md#check-a-key-and-renew-a-queue-certificate)
-
-Open **Projects** to see which repositories may request signatures from your coordinator. Each entry lists the exact application and installer filenames it can submit. **Add project** opens the existing setup form. For a listed project, you can check its GitHub setup, configure its signing environment or start a rehearsal with the repository already filled in.
-
-**Revoke…** lets a maintainer review the project and remove its signing permission. The change is recorded on the private coordinator. [Project permissions and outstanding runs](docs/setup.md#review-or-revoke-a-project)
-
-![Projects showing the permitted files and setup shortcuts for two example repositories](docs/screenshots/projects.png)
-
-## Use the worker
-
-**App updates.** The running version appears at the bottom left, below the worker and connection status. SignBouncer checks GitHub’s latest stable release at startup and every 24 hours. Use **Setup → Register this worker → Check for app updates** to check immediately. If a newer release is available, the title bar shows its version and the sidebar opens its GitHub release page. Download and install the signed update from that page.
-
-**Worker updates.** While the active queue is listening and idle, SignBouncer automatically installs compatible worker files from this app release on the private coordinator and syncs this PC. Your existing settings carry forward. Open **Waiting → Worker updates** to see what changed or follow a review required by your team’s GitHub rules or custom code. [Worker update guide](docs/setup.md#update-the-app-and-worker-scripts)
-
-**Waiting** reads the release workflows in your coordinator’s project list. Open **Build** for the exact GitHub run or **Changes** to inspect its source changes. With the current worker, select several releases from the active queue to let GitHub prepare, package and verify them concurrently. While GitHub packages one installer, your worker can sign another release. One round at a time owns the YubiKey, from the named file confirmation until SignTool finishes.
-
-On **Waiting** and **Archive**, type or paste a release title, GitHub run ID, or commit SHA into the filter. Each tab remembers its own filter while the app is open. **Clear filter** restores the full list. Filtering Waiting deselects hidden requests before you approve or reject. Archive searches across every retained page.
-
-![A failed demo request found by its run ID, with Project setup, Retry failed job and Dismiss from Waiting actions](docs/screenshots/failed-request.png)
-
-Each active release stays on **Waiting** with its round, filenames, numbered **Current** and **Next** steps and elapsed time. **Your action needed** appears when the signing PC presents the file confirmation. If the key stops responding after confirmation, you can keep waiting or choose **Cancel signing attempt** for that release. Use **Dismiss from Waiting** to clear a completed, unsuccessful attempt from the queue. Its outcome remains in Archive. [PIN prompts and recovery](docs/setup.md#pin-prompts)
-
-![An approved release shows its signing round, current and next numbered steps, files and elapsed time](docs/screenshots/signing-progress.png)
-
-**Archive** keeps completed signing attempts, including failures and cancellations. To recover a signing job, choose **Retry signing** on its latest attempt. SignBouncer asks GitHub to reuse the retained build. When the new attempt appears in **Waiting**, click **Approve** in SignBouncer. That click submits the GitHub environment approval using your login. The local file confirmation and any Windows PIN prompt follow when the files are ready. Each attempt keeps its own row, elapsed time when known, and GitHub link.
-
-Archive defaults keep every attempt from the last **90 days** and at least the newest **120 attempts**. An entry is removed only when it exceeds both thresholds. **Setup → Archive retention** applies the same policy to shared dismissals on the updated coordinator. The minimum age is 31 days to cover GitHub's 30-day rerun window. Archive history is stored on this PC and is available offline. [Timing and retention](docs/setup.md#find-an-earlier-signing-attempt)
-
-![Archive showing a failed authorization and a successful retry as separate attempts](docs/screenshots/archive.png)
-
-**Trace** shows the most recent 500 events in this session, oldest first. New messages appear at the bottom. Scroll up to read or copy a line in place, then return to the bottom to resume following. Keep **All session events** selected or filter by repository, run and attempt to follow one request during bulk signing. Select text in a message, timestamp or path and use **Ctrl+C** or right-click **Copy**. **Open log file** opens the current daily log. **Open log folder** opens `%LOCALAPPDATA%\SignBouncer\logs`, where you can also find earlier days.
-
-![SignBouncer Trace with timestamped approval, worker and packaging events](docs/screenshots/trace.png)
-
-Trace and the daily log use the PC’s local time and UTC offset, with three digits for milliseconds, for example `2026-12-19T15:51:05.763+11:00`. In the daily log the first timestamp is when SignBouncer recorded the line. The `event=` timestamp is when the event occurred. A whole-second GitHub time displays `.000`.
+Open SignBouncer normally in the remote session. If Windows sees the certificate but **Digest sign** fails with `0x80100004`, check the host driver's registration. [Driver setup and repair](docs/setup.md#remote-desktop-minidriver)
 
 ## How a release is signed
 
-| Stage | Where | What happens |
-| --- | --- | --- |
-| Build | Source repository, GitHub-hosted | Build the app and prepare the unsigned Inno uninstaller. SignTool generates Authenticode requests from temporary copies. The source retains the originals. |
-| Review | SignBouncer | Select the release and inspect its GitHub run. The private coordinator verifies the allowed project, ref, commit, producer job, artifact and signing templates. |
-| Sign | Windows worker | Sign the approved digests with the hardware key. Return detached signatures. |
-| Package | Source repository, GitHub-hosted | Verify the signatures against the retained digests, attach them, obtain RFC 3161 timestamps and build the installer. Request its signature through the same worker. |
-| Verify and publish | Source repository, GitHub-hosted | Check the publisher and timestamps, compare the installed contents with the approved inputs, create checksums and publish on a version tag. A manual rehearsal stops after verification. |
+| Where | What happens |
+| --- | --- |
+| Source repository, GitHub-hosted | The build keeps the unsigned executables and prepares Authenticode request files (`.p7u`). |
+| Private coordinator, GitHub-hosted | Intake checks the allowed repository, workflow, commit, run attempt, producer job and artifact ID. It verifies the artifact hash, exact filenames and certificate, then extracts the digests for the worker. |
+| Signing PC | The worker checks the approved round and active queue policy. After local file confirmation, SignTool uses the hardware key and returns a detached signature for each digest. |
+| Source repository, GitHub-hosted | The workflow attaches and timestamps the signatures, then verifies the signed files. SignBouncer's own release also signs the uninstaller and installer, checks the installed payload and publishes verified downloads on a version tag. |
 
-The source workflow controls which code it builds. Protect the source release workflow and tags, restrict writers to the private coordinator, and assign signing review to the people who can authorize a release. A signed file names its certificate holder in Windows Properties.
-
-Before each batch, a local dialog shows the repository, branch or tag, run, attempt and every file in that batch. Choose **OK** or press **Enter** to start SignTool. Enter your PIN in the Windows prompt if it appears. Choose **Cancel** or press **Esc** to decline that batch. The packaged installer gets its own dialog. [PIN behaviour and troubleshooting](docs/setup.md#pin-prompts)
+The source workflow determines which bytes get built. Protect its release workflow and tags, and review the commit before approving. Limit write access to the private coordinator to trusted signing maintainers. Any workflow it schedules on the signing PC runs as the interactive Windows user and can access that user's GitHub CLI credentials. For teams that need isolation, use separate coordinators, dispatch Apps and Windows accounts or PCs. [Trust between project owners](docs/setup.md#when-the-two-owners-differ) · [What SignBouncer records](docs/privacy.md)
 
 ## Build or adapt SignBouncer
 
-Build on x64 Windows 11 with Visual Studio C++ build tools, a Windows SDK and Rust 1.95 or newer. The interface uses WinUI through `windows-reactor`.
+Build on x64 Windows 11 with Rust 1.95 or newer, the Visual Studio C++ build tools and a Windows SDK. The desktop uses WinUI 3 through `windows-reactor`.
 
 ```powershell
 cargo build --release --locked
 .\target\release\SignBouncer.exe --demo
 ```
 
-The checked-in workflows build this application and can sign its own releases through your private worker. A small, single-executable source example and the private coordinator template are included. [Source workflow example](template/source/README.md) · [Setup and release rehearsal](docs/setup.md)
+The source template includes a working single-executable release workflow. The coordinator template includes the private policy, hosted intake and attended Windows worker. [Source integration](template/source/README.md) · [Private coordinator](template/signer/README.md)
 
-SignBouncer is available under the [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) license. The GitHub documentation screenshots have [separate attribution](docs/setup.md#screenshot-credits).
+SignBouncer is dual-licensed under MIT or Apache 2.0. [MIT license](LICENSE-MIT) · [Apache 2.0 license](LICENSE-APACHE) · [GitHub screenshot credits](docs/setup.md#screenshot-credits)

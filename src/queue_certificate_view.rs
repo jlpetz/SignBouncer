@@ -96,21 +96,21 @@ impl Readiness<'_> {
         match self {
             Self::Checking => "Checking key…",
             Self::NoKey => "No key detected",
-            Self::Empty => "No signing certificate found",
-            Self::Mismatch => "Queue certificate mismatch",
-            Self::Partial => "Certificate check incomplete",
-            Self::UnreadableCertificate => "Key detected · certificate unreadable",
-            Self::ReaderError => "Smart-card reader unavailable",
-            Self::Unconfigured => "Queue certificate unavailable",
-            Self::Offline => "Certificate matched · queue offline",
-            Self::Sync => "Certificate matched · update worker",
-            Self::Unpublished => "Certificate publication pending",
-            Self::Setup => "Certificate matched · check worker",
+            Self::Empty => "No signing cert",
+            Self::Mismatch => "Cert mismatch",
+            Self::Partial => "Cert check incomplete",
+            Self::UnreadableCertificate => "Cert unreadable",
+            Self::ReaderError => "Reader unavailable",
+            Self::Unconfigured => "Queue cert unavailable",
+            Self::Offline => "Queue offline",
+            Self::Sync => "Update worker",
+            Self::Unpublished => "Publish queue cert",
+            Self::Setup => "Check worker setup",
             Self::Paused(status) => status,
-            Self::Delayed => "Still waiting for SignTool",
+            Self::Delayed => "Waiting for SignTool",
             Self::Expired => "Certificate expired",
             Self::NotYetValid => "Certificate not yet valid",
-            Self::Ready(_) => "Ready to sign for queue",
+            Self::Ready(_) => "Ready to sign",
         }
     }
 }
@@ -130,19 +130,17 @@ fn signing_status(phases: impl Iterator<Item = Phase>) -> Readiness<'static> {
     match phase {
         Some(Phase::Delayed) => Readiness::Delayed,
         Some(Phase::Sign) => Readiness::Paused("SignTool is signing"),
-        Some(Phase::Ready) => Readiness::Paused("Waiting for your file confirmation"),
-        Some(Phase::Recheck) => Readiness::Paused("Worker is rechecking the release"),
-        Some(Phase::Prepare) => Readiness::Paused("Worker is preparing the files"),
-        Some(Phase::Queued) => Readiness::Paused("Awaiting signing worker"),
-        Some(Phase::Stopping) => Readiness::Paused("Signing round is stopping"),
-        Some(Phase::Package) => Readiness::Paused("GitHub is packaging the installer"),
-        Some(Phase::Verify) => Readiness::Paused("GitHub is verifying the release"),
-        Some(Phase::Publish) => Readiness::Paused("GitHub is publishing the release"),
-        Some(Phase::Return) => Readiness::Paused("Returning signatures to GitHub"),
-        Some(Phase::Dispatch | Phase::Validate) => {
-            Readiness::Paused("GitHub is preparing the release")
-        }
-        _ => Readiness::Paused("Checking signing requests"),
+        Some(Phase::Ready) => Readiness::Paused("Confirm files to sign"),
+        Some(Phase::Recheck) => Readiness::Paused("Rechecking release"),
+        Some(Phase::Prepare) => Readiness::Paused("Preparing signing files"),
+        Some(Phase::Queued) => Readiness::Paused("Waiting for worker"),
+        Some(Phase::Stopping) => Readiness::Paused("Stopping signing"),
+        Some(Phase::Package) => Readiness::Paused("Packaging on GitHub"),
+        Some(Phase::Verify) => Readiness::Paused("Verifying on GitHub"),
+        Some(Phase::Publish) => Readiness::Paused("Publishing on GitHub"),
+        Some(Phase::Return) => Readiness::Paused("Returning signatures"),
+        Some(Phase::Dispatch | Phase::Validate) => Readiness::Paused("Preparing on GitHub"),
+        _ => Readiness::Paused("Checking requests"),
     }
 }
 
@@ -216,11 +214,11 @@ pub(super) fn action(label: &str, msg: Message, cx: &ViewContext<Console>) -> Bu
     button(label, Msg::Certificate(msg), cx)
 }
 fn side_text(text: impl AsRef<str>) -> TextBlock {
-    txt(text, 12.).foreground(Color::rgb(184, 205, 206))
+    txt(text, 12.).opacity(0.82)
 }
 fn side_link(label: &str, msg: Message, cx: &ViewContext<Console>) -> Button {
     action(label, msg, cx)
-        .content(txt(label, 13.).foreground(Color::rgb(143, 229, 197)))
+        .content(txt(label, 13.).foreground(ThemeBrush::AccentText))
         .style(ButtonStyle::TextLink)
         .padding(Thickness::xy(0., 0.))
         .min_height(18.)
@@ -253,7 +251,6 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
             .automation_id("queue-certificate-details")
             .into(),
         bold(status.text(), 13.)
-            .foreground(Color::rgb(245, 249, 248))
             .automation_id("signing-key-status")
             .into(),
     ];
@@ -261,7 +258,7 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
         rows.push(side_text(name).into());
     }
     if status == Readiness::Delayed {
-        rows.push(side_text("Check the signing request in Waiting").into());
+        rows.push(side_text("See release in Waiting").into());
     } else if matches!(status, Readiness::Paused(text) if text != "Reader checks paused") {
         rows.push(side_text("Reader checks paused").into());
     } else if matches!(
@@ -599,10 +596,10 @@ mod tests {
         assert!(progress.current("local").starts_with("4/"));
         let status = signing_status(progress.active_phase().into_iter());
         assert!(status.checks_paused());
-        assert_eq!(status.text(), "Awaiting signing worker");
+        assert_eq!(status.text(), "Waiting for worker");
         assert_eq!(
             signing_status([Phase::Package].into_iter()).text(),
-            "GitHub is packaging the installer"
+            "Packaging on GitHub"
         );
         assert_eq!(
             signing_status([Phase::Sign, Phase::Package, Phase::Queued].into_iter()).text(),
@@ -715,7 +712,7 @@ mod tests {
             false,
             Utc::now(),
         );
-        assert_eq!(state_now.text(), "Key detected · certificate unreadable");
+        assert_eq!(state_now.text(), "Cert unreadable");
         let (detected, expected) = sidebar_certificates(&state, false);
         assert!(detected.is_none());
         assert!(expected.is_some());
