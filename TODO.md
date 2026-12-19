@@ -11,14 +11,9 @@
 - [x] **Native file and folder pickers.** Setup, queue registration and certificate renewal use app-owned Windows dialogs for the checkout, PEM and public certificate.
 - [x] **Hosted build.** Independent PowerShell checks run alongside the Rust release build. The first signing request depends on both jobs passing.
 
-## Remaining checks
-
-- [ ] Check sidebar fit on a physical 125% display. The isolated layout test covers the minimum client size and navigation breakpoint at the test monitor's actual DPI.
-- [ ] Run an attended two-project rehearsal when the operator is ready. Check both rounds, cancellation and retry, and verify the resulting files.
-- [ ] Check key readiness over direct USB. The previous maintainer verified an RDP-forwarded YubiKey.
-
 ## Potential follow-ups
 
+- [ ] **Waiting → Changes (0.2.9 candidate).** Resolve the comparison in Rust when the operator opens **Changes**. Compare the selected commit with the most recent earlier release, excluding the run’s own tag. Fall back to the selected commit if release history is unavailable. This saves one GitHub CLI call per project with waiting rows on every refresh.
 - [ ] **Getting started and worker replacement.** Guide the operator from prerequisites and GitHub sign-in through a successful rehearsal. Include old-runner retirement on replacement and show which local history needs a backup.
 - [ ] **Connecting projects.** Prepare a reviewable workflow change. Guide App installation, artifact access and rehearsal from SignBouncer using supported GitHub APIs and CLI actions, with browser handoffs for account consent and credential issuance.
 - [ ] **Busy queues.** Measure queue polling, runner pickup and hosted packaging during multi-project signing. Check anonymous GitHub API usage under load before changing polling or credentials.
