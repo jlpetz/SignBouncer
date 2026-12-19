@@ -125,7 +125,8 @@ pub struct Release {
 
 impl Release {
     pub fn retryable(&self) -> bool {
-        self.failed_step.is_some() || matches!(self.kind.as_str(), "Retry" | "SetupFailure")
+        self.failed_step.is_some()
+            || matches!(self.kind.as_str(), "Retry" | "SetupFailure" | "Interrupted")
     }
 
     pub fn identity(&self) -> Identity {
@@ -197,6 +198,10 @@ pub enum Event {
     Progress(Box<crate::progress::Update>),
     Archived(Box<crate::archive::Entry>),
     Trace {
+        repository: Option<String>,
+        #[serde(rename = "runId")]
+        run_id: Option<u64>,
+        attempt: Option<u32>,
         message: String,
         #[serde(default)]
         terminal: bool,
@@ -264,6 +269,7 @@ pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {
         run_id: id,
         attempt: 1,
         title: title.to_string(),
+        sha: Some(format!("{id:040x}")),
         waiting_since: Some(now - Duration::minutes(waiting)),
         submitted_at: Some(now - Duration::minutes(submitted)),
         url: format!("https://github.com/{repo}/actions/runs/{id}"),

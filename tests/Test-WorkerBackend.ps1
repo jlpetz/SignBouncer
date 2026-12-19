@@ -75,6 +75,49 @@ try {
         Assert-Result (!(Find-RetrySigningJob $project[0] $run $jobs)) 'Earlier clients could confuse setup failure with signing approval.'
         $artifacts[1].expired = $true
         Assert-Result (!(Find-RetrySigningJob $project[0] $run $jobs -IncludeSetupFailures)) 'A setup failure with expired build state appeared in Waiting.'
+        # A cancelled SignTool wait has one dispatched bridge and empty cancelled placeholders for downstream jobs.
+        $artifacts[1].expired = $false
+        $failed.conclusion = 'cancelled'
+        $failed.steps = @(@{name='Request signing';conclusion='success'},@{name='Wait for this exact signing run 501';conclusion='cancelled'})
+        $cancelledJobs = $jobs + @(@{name='package';conclusion='cancelled';steps=@()},@{name='verify';conclusion='cancelled';steps=@()})
+        $row = Find-RetrySigningJob $project[0] $run $cancelledJobs
+        Assert-Result ($row.Kind -ceq 'Retry' -and $row.Interrupted -eq $true -and $row.JobId -eq 81) 'A cancelled signing bridge could not be recovered.'
+        $otherFailure = $cancelledJobs + @{name='test';conclusion='failure';steps=@(@{name='Test';conclusion='failure'})}
+        Assert-Result (!(Find-RetrySigningJob $project[0] $run $otherFailure)) 'An independent failed job was ignored during cancellation recovery.'
+        $artifacts[1].expired = $true
+        Assert-Result (!(Find-RetrySigningJob $project[0] $run $cancelledJobs)) 'An interrupted bridge was recoverable with expired build state.'
+        $artifacts[1].expired = $false
+        $failed.steps = @()
+        Assert-Result (!(Find-RetrySigningJob $project[0] $run $cancelledJobs -IncludeSetupFailures)) 'An unstarted approval gate appeared as an interrupted signing job.'
+    }
+    & {
+        $attempt = @{Repository=$project[0].repository; Project=$project[0]; RunId=777; Attempt=2; Kind='Retry'; Batch='app'; JobId=81}
+        $fixture = @{current=2; protected=$true; actualJob=81; writes=@()}
+        function Get-SigningQueueRun { @{run_attempt=$fixture.current} }
+        function Get-QueueDismissals { @{Records=@{'other-owner/app#777#2'=$true}} }
+        function Find-QueueItem { @{Kind='Retry'; Batch='app'; JobId=$fixture.actualJob} }
+        function Invoke-QueueGitHub($Path, $Method) {
+            if ($Method -ceq 'POST') { $fixture.writes += $Path; return }
+            Assert-Result ($Path -ceq "repos/other-owner/app/environments/$($project[0].environment)") 'The retry checked the wrong approval environment.'
+            @{name=$project[0].environment; protection_rules=@(if ($fixture.protected) { @{type='required_reviewers';reviewers=@(42)} })}
+        }
+        function Expect-RetryError([scriptblock]$Action, [string]$Text) {
+            try { & $Action } catch { if ($_.Exception.Message -like "*$Text*") { return }; throw }
+            throw "Expected retry refusal: $Text"
+        }
+        Expect-RetryError { Restart-SigningQueueItem $attempt } 'dismissed'
+        $fixture.protected = $false
+        Expect-RetryError { Restart-SigningQueueItem $attempt -FromArchive } 'required reviewers'
+        $fixture.protected = $true
+        $fixture.current = 3
+        Expect-RetryError { Restart-SigningQueueItem $attempt -FromArchive } 'attempt changed'
+        $fixture.current = 2
+        $fixture.actualJob = 82
+        Expect-RetryError { Restart-SigningQueueItem $attempt -FromArchive } 'no longer eligible'
+        Assert-Result (!$fixture.writes.Count) 'An ineligible retry wrote to GitHub.'
+        $fixture.actualJob = 81
+        Restart-SigningQueueItem $attempt -FromArchive
+        Assert-Result ($fixture.writes.Count -eq 1 -and $fixture.writes[0] -ceq 'repos/other-owner/app/actions/jobs/81/rerun') 'An archive retry must restart only the specific signing job and leave approval to its reviewer.'
     }
     # Exercise the wire protocol through a child PowerShell. Fake Git and GH transport functions never make a network request.
     # The dedicated checkout holds synthetic queue/runner functions; the actual review guards above run against the real library.
@@ -117,7 +160,11 @@ function gh {
     }
 }
 $queue = if ($env:SIGNBOUNCER_TEST_DIFFERENT_QUEUE) { 'other-owner/signer' } else { 'fixture-owner/signer' }
-& $Adapter -Mode $Action -WorkerName Custom-Worker -WorkerCheckout $Checkout -ExpectedCoordinator $queue -Repository other-owner/app -RunId 777 -Attempt $SelectedAttempt `
+$options = @{}
+if ($env:SIGNBOUNCER_TEST_LEGACY_SELECTION) {
+    $options.Selections = @(@{repository='other-owner/app'; runId=777; attempt=$SelectedAttempt; sha='a'*40; batch='app'})
+}
+& $Adapter @options -Mode $Action -WorkerName Custom-Worker -WorkerCheckout $Checkout -ExpectedCoordinator $queue -Repository other-owner/app -RunId 777 -Attempt $SelectedAttempt `
     -WithRetention:$WithRetention -ExpectedDays 90 -ExpectedRecords 120 -ArchiveDays 33 -ArchiveRecords 5
 if (!$?) { exit 1 }
 '@ | Set-Content -LiteralPath (Join-Path $temp.FullName 'mock.ps1')
@@ -135,10 +182,13 @@ function Get-SigningWaiting($Projects, [switch]$IncludeSetupFailures, $Dismissal
 function Get-SelectedQueueItem($Projects,$Repo,$Run,$Attempt,[switch]$IncludeSetupFailures) {
     if (!$IncludeSetupFailures) {
         if ($Attempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
-        return @{ Kind = 'Pending' }
+        return @{ Kind = 'Pending'; Sha='a'*40; Batch='app'; Repository=$Repo; RunId=$Run; Attempt=$Attempt }
     }
     if ($Repo -cne $Projects[0].repository -or $Run -ne 777 -or $Attempt -ne 2) { throw 'Stale setup failure.' }
     @{ Kind='SetupFailure'; JobId=123 }
+}
+function Get-SigningQueueRun($Item) {
+    @{id=$Item.RunId; run_attempt=2; head_sha=$Item.Sha; status=$env:SIGNBOUNCER_TEST_LEGACY_SELECTION; conclusion='success'; updated_at='2026-01-01T19:12:00Z'}
 }
 function Hide-FailedSigningQueueItem($Projects,$Repo,$Run,$Attempt) {
     if ($Repo -cne $Projects[0].repository -or $Run -ne 777 -or $Attempt -ne 2) { throw 'Stale dismissal.' }
@@ -210,6 +260,15 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
     }
     $stale = @(Invoke-AdapterFixture Sign 1 1)
     Assert-Result ($stale[-1].message -match 'Attempt changed' -and $stale[-1].terminal) 'The failure banner lost the reason the worker stopped.'
+    try {
+        $env:SIGNBOUNCER_TEST_LEGACY_SELECTION='in_progress'
+        $active = @(Invoke-AdapterFixture Sign | Where-Object type -CEQ 'progress')
+        Assert-Result (!$active.Count) 'A legacy listener ending incorrectly archived an active public attempt.'
+        $env:SIGNBOUNCER_TEST_LEGACY_SELECTION='completed'
+        $finished = @(Invoke-AdapterFixture Sign | Where-Object type -CEQ 'progress')
+        Assert-Result ($finished.Count -eq 1 -and $finished[0].phase -ceq 'complete' -and $finished[0].runId -eq 777 -and
+            $finished[0].attempt -eq 2 -and $finished[0].finishedAt -and $finished[0].conclusion -ceq 'success') 'Legacy selection lost final status.'
+    } finally { Remove-Item Env:SIGNBOUNCER_TEST_LEGACY_SELECTION -ErrorAction SilentlyContinue }
     $setup = @(Invoke-AdapterFixture Setup)
     Assert-Result (($setup.message -contains 'Registration checked') -and ($setup[-1].message -match 'complete')) 'Setup trace lost preflight output.'
     Write-Host 'Private signer scaffold, GUI worker modes and signing selection checks passed.'

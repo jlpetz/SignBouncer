@@ -230,7 +230,7 @@ fn dispatch(s: &mut Console, cx: &ComponentContext<Console>) {
                 Mode::Queue,
                 &profile.config,
                 &profile.coordinator,
-                None,
+                &[],
                 &job,
                 |e| {
                     if let Event::Item(item) = e {

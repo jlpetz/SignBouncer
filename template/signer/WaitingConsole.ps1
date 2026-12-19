@@ -38,15 +38,50 @@ function Start-SelectedSigningRunner([string]$RunnerDirectory, $Item) {
     foreach ($name in 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN') {
         $null = $start.Environment.Remove($name)
     }
-    $start.Environment['SIGNING_SELECTED_REPOSITORY'] = $Item.Repository
-    $start.Environment['SIGNING_SELECTED_RUN'] = [string]$Item.RunId
-    $start.Environment['SIGNING_SELECTED_ATTEMPT'] = [string]$Item.Attempt
+    # Always derive hardware authority from this invocation, including when launched by an older console.
+    foreach ($name in 'SIGNBOUNCER_REVIEW_SESSION','SIGNING_SELECTED_REPOSITORY','SIGNING_SELECTED_RUN','SIGNING_SELECTED_ATTEMPT') {
+        $null = $start.Environment.Remove($name)
+    }
+    if ($Item.ReviewSession) {
+        $start.Environment['SIGNBOUNCER_REVIEW_SESSION'] = $Item.ReviewSession
+    } else {
+        $start.Environment['SIGNING_SELECTED_REPOSITORY'] = $Item.Repository
+        $start.Environment['SIGNING_SELECTED_RUN'] = [string]$Item.RunId
+        $start.Environment['SIGNING_SELECTED_ATTEMPT'] = [string]$Item.Attempt
+    }
     $process = [Diagnostics.Process]::Start($start)
     try {
         $process.StandardInput.Close()
-        if ($EventSink) { $process.BeginOutputReadLine(); $process.BeginErrorReadLine() }
+        if ($EventSink -and $Item.ReviewSession) {
+            # Poll the two streams on the controller thread. Runner diagnostics can contain paths and account details;
+            # expose only the two known connection states, never the raw output.
+            $process | Add-Member -NotePropertyName SigningOutput -NotePropertyValue @{
+                Out=$process.StandardOutput.ReadLineAsync(); Err=$process.StandardError.ReadLineAsync()
+                Listening=$false; Conflict=$false; Reconnected=$false
+            }
+        } elseif ($EventSink) { $process.BeginOutputReadLine(); $process.BeginErrorReadLine() }
     } catch { Stop-SelectedSigningRunner $process; throw }
     return $process
+}
+
+function Read-SigningRunnerConnection($Runner) {
+    $output = $Runner.SigningOutput
+    if (!$output) { return }
+    foreach ($stream in 'Err','Out') {
+        $reader = if ($stream -ceq 'Out') { $Runner.StandardOutput } else { $Runner.StandardError }
+        for ($i=0; $i -lt 64 -and $output[$stream] -and $output[$stream].IsCompleted; $i++) {
+            $line = $output[$stream].GetAwaiter().GetResult()
+            if ($null -eq $line) { $output[$stream]=$null; break }
+            if ($line -match 'session for this runner already exists|TaskAgentSessionConflictException') {
+                $output.Conflict=$true; $output.Reconnected=$false
+            } elseif ($stream -ceq 'Out' -and $line -cmatch '\A\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z: Listening for Jobs\z') {
+                # This line comes from the current child after its broker session is created. "Connected to GitHub" comes earlier.
+                $output.Listening=$true
+                $output.Reconnected=$output.Conflict
+            }
+            $output[$stream] = $reader.ReadLineAsync()
+        }
+    }
 }
 
 function Stop-SelectedSigningRunner($Runner) {

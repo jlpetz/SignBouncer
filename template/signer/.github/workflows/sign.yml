@@ -115,6 +115,7 @@ jobs:
           SOURCE_RUN_NUMBER: ${{ needs.intake.outputs.source_run_number }}
           SOURCE_REF: ${{ needs.intake.outputs.source_ref }}
           INPUT_HASHES: ${{ needs.intake.outputs.hashes }}
+          INPUT_ARTIFACT: ${{ inputs.artifact_id }}
         run: ./Invoke-SigningBatch.ps1 -Directory "$env:RUNNER_TEMP/to-sign-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
       - name: Return this batch's signing result
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

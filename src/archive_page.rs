@@ -18,6 +18,7 @@ pub(super) enum Message {
     Prune,
     Synced(u64, Vec<Entry>, Result<(), String>),
     OpenBuild(Identity),
+    RetrySigning(String, Identity),
     ShowTrace(Identity),
     Filter(String),
     Page(usize),
@@ -147,6 +148,20 @@ impl History {
         self.data.approval_at(id)
     }
 
+    pub fn waiting_visible(&self, release: &Release) -> bool {
+        let id = release.identity();
+        self.data.entries.iter().all(|entry| {
+            if entry.run_id != id.1 || !entry.repository.eq_ignore_ascii_case(&id.0) {
+                return true;
+            }
+            if entry.attempt != id.2 {
+                return entry.attempt < id.2;
+            }
+            release.retryable()
+                && matches!(entry.status.as_str(), "failure" | "cancelled" | "timed_out")
+        })
+    }
+
     pub fn set_legacy_coordinator(&mut self) {
         self.policy = Policy::Legacy;
     }
@@ -217,6 +232,21 @@ impl History {
             .entries
             .iter()
             .filter(move |e| filter.matches_entry(e))
+    }
+
+    fn can_retry_entry(&self, entry: &Entry, now: DateTime<Utc>) -> bool {
+        matches!(entry.status.as_str(), "failure" | "cancelled" | "timed_out")
+            && entry.valid()
+            && entry.failed_step.as_deref().is_none_or(|step| {
+                let job = step.split(" / ").next().unwrap_or(step);
+                !matches!(job, "build" | "package" | "verify" | "publish")
+            })
+            && entry.submitted_at.unwrap_or(entry.updated_at) > now - chrono::Duration::days(30)
+            && !self.data.entries.iter().any(|other| {
+                other.repository == entry.repository
+                    && other.run_id == entry.run_id
+                    && other.attempt > entry.attempt
+            })
     }
 
     fn set_filter(&mut self, filter: String) {
@@ -338,7 +368,12 @@ impl History {
                 }) {
                     return None;
                 }
-                Some(Entry::from_release(r, "failure", at))
+                let status = if r.kind == "Interrupted" {
+                    "cancelled"
+                } else {
+                    "failure"
+                };
+                Some(Entry::from_release(r, status, at))
             })
             .collect();
         if !entries.is_empty()
@@ -608,6 +643,38 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
         }
         Message::Filter(value) => h.set_filter(value),
         Message::Page(page) => h.set_page(page),
+        Message::RetrySigning(queue, id) => {
+            if !crate::waiting_queues::is_active(s, &queue)
+                || !s.signing_enabled()
+                || s.review.is_some()
+                || s.active.is_some()
+                || s.onboarding.busy()
+            {
+                return;
+            }
+            let h = &s.history;
+            let Some(e) = h
+                .data
+                .entries
+                .iter()
+                .find(|e| e.identity() == id && h.can_retry_entry(e, Utc::now()))
+            else {
+                return;
+            };
+            let release = Release {
+                repository: e.repository.clone(),
+                run_id: e.run_id,
+                attempt: e.attempt,
+                sha: e.sha.clone(),
+                title: e.title.clone(),
+                url: format!(
+                    "https://github.com/{}/actions/runs/{}",
+                    e.repository, e.run_id
+                ),
+                ..Default::default()
+            };
+            s.start(backend::Mode::RetryFromArchive, Some(release), cx);
+        }
         Message::OpenBuild(id) => {
             if let Some(entry) = h
                 .data
@@ -797,6 +864,22 @@ pub(super) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
                 .style(ButtonStyle::TextLink)
                 .into(),
         ];
+        if h.can_retry_entry(entry, Utc::now()) {
+            links.push(
+                button(
+                    "Retry signing",
+                    Message::RetrySigning(h.coordinator.clone(), id.clone()),
+                    cx,
+                )
+                .is_enabled(
+                    s.signing_enabled()
+                        && s.active.is_none()
+                        && s.review.is_none()
+                        && !s.onboarding.busy(),
+                )
+                .into(),
+            );
+        }
         if s.lines
             .iter()
             .any(|line| line.queue == h.coordinator && line.request.as_ref() == Some(&id))
@@ -900,6 +983,55 @@ mod tests {
     }
 
     #[test]
+    fn terminal_progress_hides_stale_waiting_rows_while_other_releases_continue() {
+        let now = Utc::now();
+        let mut h = History::new(true, "example/signing");
+        let (releases, _) = crate::model::sample(now);
+        let (done, other) = (&releases[0], &releases[1]);
+        let mut terminal = crate::progress::State::new(done, now).demo_next(done);
+        terminal.phase = crate::progress::Phase::Complete;
+        terminal.finished_at = Some(now);
+        terminal.approved_at = Some(now - chrono::Duration::seconds(74));
+        terminal.conclusion = Some("success".into());
+        h.observe_progress(done, &terminal, true).unwrap();
+
+        let mut waiting = vec![done.clone(), other.clone()];
+        waiting.retain(|r| h.waiting_visible(r));
+        assert_eq!(
+            waiting.iter().map(Release::identity).collect::<Vec<_>>(),
+            [other.identity()]
+        );
+        assert!(!h.waiting_visible(done)); // A later stale refresh cannot restore the successful attempt.
+        assert!(h.waiting_visible(&Release {
+            attempt: done.attempt + 1,
+            ..done.clone()
+        }));
+        assert!(!h.waiting_visible(&Release {
+            kind: "Retry".into(),
+            ..done.clone()
+        }));
+        let entry = h
+            .data
+            .entries
+            .iter()
+            .find(|e| e.identity() == done.identity())
+            .unwrap();
+        assert_eq!(entry.elapsed().as_deref(), Some("1m 14s"));
+
+        let mut interrupted = terminal;
+        interrupted.run_id = other.run_id;
+        interrupted.repository.clone_from(&other.repository);
+        interrupted.attempt = other.attempt;
+        interrupted.conclusion = Some("cancelled".into());
+        h.observe_progress(other, &interrupted, true).unwrap();
+        assert!(!h.waiting_visible(other));
+        assert!(h.waiting_visible(&Release {
+            kind: "Interrupted".into(),
+            ..other.clone()
+        }));
+    }
+
+    #[test]
     fn failed_post_dispatch_attempt_enters_archive_before_dismissal_or_backfill() {
         let now = Utc::now();
         let mut h = History::new(true, "northstar-labs/signing");
@@ -913,6 +1045,38 @@ mod tests {
         assert_eq!(entry.status, "failure");
         assert!(entry.finished_at.is_none());
         assert!(entry.elapsed().is_none());
+    }
+
+    #[test]
+    fn archive_retry_respects_outcome_age_and_newer_attempts() {
+        let now = Utc::now();
+        let mut h = History::new(true, "northstar-labs/signing");
+        let mut release = crate::model::sample(now).0.remove(0);
+        release.kind = "Interrupted".into();
+        release.waiting_since = Some(now);
+        h.observe_failures(std::slice::from_ref(&release), true);
+        let entry = h
+            .data
+            .entries
+            .iter()
+            .find(|e| e.identity() == release.identity())
+            .unwrap()
+            .clone();
+        assert_eq!(entry.status, "cancelled");
+        assert!(h.can_retry_entry(&entry, now));
+        assert!(!h.can_retry_entry(&entry, now + chrono::Duration::days(31)));
+        let mut rejected = entry.clone();
+        rejected.status = "rejected".into();
+        assert!(!h.can_retry_entry(&rejected, now));
+        let mut failed_build = entry.clone();
+        failed_build.failed_step = Some("verify / Check the installed files".into());
+        assert!(!h.can_retry_entry(&failed_build, now));
+        let mut next = release.clone();
+        next.attempt += 1;
+        h.data
+            .entries
+            .push(Entry::from_release(&next, "success", now));
+        assert!(!h.can_retry_entry(&entry, now));
     }
 
     #[test]
@@ -931,6 +1095,7 @@ mod tests {
             finished_at: None,
             conclusion: None,
             diagnostic: None,
+            private_run_id: None,
         };
         assert!(
             history

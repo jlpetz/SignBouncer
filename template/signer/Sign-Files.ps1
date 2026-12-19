@@ -48,13 +48,35 @@ foreach ($argument in (@('sign', '/s', 'My', '/sha1', $cert.Thumbprint, '/fd', '
 }
 $receipts = Join-Path (Get-SigningHost).Root 'renewal-acknowledgements'
 $expires = $cert.NotAfter.ToUniversalTime()
-$process = Start-ConfirmedSigningProcess $info $cert $policy $deadline $receipts $Batch
+# A runner lock belongs to a single coordinator. Also serialize the key across coordinators and desktop sessions on this PC.
+# A worker under a different Windows account fails closed if it lacks access to a held mutex.
+$mutex = [Threading.Mutex]::new($false, 'Global\SignBouncer-HardwareSigning')
+$held = $false
+$process = $null
+$nativeJob = $null
+$attached = $false
 try {
+    while (!$held) {
+        Assert-RequestTime $deadline
+        try { $held = $mutex.WaitOne(250) } catch [Threading.AbandonedMutexException] { $held = $true }
+    }
+    $nativeJob = Open-NativeSigningJob -Batch $Batch
+    $process = Start-ConfirmedSigningProcess $info $cert $policy $deadline $receipts $Batch
+    [SignBouncerNativeJob]::Attach($nativeJob, $process)
+    $attached=$true
     Write-Host "SignTool PID $($process.Id)"
     Wait-ConfirmedSigningProcess $process $Batch $deadline $expires
 } finally {
-    if (-not $process.HasExited) { $process.Kill($true); $process.WaitForExit() }
-    $process.Dispose()
+    try {
+        if ($process) {
+            Stop-SigningProcess $process $Batch $attached
+            $process.Dispose()
+        }
+    } finally {
+        if ($nativeJob) { $nativeJob.Dispose() }
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
 $finished = [DateTimeOffset]::UtcNow
 if ($finished.ToUnixTimeSeconds() -ge $deadline -or $finished.UtcDateTime -ge $expires) { throw 'The signing window or certificate expired. Discard this batch.' }

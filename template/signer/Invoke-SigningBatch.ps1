@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Source-Request.ps1"
 # Keep the temporary policy reader in this PowerShell session. Native SDK tools and PIN dialogs never inherit it.
 $coordinatorPolicyToken = Read-CoordinatorPolicyToken
-Assert-OperatorSelection
+Assert-OperatorSelection -WaitForBridge
 Assert-LiveSigningProject $env:BATCH
 . "$PSScriptRoot/SigningTools.ps1"
 $expectedCertificate = (Get-SigningPolicy).Sha256

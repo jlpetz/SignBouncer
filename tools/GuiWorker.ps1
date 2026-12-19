@@ -1,7 +1,7 @@
 #requires -Version 7.6
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Status','Queue','Sign','Reject','Retry','Dismiss','Retention','Setup','Archive')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('Status','Queue','Sign','Reject','Retry','Dismiss','Retention','Setup','Archive','CancelSigning')][string]$Mode,
     [Parameter(Mandatory)][string]$WorkerCheckout,
     [string]$ExpectedCoordinator,
     [string]$AppVersion,
@@ -9,6 +9,10 @@ param(
     [string]$Repository,
     [long]$RunId,
     [int]$Attempt,
+    [string]$Sha,
+    [string]$Batch,
+    [long]$PrivateRunId,
+    [object[]]$Selections,
     [ValidateRange(31,3650)][int]$ArchiveDays = 90,
     [ValidateRange(1,1000)][int]$ArchiveRecords = 120,
     [object[]]$ArchiveKnown = @(),
@@ -17,6 +21,7 @@ param(
     [switch]$UseLocalArchive,
     [string]$ArchiveFile,
     [switch]$WithRetention,
+    [switch]$FromArchive,
     [int]$ExpectedDays,
     [int]$ExpectedRecords
 )
@@ -32,9 +37,14 @@ function Send-Record([hashtable]$Record) {
     [Console]::Out.WriteLine(($Record | ConvertTo-Json -Depth 5 -Compress))
     [Console]::Out.Flush()
 }
-function Send-Trace([string]$Message, $GitHubAt, [switch]$Terminal) {
+function Send-Trace([string]$Message, $GitHubAt, [switch]$Terminal, $Subject) {
     $event = @{ type = 'trace'; message = $Message; at = [DateTimeOffset]::UtcNow.ToString('o') }
     if ($GitHubAt) { $event.githubAt = ([DateTimeOffset]$GitHubAt).ToUniversalTime().ToString('o') }
+    if ($Subject) {
+        $event.repository = $Subject.Repository
+        $event.runId = [long]$Subject.RunId
+        $event.attempt = [int]$Subject.Attempt
+    }
     if ($Terminal) { $event.terminal = $true }
     Send-Record $event
 }
@@ -70,7 +80,9 @@ function Get-TrustedCheckout {
     }
     $files = @('signing-host.json','signing-projects.json','signing-policy.json','SigningHost.ps1','SigningProjects.ps1',
         'SigningTools.ps1','SigningQueue.ps1','SigningWorker.ps1','WaitingConsole.ps1')
-    if (Test-Path -LiteralPath (Join-Path $checkout 'SigningProgress.ps1')) { $files += 'SigningProgress.ps1' }
+    foreach ($file in 'SigningProgress.ps1','SigningAdmission.ps1','SigningRounds.ps1') {
+        if (Test-Path -LiteralPath (Join-Path $checkout $file)) { $files += $file }
+    }
     $null = & git -C $checkout ls-files --error-unmatch -- @files 2>$null
     if ($LASTEXITCODE) { throw 'The private checkout is missing tracked worker files. Commit the prepared template to private main and refresh the checkout.' }
     $changes = & git -C $checkout status --porcelain -- @files 2>$null
@@ -138,6 +150,50 @@ function Get-ReviewLink($Item) {
     return "https://github.com/$source/commit/$($Item.Sha)"
 }
 
+function Stop-SelectedRemoteSigning($Projects) {
+    $project = @($Projects | Where-Object repository -CEQ $Repository)
+    if ($project.Count -ne 1 -or $RunId -lt 1 -or $Attempt -lt 1 -or $Sha -cnotmatch '\A[a-f0-9]{40}\z' -or
+        $Batch -cnotin 'app','setup' -or $PrivateRunId -lt 0) {
+        throw 'The signing cancellation requires an allowlisted project and an exact attempt, commit and round.'
+    }
+    $runPath = "repos/$Repository/actions/runs/$RunId"
+    $readActive = {
+        $run = Invoke-QueueGitHub $runPath
+        if ($run.id -ne $RunId -or $run.run_attempt -ne $Attempt -or $run.head_sha -cne $Sha -or
+            $run.status -cnotin 'waiting','pending','in_progress','queued','requested' -or !(Test-QueueSource $run $project[0])) {
+            throw 'This release attempt finished or changed. Refresh Waiting before cancelling.'
+        }
+        $run
+    }
+    $run = & $readActive
+    $jobs = @(Get-QueueJobs $project[0] $run)
+    $active = @($jobs | Where-Object { $_.name -cmatch '^sign-(app|setup)( / request)?$' -and $_.status -cnotin 'completed','skipped' })
+    if ($active.Count -ne 1) { throw 'There is no unique active signing job on the selected attempt. Refresh Waiting.' }
+    $stage = [regex]::Match($active[0].name, '^sign-(app|setup)').Groups[1].Value
+    if ($stage -cne $Batch -or $stage -cnotin $project[0].batches.Keys) { throw 'The signing round changed. Refresh Waiting before cancelling.' }
+    $wait = @($active[0].steps | Where-Object { $_.name -cmatch '^Wait for this exact signing run [1-9][0-9]{0,18}$' })
+    if ($wait.Count -ne 1) { throw 'GitHub is still preparing this signing round. Try again when the private signing job has been dispatched.' }
+    $null = & $readActive
+    # A private retry is a new dispatch ID. Cancelling this exact private run cannot target a later public attempt.
+    $privateId = $wait[0].name.Split(' ')[-1]
+    if ($PrivateRunId -and $PrivateRunId -ne [long]$privateId) { throw 'The private dispatch changed. Refresh Waiting before cancelling.' }
+    $privatePath = "repos/$coordinatorName/actions/runs/$privateId"
+    $private = Invoke-QueueGitHub $privatePath
+    if ([string]$private.id -cne $privateId -or $private.run_attempt -ne 1 -or $private.event -cne 'workflow_dispatch' -or
+        $private.repository.full_name -cne $coordinatorName -or $private.path -cne '.github/workflows/sign.yml' -or
+        $private.head_branch -cne 'main' -or $private.display_title -cne "$Repository $RunId/$Attempt $stage" -or $private.status -ceq 'completed') {
+        throw 'The exact private signing job finished or its identity changed. Refresh Waiting.'
+    }
+    $null = Invoke-QueueGitHub "$privatePath/cancel" 'POST'
+    if ($workerParameters.ContainsKey('Selections')) {
+        # Notify the active, matching listener's native wait immediately instead of relying only on GitHub runner cancellation.
+        . (Join-Path $checkout 'SigningAdmission.ps1')
+        $stopName = Get-DispatchedStopName $coordinatorName $Repository $RunId $Attempt $Sha $stage $privateId
+        try { Request-LocalRoundStop $stopName $stage } catch { Send-Trace 'Local stop notification unavailable. GitHub accepted cancellation.' }
+    }
+    Send-Trace "GitHub accepted the cancellation of $Repository run $RunId attempt $Attempt ($stage signing). Wait for the signing job to finish before retrying." -Subject @{Repository=$Repository;RunId=$RunId;Attempt=$Attempt}
+}
+
 $account = ''
 try {
     if (!(Get-Command Get-WorkerCompatibility -CommandType Function -ErrorAction SilentlyContinue)) { . "$PSScriptRoot/WorkerCompatibility.ps1" }
@@ -183,9 +239,10 @@ try {
             coordinator = $coordinatorName; checkoutHead = $checkoutHead; coordinatorHead = $coordinatorHead; policyUpdateRequired = [bool]$policyUpdateRequired }
         return
     }
-    if ($Mode -in 'Queue','Retry','Dismiss','Retention','Archive') {
+    if ($Mode -in 'Queue','Retry','Dismiss','Retention','Archive','CancelSigning') {
         foreach ($script in 'SigningProjects.ps1','SigningQueue.ps1','WaitingConsole.ps1') { . (Join-Path $checkout $script) }
         $projects = @(Get-SigningProjects)
+        if ($Mode -ceq 'CancelSigning') { Stop-SelectedRemoteSigning $projects; return }
         if ($Mode -eq 'Archive') {
             # The signed desktop binary embeds this helper. This branch supports invoking the shipped script directly.
             if (!(Get-Command -Name Write-SigningArchive -CommandType Function -ErrorAction SilentlyContinue)) {
@@ -217,9 +274,20 @@ try {
             return
         }
         if ($Mode -eq 'Retry') {
+            $restart = @{}
+            if ($FromArchive) {
+                if (!(Get-Command Restart-SigningQueueItem).Parameters.ContainsKey('FromArchive')) {
+                    throw 'Update the worker files for this queue to retry an archived signing attempt.'
+                }
+                $options.IncludeDismissed = $true
+                $restart.FromArchive = $true
+            }
             $failed = Get-SelectedQueueItem $projects $Repository $RunId $Attempt @options
-            if ($failed.Kind -cnotin 'Retry','SetupFailure') { throw 'This signing job is no longer waiting for a retry. Refresh Waiting.' }
-            if ($failed.Kind -ceq 'SetupFailure') { Restart-SigningQueueItem $failed -SetupFailure } else { Restart-SigningQueueItem $failed }
+            if ($failed.Kind -cnotin 'Retry','SetupFailure' -or ($Sha -and $Sha -cne $failed.Sha)) {
+                throw 'This signing job is no longer eligible. Refresh Waiting for its latest attempt.'
+            }
+            if ($failed.Kind -ceq 'SetupFailure') { $restart.SetupFailure = $true }
+            Restart-SigningQueueItem $failed @restart
             Send-Trace "GitHub accepted the retry for $Repository run $RunId. Refresh Waiting to approve the new attempt."
             return
         }
@@ -231,7 +299,7 @@ try {
             $since = if ($item.WaitingSince) { $item.WaitingSince.ToUniversalTime().ToString('o') }
             Send-Record @{ type = 'item'; repository = $item.Repository; runId = $item.RunId; attempt = $item.Attempt
                 sha = $item.Sha
-                kind = $item.Kind; canDismiss = ($canDismiss -and $item.Kind -cin 'SetupFailure','Retry')
+                kind = $(if ($item.Interrupted) { 'Interrupted' } else { $item.Kind }); canDismiss = ($canDismiss -and $item.Kind -cin 'SetupFailure','Retry')
                 title = Get-SigningRowLabel $item; waitingSince = $since; submittedAt = $item.CreatedAt.ToUniversalTime().ToString('o')
                 batches = $item.Project.batches; batch = $item.Batch; isTag = $item.Ref -cne 'main'; hasProgress = $hasProgress
                 url = $item.Url; changesUrl = Get-ReviewLink $item; files = @($files); failedStep = $item.FailedStep }
@@ -243,7 +311,51 @@ try {
     if ($Mode -ceq 'Sign' -and $workerParameters.ContainsKey('ProgressSink')) {
         $arguments.ProgressSink = { param($record) Send-Record $record }
     }
-    if ($Mode -eq 'Setup') {
+    if ($Mode -ceq 'Sign' -and $Selections) {
+        foreach ($sel in $Selections) {
+            if ($sel.repository -cnotmatch $repoPattern -or $sel.runId -lt 1 -or $sel.attempt -lt 1 -or
+                $sel.sha -cnotmatch '\A[a-f0-9]{40}\z' -or $sel.batch -cnotin 'app','setup') { throw 'Invalid release selection.' }
+        }
+        $arguments.EventSink = { param($message,$at,$subject) Send-Trace $message $at -Subject $subject }
+        $arguments.Mode = 'Review'
+        $arguments.Decision = 'approved'
+        if ($workerParameters.ContainsKey('RequirePending')) { $arguments.RequirePending = $true }
+        if ($workerParameters.ContainsKey('Selections')) {
+            $arguments.Selections = $Selections
+        } else {
+            # Older coordinators keep their exact single-release listener. Continue only after each selection finishes successfully.
+            foreach ($file in 'SigningProjects.ps1','SigningQueue.ps1') { . (Join-Path $checkout $file) }
+            $projects = @(Get-SigningProjects)
+            foreach ($sel in $Selections) {
+                $item = Get-SelectedQueueItem $projects $sel.repository $sel.runId $sel.attempt
+                if ($item.Kind -cne 'Pending' -or $item.Sha -cne $sel.sha -or $item.Batch -cne $sel.batch) {
+                    throw 'The selected release changed. Refresh Waiting.'
+                }
+                $arguments.SelectedRepository=$sel.repository; $arguments.SelectedRun=$sel.runId; $arguments.SelectedAttempt=$sel.attempt
+                $arguments.EventSink = { param($message,$at) Send-Trace $message $at -Subject $item }
+                try {
+                    & (Join-Path $checkout 'SigningWorker.ps1') @arguments 3>&1 6>&1 | ForEach-Object {
+                        if ($_ -is [Management.Automation.InformationRecord] -or $_ -is [Management.Automation.WarningRecord]) {
+                            Send-Trace $_.ToString() -Subject $item
+                        }
+                    }
+                } finally {
+                    if (!$arguments.ProgressSink) {
+                        try {
+                            $reported = Get-SigningQueueRun $item
+                            if ($reported.id -eq $item.RunId -and $reported.run_attempt -eq $item.Attempt -and $reported.head_sha -ceq $item.Sha -and
+                                $reported.status -ceq 'completed' -and $reported.conclusion -and $reported.updated_at) {
+                                $at = ([DateTimeOffset]$reported.updated_at).ToUniversalTime().ToString('o')
+                                Send-Record @{ type='progress'; repository=$item.Repository; runId=[long]$item.RunId; attempt=[int]$item.Attempt
+                                    batch=$item.Batch; phase='complete'; at=$at; finishedAt=$at; conclusion=$reported.conclusion }
+                            }
+                        } catch { Send-Trace 'Could not confirm the final release result. Refresh Waiting or Archive.' -Subject $item }
+                    }
+                }
+            }
+            return
+        }
+    } elseif ($Mode -eq 'Setup') {
         $arguments.Mode = 'Register'
         Send-Trace 'Checking the SDK, minidriver, certificate and private runner registration.'
     } else {
@@ -272,6 +384,8 @@ try {
 } catch {
     if ($Mode -eq 'Status') {
         Send-Record @{ type = 'status'; connected = $false; account = $account; worker = $WorkerName; message = $_.Exception.Message }
+    } elseif ($Mode -ceq 'CancelSigning') {
+        Send-Trace $_.Exception.Message -Terminal -Subject @{Repository=$Repository;RunId=$RunId;Attempt=$Attempt}
     } else { Send-Trace $_.Exception.Message -Terminal }
     exit 1
 }

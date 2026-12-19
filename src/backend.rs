@@ -20,6 +20,7 @@ pub enum Mode {
     Sign,
     Reject,
     Retry,
+    RetryFromArchive,
     Dismiss,
 }
 
@@ -31,7 +32,7 @@ impl Mode {
             Self::Setup => "Setup",
             Self::Sign => "Sign",
             Self::Reject => "Reject",
-            Self::Retry => "Retry",
+            Self::Retry | Self::RetryFromArchive => "Retry",
             Self::Dismiss => "Dismiss",
         }
     }
@@ -116,7 +117,7 @@ impl Job {
             TerminateJobObject(self.handle, 1);
         }
     }
-    fn attach(&self, handle: HANDLE) -> Result<(), String> {
+    pub(crate) fn attach(&self, handle: HANDLE) -> Result<(), String> {
         if unsafe { AssignProcessToJobObject(self.handle, handle) } == 0 {
             Err(format!(
                 "Windows could not isolate the worker process: {}",
@@ -132,7 +133,7 @@ pub fn run(
     mode: Mode,
     config: &Config,
     coordinator: &str,
-    item: Option<&Release>,
+    items: &[Release],
     job: &Job,
     emit: impl FnMut(Event),
 ) -> Result<(), String> {
@@ -143,15 +144,52 @@ pub fn run(
     if mode == Mode::Queue {
         args["WithRetention"] = true.into();
     }
-    if let Some(r) = item {
-        if !r.valid() {
-            return Err("The request contains an invalid GitHub run identity.".into());
+    if items.iter().any(|r| !r.valid()) {
+        return Err("The request contains an invalid GitHub run identity.".into());
+    }
+    if mode == Mode::Sign {
+        if items.is_empty() {
+            return Err("Select a release before signing.".into());
         }
+        args["Selections"] = Value::Array(
+            items
+                .iter()
+                .map(|r| {
+                    json!({
+                        "repository": r.repository, "runId": r.run_id, "attempt": r.attempt,
+                        "sha": r.sha, "batch": r.batch,
+                    })
+                })
+                .collect(),
+        );
+    }
+    if let [r] = items {
         args["Repository"] = Value::from(r.repository.clone());
-        args["RunId"] = Value::from(r.run_id);
-        args["Attempt"] = Value::from(r.attempt);
+        args["RunId"] = r.run_id.into();
+        args["Attempt"] = r.attempt.into();
+        if mode == Mode::RetryFromArchive
+            && let Some(sha) = &r.sha
+        {
+            args["Sha"] = sha.clone().into();
+        }
+        if mode == Mode::RetryFromArchive {
+            args["FromArchive"] = true.into();
+        }
     }
     run_command(args, mode == Mode::Status, false, job, emit)
+}
+
+pub fn cancel_signing(
+    config: &Config,
+    target: &crate::progress::CancelTarget,
+    job: &Job,
+) -> Result<(), String> {
+    let args = json!({
+        "Mode": "CancelSigning", "WorkerCheckout": config.worker_checkout, "WorkerName": config.worker_name,
+        "ExpectedCoordinator": target.queue, "Repository": target.id.0, "RunId": target.id.1,
+        "Attempt": target.id.2, "Sha": target.sha, "Batch": target.batch, "PrivateRunId": target.private_run,
+    });
+    run_command(args, false, false, job, |_| {})
 }
 
 pub fn set_retention(
@@ -490,14 +528,9 @@ mod tests {
         };
         let mut events = Vec::new();
         let job = Job::new().unwrap();
-        let result = run(
-            Mode::Status,
-            &config,
-            "fixture/queue",
-            None,
-            &job,
-            |event| events.push(event),
-        );
+        let result = run(Mode::Status, &config, "fixture/queue", &[], &job, |event| {
+            events.push(event)
+        });
         assert!(result.is_err());
         let [
             Event::Status {
@@ -508,7 +541,7 @@ mod tests {
             },
         ] = events.as_slice()
         else {
-            panic!("expected the embedded adapter's disconnected status");
+            panic!("expected a disconnected status, received {events:?} ({result:?})");
         };
         assert_eq!(worker, &config.worker_name);
         assert!(message.contains(&missing), "{message}");
@@ -518,7 +551,7 @@ mod tests {
             Mode::Setup,
             &config,
             "fixture/queue",
-            None,
+            &[],
             &Job::new().unwrap(),
             |event| traces.push(event),
         )

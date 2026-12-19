@@ -60,6 +60,9 @@ mod tests {
             "template/signer/signbouncer-worker.json",
             "template/signer/.github/workflows/sign.yml",
             "template/signer/SigningConfirmation.ps1",
+            "template/signer/SigningAdmission.ps1",
+            "template/signer/SigningRounds.ps1",
+            "template/signer/Test-SigningCard.ps1",
             "template/signer/signing-policy.json",
         ] {
             assert!(bundle.directory.join(required).is_file(), "{required}");

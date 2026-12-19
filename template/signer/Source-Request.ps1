@@ -128,7 +128,12 @@ function Assert-LiveSigningProject([string]$Batch) {
     }
 }
 
-function Assert-OperatorSelection {
+function Assert-OperatorSelection([switch]$WaitForBridge) {
+    if ($env:SIGNBOUNCER_REVIEW_SESSION) {
+        . "$PSScriptRoot/SigningAdmission.ps1"
+        Assert-HardwareRoundAdmission -Wait:$WaitForBridge
+        return
+    }
     if ($env:SOURCE_RUN -cnotmatch '\A[1-9][0-9]{0,18}\z' -or $env:SIGNING_SELECTED_RUN -cne $env:SOURCE_RUN -or
         $env:SOURCE_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,8}\z' -or $env:SIGNING_SELECTED_ATTEMPT -cne $env:SOURCE_ATTEMPT -or
         $env:SIGNING_SELECTED_REPOSITORY -cne $sourceRepository) {

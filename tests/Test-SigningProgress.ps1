@@ -72,6 +72,24 @@ try {
         Assert-Progress (($events.phase -join ',') -ceq 'stopping,stopping' -and !$events[0].diagnostic -and $events[1].diagnostic -match '0x80100004' -and $traceLines.Count -eq 1) 'Initial stopping update masked a later diagnostic.'
     } finally { $channel.View.Dispose(); $channel.Map.Dispose() }
 
+    # Only the confirmed round sees a delayed native operation or its recovery stop. Retried polling emits the signal once.
+    $events.Clear(); $traceLines.Clear()
+    $channel = New-SigningProgressChannel
+    try {
+        $selected.Batch = 'app'
+        $state = @{ lastRank=-1; channel=$channel }
+        $env:SIGNBOUNCER_PROGRESS_CHANNEL = $channel.Name
+        Set-LocalSigningProgress app sign
+        Set-LocalSigningProgress app delayed
+        Read-LocalSigningProgress $state $selected
+        Read-LocalSigningProgress $state $selected
+        Assert-Progress (($events.phase -join ',') -ceq 'sign,delayed' -and $events[-1].diagnostic -like '*still running after 60 seconds*') 'A delayed SignTool failed to provide the scoped recovery hint.'
+        Assert-Progress (!(Test-StopSigningRound $channel.View 'app')) 'Time alone stopped a signing operation.'
+        Set-StopSigningRound $channel 'setup'
+        Assert-Progress (!(Test-StopSigningRound $channel.View 'app') -and (Test-StopSigningRound $channel.View 'setup')) 'Stop crossed hardware round boundaries.'
+        $selected.Batch = 'setup'
+    } finally { $channel.View.Dispose(); $channel.Map.Dispose() }
+
     # An old desktop creates a 64-byte map. It can still see a newer hardware job stop at its original offset.
     $name = 'SignBouncer-Progress-' + [guid]::NewGuid().ToString('N')
     $legacyMap = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew($name, 64)
@@ -81,6 +99,35 @@ try {
         Set-LocalSigningProgress setup stopping -DiagnosticCode 0x80100004u
         Assert-Progress ($legacyView.ReadInt64(56) -gt 0 -and !$legacyView.ReadInt64(24)) 'A newer hardware job missed the legacy stopping slot.'
     } finally { $legacyView.Dispose(); $legacyMap.Dispose() }
+
+    # A genuinely slow process remains alive after the delay notice. An explicit stop ends only its own wait.
+    foreach ($stop in $false,$true) {
+        $channel = New-SigningProgressChannel
+        try {
+            $env:SIGNBOUNCER_PROGRESS_CHANNEL = $channel.Name
+            $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+            $start.UseShellExecute = $false
+            $start.RedirectStandardError = $start.RedirectStandardOutput = $true
+            foreach ($arg in '-NoProfile','-NonInteractive','-Command','Start-Sleep -Milliseconds 700') { $start.ArgumentList.Add($arg) }
+            if ($stop) { Set-StopSigningRound $channel app }
+            $process = [Diagnostics.Process]::Start($start)
+            try {
+                $limit = [DateTimeOffset]::UtcNow.AddSeconds(15)
+                $failure = $null
+                try {
+                    Wait-ConfirmedSigningProcess $process app $limit.ToUnixTimeSeconds() $limit.UtcDateTime ([TimeSpan]::FromMilliseconds(50))
+                } catch { $failure = $_.Exception.Message }
+                if ($stop) {
+                    Assert-Progress ($failure -like '*operator stopped*' -and $channel.View.ReadUInt32(64) -eq 6) 'Cancellation did not discard this native wait.'
+                } else {
+                    Assert-Progress (!$failure -and $process.HasExited -and $channel.View.ReadInt64(72) -gt 0) 'The slow process was terminated or never reported to the operator.'
+                }
+            } finally {
+                if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
+                $process.Dispose()
+            }
+        } finally { $channel.View.Dispose(); $channel.Map.Dispose() }
+    }
 
     # A runner exits just before the next local poll. The exit reason and final diagnostic must both survive.
     $events.Clear(); $traceLines.Clear()
