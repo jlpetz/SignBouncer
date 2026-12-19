@@ -207,18 +207,15 @@ fn queue_card(s: &Console, queue: &str, r: &Release, cx: &ViewContext<Console>) 
     ));
     let now = Utc::now();
     let idle = s.active.is_none() && s.review.is_none() && !s.onboarding.busy();
-    let running = match &s.active {
-        Some((Mode::Sign, Some(item))) if active_queue && item.identity() == id => {
-            s.progress.as_ref()
-        }
-        _ => None,
-    };
+    let running = s.progress.get(&id).filter(|_| active_queue);
     let up_next = active_queue && s.batch.iter().any(|item| item.identity() == id);
     let mut times: Vec<View> = Vec::new();
     if running.is_none() {
         let age = model::age(r.waiting_since, now);
         let summary = if up_next {
             "Up next".into()
+        } else if r.kind == "Interrupted" {
+            format!("Cancelled {age} ago")
         } else if r.retryable() {
             format!("Failed {age} ago")
         } else {
@@ -314,27 +311,58 @@ fn queue_card(s: &Console, queue: &str, r: &Release, cx: &ViewContext<Console>) 
         details.push(txt(r.files.join("   ·   "), 13.).into());
     }
     let mut actions: Vec<View> = Vec::new();
+    if let Some(target) = running.and_then(|p| p.cancel_target(queue, r)) {
+        let confirming = s.cancel_review.as_ref() == Some(&target);
+        let cancelling = s.cancel_job.as_ref().is_some_and(|(key, _)| key == &target);
+        if confirming {
+            let files = running
+                .and_then(|p| p.round_files(r))
+                .map(|files| files.join(", "))
+                .unwrap_or_default();
+            details.push(txt(format!(
+                "Cancel the {} signing job for {} · attempt {} ({files})? Once the release finishes, you can restart signing from Archive.",
+                target.batch, r.title, r.attempt
+            ), 14.).is_text_selection_enabled(true).into());
+            actions.push(button("Confirm cancellation", Msg::CancelAttempt(target), cx).into());
+            actions.push(button("Keep signing", Msg::KeepSigning, cx).into());
+        } else {
+            actions.push(
+                button(
+                    if cancelling {
+                        "Cancelling…"
+                    } else {
+                        "Cancel signing job…"
+                    },
+                    Msg::ReviewCancellation(target),
+                    cx,
+                )
+                .is_enabled(s.cancel_job.is_none())
+                .into(),
+            );
+        }
+    }
     if !active_queue {
         actions.push(use_queue_button(s, queue, cx).into());
     }
     if r.retryable() {
         details.push(
             txt(
-                r.failed_step.as_ref().map_or_else(
-                    || "A signing job failed. Its retained build can be retried.".into(),
-                    |step| format!("Failed before signing · {step}"),
-                ),
+                if r.kind == "Interrupted" {
+                    "Signing was cancelled. The retained build can be retried.".into()
+                } else {
+                    r.failed_step.as_ref().map_or_else(
+                        || "A signing job failed. Its retained build can be retried.".into(),
+                        |step| format!("Failed before signing · {step}"),
+                    )
+                },
                 14.,
             )
             .into(),
         );
-        if active_queue
-            && let Some((failed, detail)) = &s.last_signing_failure
-            && *failed == id
-        {
+        if active_queue && let Some(detail) = s.signing_failures.get(&id) {
             details.push(txt(detail, 14.).is_text_selection_enabled(true).into());
         }
-        if active_queue && r.failed_step.is_some() {
+        if active_queue && r.kind != "Interrupted" && r.failed_step.is_some() {
             actions.push(
                 button(
                     "Project setup",
@@ -350,7 +378,11 @@ fn queue_card(s: &Console, queue: &str, r: &Release, cx: &ViewContext<Console>) 
         if active_queue {
             actions.push(
                 button(
-                    "Retry failed job",
+                    if r.kind == "Interrupted" {
+                        "Retry signing"
+                    } else {
+                        "Retry failed job"
+                    },
                     Msg::Retry(queue.to_owned(), id.clone()),
                     cx,
                 )
@@ -448,7 +480,7 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
         let sign = *mode == Mode::Sign;
         let mut rows:Vec<View>=vec![bold(if sign{"Review signing approval"}else{"Review rejection"},24.).into(),
             muted(format!("Queue · {active_queue}")).into(),
-            txt(if sign{"Confirm each release below. The worker handles one release at a time. Windows may ask for your PIN during signing."}
+            txt(if sign{"Approve the releases below. GitHub can prepare several releases while this PC confirms and signs one round at a time. Windows may ask for your PIN."}
                 else{"Confirm each release below. GitHub will reject its signing request."},15.).into()];
         for r in items {
             rows.push(
@@ -580,10 +612,11 @@ fn waiting(s: &Console, cx: &ViewContext<Console>) -> View {
             StackPanel::new().spacing(3.).children((
                 bold(heading, 19.),
                 muted(if matches!(s.active, Some((Mode::Sign, _))) {
-                    if s.batch.is_empty() {
-                        "Signing one release.".into()
-                    } else {
-                        format!("Signing one release · {} up next", s.batch.len())
+                    let count = s.progress.values().filter(|p| p.outcome.is_none()).count();
+                    match count {
+                        0 => "Finishing signing review".to_owned(),
+                        1 => "Tracking one release".to_owned(),
+                        n => format!("Tracking {n} releases · one signing key"),
                     }
                 } else if selected == 0 {
                     "Select releases to review.".into()

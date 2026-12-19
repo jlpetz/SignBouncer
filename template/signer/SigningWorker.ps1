@@ -8,6 +8,7 @@ param(
     [scriptblock]$ProgressSink,
     [string]$ClientVersion,
     [switch]$RequirePending,
+    [object[]]$Selections,
     [string]$SelectedRepository,
     [long]$SelectedRun,
     [int]$SelectedAttempt
@@ -198,6 +199,15 @@ function Register-PrivateRunner {
 function Invoke-SelectedReview {
     . (Join-Path $PSScriptRoot 'SigningQueue.ps1')
     if (!$Decision) { throw 'A signing decision is required.' }
+    if ($Selections) {
+        if ($Decision -cne 'approved' -or !$RequirePending -or !$EventSink -or !$ProgressSink) { throw 'The attended desktop must confirm this selection.' }
+        . "$PSScriptRoot/SigningRounds.ps1"
+        $registration = Get-Content -LiteralPath $runnerConfig -Raw | ConvertFrom-Json
+        Invoke-SigningRounds -Projects @(Get-SigningProjects) -Selections $Selections -Coordinator $hostSettings.Coordinator -Registration $registration -RunnerFactory {
+            param($selected) Start-SelectedSigningRunner $runnerDir $selected
+        }
+        return
+    }
     $item = Get-SelectedQueueItem @(Get-SigningProjects) $SelectedRepository $SelectedRun $SelectedAttempt
     if ($RequirePending -and $item.Kind -cne 'Pending') {
         throw 'This attempt is no longer waiting for approval. Refresh Waiting to see its available actions.'

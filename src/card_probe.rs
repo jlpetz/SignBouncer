@@ -1,19 +1,34 @@
 //! Read the public certificates on cards present in this Windows session. No private-key calls.
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::ffi::CStr;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CRYPT_E_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, GetLastError, SCARD_E_NO_READERS_AVAILABLE,
-    SCARD_E_NO_SERVICE, SCARD_E_SERVICE_STOPPED,
+    CRYPT_E_NOT_FOUND, CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME,
+    GetLastError, SCARD_E_NO_READERS_AVAILABLE, SCARD_E_NO_SERVICE, SCARD_E_SERVICE_STOPPED,
+    WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{Credentials::*, Cryptography::*};
+use windows_sys::Win32::System::JobObjects::{
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation, OpenJobObjectW,
+    QueryInformationJobObject,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CreateMutexW, ReleaseMutex, WaitForSingleObject,
+};
 
 const MAX_CERT_BYTES: usize = 64 * 1024;
 const MAX_FILE_BYTES: usize = 128 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct CardCert {
     pub sha256: String,
     pub holder: String,
@@ -22,12 +37,160 @@ pub(crate) struct CardCert {
     pub der_base64: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Snapshot {
     pub cards_present: bool,
     /// The first reader or provider error. Other readable certificates remain available.
     pub issue: Option<String>,
     pub certs: Vec<CardCert>,
+}
+
+// A disconnected RDP provider can block inside a synchronous CSP call, including cleanup.
+// Run the poll in a disposable copy of this executable so the caller can release the reader.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn child_main() -> i32 {
+    // Wait for the parent to assign this process to its kill-on-close job.
+    let mut marker = [0];
+    if std::io::stdin().lock().read_exact(&mut marker).is_err() || marker != [1] {
+        return 1;
+    }
+    let reply = scan_if_idle();
+    i32::from(serde_json::to_writer(std::io::stdout().lock(), &reply).is_err())
+}
+
+fn scan_if_idle() -> Result<Snapshot, String> {
+    // The same machine-wide mutex encloses the named confirmation and SignTool in Sign-Files.ps1.
+    // A second GUI must not contend with a hardware operation, including one under another RDP session.
+    let name: Vec<u16> = "Global\\SignBouncer-HardwareSigning\0"
+        .encode_utf16()
+        .collect();
+    let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    if mutex.is_null() {
+        return Err(format!(
+            "Windows could not open the signing key lock: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let observed = match unsafe { WaitForSingleObject(mutex, 0) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => {
+            let result = signing_process_idle().and_then(|()| scan());
+            unsafe { ReleaseMutex(mutex) };
+            result
+        }
+        WAIT_TIMEOUT => Err(
+            "Another SignBouncer operation is using the signing key. Reader check deferred.".into(),
+        ),
+        _ => Err(format!(
+            "Windows could not check the signing key lock: {}",
+            std::io::Error::last_os_error()
+        )),
+    };
+    unsafe { CloseHandle(mutex) };
+    observed
+}
+
+fn signing_process_idle() -> Result<(), String> {
+    const JOB_OBJECT_QUERY: u32 = 0x4;
+    let name: Vec<u16> = "Global\\SignBouncer-NativeSigning\0"
+        .encode_utf16()
+        .collect();
+    let job = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) };
+    if job.is_null() {
+        return if unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err("Could not confirm that the previous signing process exited.".into())
+        };
+    }
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            null_mut(),
+        )
+    };
+    unsafe { CloseHandle(job) };
+    if ok == 0 || info.ActiveProcesses != 0 {
+        return Err("Windows is still releasing the previous signing process. Reconnect the key before retrying.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn bounded_scan() -> Result<Snapshot, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Could not locate the card reader helper: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--read-signing-card");
+    let bytes = run_probe(&mut cmd, PROBE_TIMEOUT)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| "The card reader helper returned an invalid observation.".to_owned())?
+}
+
+fn run_probe(cmd: &mut Command, limit: Duration) -> Result<Vec<u8>, String> {
+    let job = crate::backend::Job::new()?;
+    let mut child = cmd
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not start the card reader helper: {e}"))?;
+    if let Err(error) = job.attach(child.as_raw_handle()) {
+        let _ = child.kill();
+        return Err(error);
+    }
+    if let Err(error) = child
+        .stdin
+        .take()
+        .expect("piped helper input")
+        .write_all(&[1])
+    {
+        job.stop();
+        return Err(format!("Could not start the reader observation: {error}"));
+    }
+    let stdout = child.stdout.take().expect("piped reader helper output");
+    // Drain concurrently: a certificate chain can exceed the anonymous pipe buffer.
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout
+            .take(MAX_REPLY_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    let start = Instant::now();
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(_)) => break Err("The Windows card reader helper exited before returning an observation.".to_owned()),
+            Err(e) => break Err(format!("Could not wait for the card reader helper: {e}")),
+            Ok(None) if start.elapsed() >= limit => break Err(
+                "The Windows smart-card reader did not respond in time. Check the key on the PC where it is plugged in. For Remote Desktop, reconnect with smart-card redirection enabled.".to_owned()
+            ),
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    if result.is_err() {
+        job.stop();
+    }
+    // Windows reclaims a terminated process after any outstanding kernel I/O unwinds.
+    // Drop our handles and bound even pipe EOF, so a wedged driver never holds the GUI poll.
+    drop(job);
+    result?;
+    let data = rx
+        .recv_timeout(limit.saturating_sub(start.elapsed()))
+        .map_err(|_| "The card reader helper did not finish its response.")?
+        .map_err(|_| "Could not read the card observation.")?;
+    if data.len() > MAX_REPLY_BYTES {
+        return Err("The card reader helper returned too much certificate data.".into());
+    }
+    Ok(data)
 }
 
 struct Context(usize);
@@ -82,7 +245,7 @@ fn readers(context: &Context) -> Result<Vec<u16>, String> {
 }
 
 /// One noninteractive scan. Call off the UI thread and pause polling during an approved signing.
-pub(crate) fn scan() -> Result<Snapshot, String> {
+fn scan() -> Result<Snapshot, String> {
     let mut handle = 0;
     let status = unsafe { SCardEstablishContext(SCARD_SCOPE_USER, null(), null(), &mut handle) };
     if status != 0 {
@@ -458,6 +621,32 @@ fn single_der_sequence(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_helper_timeout_reaps_a_blocked_child_and_allows_a_fresh_check() {
+        let mut slow = Command::new("pwsh");
+        slow.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-Command",
+            "Start-Sleep -Seconds 60",
+        ]);
+        let before = Instant::now();
+        let result = run_probe(&mut slow, Duration::from_millis(150));
+        assert!(result.unwrap_err().contains("did not respond in time"));
+        assert!(before.elapsed() < Duration::from_secs(12));
+        let mut good = Command::new("pwsh");
+        good.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-Command",
+            "[Console]::Write('new observation')",
+        ]);
+        assert_eq!(
+            run_probe(&mut good, Duration::from_secs(12)).unwrap(),
+            b"new observation"
+        );
+    }
 
     #[test]
     #[ignore = "Read the smart-card reader in this interactive Windows session"]

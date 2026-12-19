@@ -266,9 +266,11 @@ impl State {
         }
     }
     fn current_snapshot(&self) -> Option<&Result<Snapshot, String>> {
-        self.snapshot.as_ref().filter(|_| {
-            self.observed
-                .is_none_or(|start| start.elapsed() < CARD_MAX_AGE)
+        self.snapshot.as_ref().filter(|s| {
+            s.is_err()
+                || self
+                    .observed
+                    .is_none_or(|start| start.elapsed() < CARD_MAX_AGE)
         })
     }
     fn cards(&self) -> &[CardCert] {
@@ -311,6 +313,14 @@ fn signing(s: &Console) -> bool {
         Some((backend::Mode::Sign | backend::Mode::Setup, _))
     )
 }
+/// Signing needs a recent reader observation. Other queue actions remain available while the reader is unavailable.
+pub(super) fn approval_issue(s: &Console) -> Option<&'static str> {
+    if s.certificate.scanning {
+        return Some("Checking the signing key. Wait for the current reader check to finish.");
+    }
+    controls::approval_issue(s)
+}
+
 fn idle(s: &Console) -> bool {
     !s.onboarding.busy()
         && !s.projects.locked()
@@ -343,7 +353,7 @@ fn request<T: DeserializeOwned>(input: Value) -> Result<T, String> {
 fn confirm_card(cert: &CardCert) -> Result<(), String> {
     // The key or RDP session may have changed since the review opened.
     let started = Instant::now();
-    let observation = card_probe::scan()?;
+    let observation = card_probe::bounded_scan()?;
     if started.elapsed() >= CARD_MAX_AGE {
         return Err("The Windows reader took too long to confirm the certificate. Check the key and review again.".into());
     }
@@ -422,7 +432,7 @@ fn scan(s: &mut Console, cx: &ComponentContext<Console>) {
     if s.demo {
         return;
     }
-    // Keep ticking when a disconnected RDP provider blocks. Never spawn a second background poll.
+    // Only one bounded reader helper may run at a time.
     schedule(s, cx);
     if signing(s) || s.certificate.work == Some(Work::Apply) {
         s.certificate.snapshot = None;
@@ -433,7 +443,7 @@ fn scan(s: &mut Console, cx: &ComponentContext<Console>) {
         s.certificate.scanning = true;
         let started = Instant::now();
         cx.spawn_background(move |_| {
-            Msg::Certificate(Message::Scanned(started, card_probe::scan()))
+            Msg::Certificate(Message::Scanned(started, card_probe::bounded_scan()))
         });
     }
 }

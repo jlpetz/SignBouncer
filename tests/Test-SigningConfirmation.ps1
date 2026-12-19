@@ -31,6 +31,82 @@ try {
     . (Join-Path $SignerRoot 'SigningTools.ps1')
     . (Join-Path $SignerRoot 'SigningConfirmation.ps1')
 
+    # Use an isolated kernel job and harmless process. Even when reporting breaks after launch,
+    # the caller retains its handle and another worker cannot claim the key while that process lives.
+    & {
+        $testName = 'SignBouncer-NativeTest-' + [Guid]::NewGuid().ToString('N')
+        $job = Open-NativeSigningJob $testName
+        $process = $null
+        try {
+            $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+            $start.UseShellExecute = $false
+            $start.RedirectStandardError = $start.RedirectStandardOutput = $true
+            foreach ($arg in '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') { $start.ArgumentList.Add($arg) }
+            $process = [Diagnostics.Process]::Start($start)
+            [SignBouncerNativeJob]::Attach($job,$process)
+            function Set-LocalSigningProgress { throw 'Fixture IPC disconnect.' }
+            $failure = $null
+            $limit = [DateTimeOffset]::UtcNow.AddSeconds(10)
+            try { Wait-ConfirmedSigningProcess $process app $limit.ToUnixTimeSeconds() $limit.UtcDateTime }
+            catch { $failure = $_.Exception.Message }
+            Assert-Result ($failure -like '*IPC disconnect*' -and !$process.HasExited) 'The waiting caller lost the process after IPC failure.'
+            $failure = $null
+            try { $other = Open-NativeSigningJob $testName; $other.Dispose() }
+            catch { $failure = $_.Exception.Message }
+            Assert-Result ($failure -like '*still releasing*') 'Another hardware round acquired a live native job.'
+            $job.Dispose()
+            Assert-Result ($process.WaitForExit(3000)) 'Closing the native job failed to stop its process.'
+            $next = Open-NativeSigningJob $testName
+            $next.Dispose()
+        } finally {
+            $job.Dispose()
+            if ($process) { $process.Dispose() }
+        }
+    }
+
+    # Simulate Windows acknowledging termination while a driver is still unwinding pending I/O.
+    foreach ($attached in $true,$false) {
+        $native = [pscustomobject]@{ HasExited=$false; Waits=0; Kills=0 }
+        $native | Add-Member ScriptMethod Kill { $this.Kills++ }
+        $native | Add-Member ScriptMethod WaitForExit {
+            param($milliseconds)
+            if ($milliseconds -ne 1000) { throw 'Unbounded termination wait.' }
+            $this.Waits++; return $this.Waits -ge 3
+        }
+        $channel = New-SigningProgressChannel
+        try {
+            Set-FixtureEnvironment SIGNBOUNCER_PROGRESS_CHANNEL $channel.Name
+            Stop-SigningProcess $native app $attached 3>$null
+            Assert-Result ($native.Kills -eq 1 -and $channel.View.ReadUInt32(64) -eq 7) 'Missing pending kernel-cleanup diagnostic.'
+            Assert-Result ($native.Waits -eq $(if ($attached) { 1 } else { 3 })) 'An unguarded child outlived the token mutex, or a guarded child blocked the GUI.'
+        } finally { $channel.View.Dispose(); $channel.Map.Dispose() }
+    }
+
+    # Exercise the production child-process boundary without consulting this PC's card or certificate store.
+    foreach ($name in 'SigningProgress.ps1','SigningConfirmation.ps1') {
+        Copy-Item -LiteralPath (Join-Path $SignerRoot $name) -Destination $fixture.FullName
+    }
+    & {
+        . (Join-Path $fixture.FullName 'SigningConfirmation.ps1')
+        $probePath = Join-Path $fixture.FullName 'Test-SigningCard.ps1'
+        $probe = 'param($sha); if ($sha -cne ("F" * 64)) { exit 99 }; '
+        foreach ($case in @(@(0,''), @(10,'No signing key'), @(11,'expected queue certificate'), @(12,'could not read'))) {
+            [IO.File]::WriteAllText($probePath, $probe + "exit $($case[0])")
+            $failure = $null
+            try { Assert-LocalSigningCard ('F' * 64) app ([DateTimeOffset]::UtcNow.AddMinutes(1).ToUnixTimeSeconds()) }
+            catch { $failure = $_.Exception.Message }
+            Assert-Result ($(if ($case[0]) { $failure -like "*$($case[1])*" } else { !$failure })) "Wrong reader diagnostic for exit $($case[0]): $failure"
+        }
+        $pidPath = Join-Path $fixture.FullName 'reader-pid.txt'
+        [IO.File]::WriteAllText($probePath, $probe + '[IO.File]::WriteAllText("$PSScriptRoot/reader-pid.txt", [string]$PID); Start-Sleep -Seconds 60')
+        $failure = $null
+        try { Assert-LocalSigningCard ('F' * 64) app ([DateTimeOffset]::UtcNow.AddSeconds(4).ToUnixTimeSeconds()) }
+        catch { $failure = $_.Exception.Message }
+        Assert-Result ($failure -like '*reader check timed out*' -and (Test-Path -LiteralPath $pidPath)) "A blocked reader did not produce a recovery diagnostic: $failure"
+        $readerPid = [int][IO.File]::ReadAllText($pidPath)
+        Assert-Result (!(Get-Process -Id $readerPid -ErrorAction SilentlyContinue)) 'A timed-out reader helper remained alive.'
+    }
+
     # Exercise selection, liveness, expiry and renewal checks with a fixture clock, API replies and desktop dialog.
     function Get-SourceData([string]$Resource) {
         if ($Resource -ceq "actions/runs/$env:SOURCE_RUN") { $events.Add('run'); return $runData }
@@ -72,6 +148,13 @@ try {
         return @{ type='file'; path='signing-projects.json'; encoding='base64'; sha='a'*40; size=$content.Length; content=[Convert]::ToBase64String($content) }
     }
     function Show-RenewalDialog { throw 'Unexpected renewal acknowledgement.' }
+    function Assert-LocalSigningCard([string]$Fingerprint, [string]$Batch, [long]$Deadline) {
+        Assert-Result ($Fingerprint -ceq ('F' * 64)) 'The public reader used another queue fingerprint.'
+        $events.Add('public-reader')
+        if ($Scenario -eq 'unavailable-reader' -or ($Scenario -eq 'removed-after-confirmation' -and $events.Contains('ready'))) {
+            throw 'The signing key is unavailable.'
+        }
+    }
     function Show-SigningReadyDialog([string]$Message, [int]$Seconds) {
         $events.Add('ready')
         $offset = if ($Batch -ceq 'setup') { 32 } else { 0 }
@@ -136,7 +219,7 @@ try {
             try { $process = Start-ConfirmedSigningProcess @options 6>$null }
             catch { $caught = $_.Exception.Message }
             $offset = if ($Batch -ceq 'setup') { 32 } else { 0 }
-            Assert-Result (($localChannel.View.ReadInt64($offset + 16) -ne 0) -eq [bool]$process) 'Signing was reported before the child process actually started.'
+            Assert-Result (!$localChannel.View.ReadInt64($offset + 16)) 'Signing was reported before the calling worker acquired the native process handle.'
             if ($Scenario -in 'decline','broken-dialog') {
                 Assert-Result ($localChannel.View.ReadInt64($offset + 24) -gt 0 -and !$localChannel.View.ReadInt64($offset + 8)) 'Cancelled dialog remained ready or emitted consent.'
             }
@@ -153,10 +236,10 @@ try {
         if ($Failure) {
             Assert-Result ($caught -match $Failure) "Expected '$Failure' for $Scenario, got '$caught'."
             Assert-Result (!$process -and ![IO.File]::Exists($marker)) "The child launched despite $Scenario."
-            Assert-Result ($events.Contains('ready')) "The $Scenario fixture never reached the dialog."
+            Assert-Result ($events.Contains('ready') -eq ($Scenario -ne 'unavailable-reader')) "Unexpected file-dialog state for $Scenario."
         } else {
             Assert-Result (!$caught) "Consent failed for $Batch on run $Run attempt $Attempt ($caught)."
-            Assert-Result (($events -join ',') -ceq 'ready,run,policy,certificate-policy') 'Expected public identity, project policy and current certificate checks after local consent.'
+            Assert-Result (($events -join ',') -ceq 'public-reader,ready,run,policy,certificate-policy,public-reader') 'Expected a present card before consent and card/queue checks after consent.'
             Assert-Result ($process -and [IO.File]::ReadAllText($marker) -ceq 'started') 'No real child launched after consent.'
         }
     }
@@ -165,6 +248,8 @@ try {
     Test-Confirmation app 142 1
     Test-Confirmation app 142 2
     Test-Confirmation app 141 1 decline 'cancelled|declined'
+    Test-Confirmation app 141 1 unavailable-reader 'key is unavailable'
+    Test-Confirmation app 141 1 removed-after-confirmation 'key is unavailable'
     Test-Confirmation app 141 1 broken-dialog 'Desktop dialog unavailable'
     Test-Confirmation app 141 1 cancelled 'no longer active'
     Test-Confirmation app 141 1 new-attempt 'no longer active'

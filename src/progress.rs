@@ -1,4 +1,4 @@
-use crate::model::Release;
+use crate::model::{Identity, Release};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
@@ -32,6 +32,7 @@ pub enum Phase {
     Ready,
     Recheck,
     Sign,
+    Delayed,
     Return,
     Package,
     Verify,
@@ -53,6 +54,7 @@ pub struct Update {
     pub finished_at: Option<DateTime<Utc>>,
     pub conclusion: Option<String>,
     pub diagnostic: Option<String>,
+    pub private_run_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,11 +85,14 @@ impl Step {
             }
             .into(),
             Phase::Sign => if current {
-                "SignTool is signing with the hardware key."
+                "SignTool is waiting for Windows to return the hardware signature."
             } else {
                 "Sign the confirmed files with the hardware key."
             }
             .into(),
+            Phase::Delayed => {
+                "Still waiting for Windows or the signing key to return a signature.".into()
+            }
             Phase::Return => "The worker returns the signatures to the source workflow.".into(),
             Phase::Package => "GitHub packages the installer from the signed files.".into(),
             Phase::Verify => "GitHub verifies the signed release.".into(),
@@ -112,6 +117,15 @@ pub fn elapsed(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CancelTarget {
+    pub queue: String,
+    pub id: Identity,
+    pub sha: String,
+    pub batch: String,
+    pub private_run: Option<u64>,
+}
+
 pub struct State {
     plan: Vec<Step>,
     cursor: usize,
@@ -123,7 +137,9 @@ pub struct State {
     pub last_trace: Option<String>,
     pub diagnostic: Option<String>,
     last_event: Option<DateTime<Utc>>,
+    private_run: Option<u64>,
     pub outcome: Option<String>,
+    pub cancel_requested: bool,
 }
 
 impl State {
@@ -173,7 +189,9 @@ impl State {
             last_trace: None,
             diagnostic: None,
             last_event: None,
+            private_run: None,
             outcome: None,
+            cancel_requested: false,
         }
     }
 
@@ -193,12 +211,16 @@ impl State {
             {
                 return false;
             }
+            if matches!(self.phase, Phase::Delayed | Phase::Queued) {
+                self.diagnostic = None;
+            }
             self.outcome = update.conclusion.clone();
             self.finished = update.finished_at;
             return true;
         }
         let expected = match update.phase {
             Phase::Stopping => Phase::Ready,
+            Phase::Delayed => Phase::Sign,
             other => other,
         };
         let Some(index) = self
@@ -220,6 +242,9 @@ impl State {
             index
         };
         if self.outcome.is_some()
+            || (self.phase == Phase::Delayed
+                && update.phase == Phase::Sign
+                && self.batch == update.batch)
             || (index < self.cursor && !renewed_prompt)
             || (self.phase == Phase::Stopping && update.phase != Phase::Stopping)
         {
@@ -229,12 +254,18 @@ impl State {
             return false;
         }
         let mut changed = self.cursor != index || self.phase != update.phase;
-        if update.phase == Phase::Stopping
-            && self.diagnostic.is_none()
-            && let Some(detail) = &update.diagnostic
+        if matches!(self.phase, Phase::Delayed | Phase::Queued) && self.phase != update.phase {
+            self.diagnostic = None;
+        }
+        if matches!(
+            update.phase,
+            Phase::Stopping | Phase::Delayed | Phase::Queued
+        ) && let Some(detail) = &update.diagnostic
             && !detail.trim().is_empty()
             && detail.len() <= 1024
             && !detail.chars().any(char::is_control)
+            && self.diagnostic.as_ref() != Some(detail)
+            && (update.phase == Phase::Queued || self.diagnostic.is_none())
         {
             self.diagnostic = Some(detail.clone());
             changed = true;
@@ -242,8 +273,55 @@ impl State {
         self.cursor = index;
         self.phase = update.phase;
         self.last_event = Some(update.at);
+        if self.batch != update.batch {
+            self.private_run = None;
+            self.cancel_requested = false;
+        }
+        if let Some(dispatch) = update.private_run_id.filter(|id| *id > 0) {
+            self.private_run = Some(dispatch);
+        }
         self.batch.clone_from(&update.batch);
         changed
+    }
+
+    pub fn delayed(&self) -> bool {
+        self.phase == Phase::Delayed && self.outcome.is_none()
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        self.outcome.is_none()
+            && !self.cancel_requested
+            && matches!(
+                self.phase,
+                Phase::Validate
+                    | Phase::Queued
+                    | Phase::Prepare
+                    | Phase::Ready
+                    | Phase::Recheck
+                    | Phase::Sign
+                    | Phase::Delayed
+            )
+    }
+
+    pub fn cancel_target(&self, queue: &str, release: &Release) -> Option<CancelTarget> {
+        if !self.can_cancel() {
+            return None;
+        }
+        Some(CancelTarget {
+            queue: queue.to_owned(),
+            id: release.identity(),
+            sha: release.sha.clone()?,
+            batch: self.batch.clone(),
+            private_run: self.private_run,
+        })
+    }
+
+    pub fn using_worker(&self) -> bool {
+        self.outcome.is_none()
+            && matches!(
+                self.phase,
+                Phase::Prepare | Phase::Ready | Phase::Recheck | Phase::Sign | Phase::Delayed
+            )
     }
 
     pub fn round(&self, r: &Release) -> Option<(usize, usize)> {
@@ -258,8 +336,15 @@ impl State {
         if let Some(outcome) = &self.outcome {
             return format!("Finished · {outcome}");
         }
-        let state = if self.phase == Phase::Ready {
+        if self.last_event.is_none() && self.last_trace.is_none() {
+            return "Selected · Waiting for the worker".into();
+        }
+        let state = if self.cancel_requested {
+            "Cancelling"
+        } else if self.phase == Phase::Ready {
             "Your action needed"
+        } else if self.delayed() {
+            "Check signing key"
         } else if self.phase == Phase::Stopping {
             "Stopping"
         } else {
@@ -335,6 +420,7 @@ impl State {
             finished_at: (phase == Phase::Complete).then_some(now),
             conclusion: (phase == Phase::Complete).then(|| "success".into()),
             diagnostic: None,
+            private_run_id: None,
         }
     }
 }
@@ -442,6 +528,108 @@ mod tests {
             state.diagnostic.as_deref(),
             Some("Windows reported 0x80100004.")
         );
+    }
+
+    #[test]
+    fn parallel_progress_keeps_a_delayed_key_round_separate_from_github_packaging() {
+        let a = release();
+        let b = Release {
+            repository: "example/second".into(),
+            run_id: 20,
+            ..a.clone()
+        };
+        let now = Utc::now();
+        let mut packaging = State::new(&a, now);
+        let mut signing = State::new(&b, now);
+        let mut first = packaging.demo_next(&a);
+        first.phase = Phase::Package;
+        assert!(packaging.apply(&a, &first));
+
+        let mut event = signing.demo_next(&b);
+        event.phase = Phase::Sign;
+        assert!(signing.apply(&b, &event));
+        event.phase = Phase::Delayed;
+        event.at += chrono::Duration::seconds(60);
+        event.diagnostic = Some("Check for Windows Security on the local and RDP desktops.".into());
+        assert!(!packaging.apply(&a, &event));
+        assert!(signing.apply(&b, &event));
+        assert!(signing.current("PC").starts_with("8/20"));
+        assert!(signing.delayed());
+        assert!(signing.diagnostic.is_some());
+        assert!(!packaging.delayed());
+        assert!(!packaging.can_cancel());
+        assert!(signing.can_cancel());
+        assert!(packaging.current("PC").contains("packages"));
+
+        event.phase = Phase::Sign;
+        assert!(!signing.apply(&b, &event)); // repeated status does not clear the delay.
+        event.phase = Phase::Return;
+        assert!(signing.apply(&b, &event));
+        assert!(!signing.delayed());
+        assert!(signing.diagnostic.is_none());
+    }
+
+    #[test]
+    fn cancellation_confirmation_is_bound_to_one_queue_commit_round_and_private_dispatch() {
+        let r = Release {
+            sha: Some("a".repeat(40)),
+            ..release()
+        };
+        let queue = "example/signing";
+        let mut state = State::new(&r, Utc::now());
+        let mut event = state.demo_next(&r);
+        event.phase = Phase::Ready;
+        event.private_run_id = Some(4101);
+        assert!(state.apply(&r, &event));
+        let approved = state.cancel_target(queue, &r).unwrap();
+        assert_eq!(approved.batch, "app");
+        assert_eq!(approved.private_run, Some(4101));
+        assert_ne!(state.cancel_target("another/queue", &r).unwrap(), approved);
+        assert_ne!(
+            state
+                .cancel_target(
+                    queue,
+                    &Release {
+                        sha: Some("b".repeat(40)),
+                        ..r.clone()
+                    }
+                )
+                .unwrap(),
+            approved
+        );
+
+        event.phase = Phase::Package;
+        assert!(state.apply(&r, &event));
+        assert!(state.cancel_target(queue, &r).is_none());
+        event.phase = Phase::Ready;
+        event.batch = "setup".into();
+        event.private_run_id = Some(4202);
+        assert!(state.apply(&r, &event));
+        let next = state.cancel_target(queue, &r).unwrap();
+        assert_ne!(next, approved); // A late first-round confirmation cannot authorize the installer.
+        assert_eq!(next.private_run, Some(4202));
+        assert_eq!(next.batch, "setup");
+    }
+
+    #[test]
+    fn runner_pickup_reports_new_diagnostics_until_the_private_job_starts() {
+        let r = release();
+        let mut p = State::new(&r, Utc::now());
+        let mut event = p.demo_next(&r);
+        event.phase = Phase::Queued;
+        event.diagnostic = Some("Runner online. GitHub has not assigned the job.".into());
+        assert!(p.apply(&r, &event));
+        assert!(p.current("Worker").starts_with("4/20"));
+        assert!(p.can_cancel());
+        assert_eq!(p.diagnostic, event.diagnostic);
+        event.diagnostic = Some("Runner assigned. Waiting for the hardware step.".into());
+        assert!(p.apply(&r, &event));
+        assert_eq!(p.diagnostic, event.diagnostic);
+        assert!(!p.apply(&r, &event));
+        event.phase = Phase::Prepare;
+        event.diagnostic = None;
+        assert!(p.apply(&r, &event));
+        assert!(p.diagnostic.is_none());
     }
 
     #[test]

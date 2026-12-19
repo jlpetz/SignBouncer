@@ -4,9 +4,9 @@
 # project policy belong to the team. The caller verifies the checkout and canonical private repository.
 function Get-WorkerTemplateFiles {
     '.github/workflows/sign.yml', 'AuthenticodeRequest.ps1', 'Invoke-SigningBatch.ps1',
-    'Receive-SigningInput.ps1', 'Sign-Files.ps1', 'SigningConfirmation.ps1', 'SigningDigests.ps1',
+    'Receive-SigningInput.ps1', 'Sign-Files.ps1', 'SigningAdmission.ps1', 'SigningConfirmation.ps1', 'SigningDigests.ps1',
     'SigningHost.ps1', 'SigningProgress.ps1', 'SigningProjects.ps1', 'SigningQueue.ps1',
-    'SigningTools.ps1', 'SigningWorker.ps1', 'Source-Request.ps1', 'SourceTokenExpiry.ps1', 'WaitingConsole.ps1'
+    'SigningRounds.ps1', 'SigningTools.ps1', 'SigningWorker.ps1', 'Source-Request.ps1', 'SourceTokenExpiry.ps1', 'Test-SigningCard.ps1', 'WaitingConsole.ps1'
 }
 
 function Read-WorkerTemplateText([string]$Path) {
@@ -160,21 +160,25 @@ function Get-WorkerTemplateStatus {
     # These stock releases share feature contracts. An unrecognized implementation can remain in the
     # coordinator, but a staged stock consumer must have its reviewed prerequisites in the resulting tree.
     # The live checks and their job-scoped policy credential must roll out together, including on a customized coordinator.
-    $liveChecks = @('.github/workflows/sign.yml','Source-Request.ps1','Invoke-SigningBatch.ps1','SigningConfirmation.ps1')
+    $liveChecks = @('.github/workflows/sign.yml','Source-Request.ps1','Invoke-SigningBatch.ps1','SigningConfirmation.ps1','SigningAdmission.ps1','Sign-Files.ps1')
     $requirements = [ordered]@{
         'SigningQueue.ps1' = @('SigningHost.ps1')
         'WaitingConsole.ps1' = @('SigningProgress.ps1','SigningQueue.ps1')
-        'SigningWorker.ps1' = @($markerName,'SigningHost.ps1','SigningTools.ps1','SigningProjects.ps1','SigningQueue.ps1','WaitingConsole.ps1')
+        'SigningWorker.ps1' = @($markerName,'SigningHost.ps1','SigningTools.ps1','SigningProjects.ps1','SigningQueue.ps1','WaitingConsole.ps1','SigningRounds.ps1')
+        'SigningRounds.ps1' = @('SigningAdmission.ps1','SigningQueue.ps1','WaitingConsole.ps1','Source-Request.ps1','.github/workflows/sign.yml')
     }
-    foreach ($path in $liveChecks) { $requirements[$path] = $liveChecks + 'SigningProjects.ps1' + 'SigningProgress.ps1' + 'SigningTools.ps1' }
-    $requirements['Sign-Files.ps1'] = @('SigningConfirmation.ps1','SigningTools.ps1','SigningProgress.ps1')
-    foreach ($path in $requirements.Keys) {
-        if ($path -cin ($groups.outdated + $groups.missing) -and ($requirements[$path] | Where-Object { $_ -cin $groups.customized })) {
-            $groups.outdated = @($groups.outdated | Where-Object { $_ -cne $path })
-            $groups.missing = @($groups.missing | Where-Object { $_ -cne $path })
-            $groups.customized += $path
+    foreach ($path in $liveChecks) { $requirements[$path] = $liveChecks + 'SigningProjects.ps1' + 'SigningProgress.ps1' + 'SigningTools.ps1' + 'Test-SigningCard.ps1' }
+    # A dependency can itself depend on customized code. Resolve the whole set before advancing the version marker.
+    do {
+        $before = $groups.customized.Count
+        foreach ($path in $requirements.Keys) {
+            if ($path -cin ($groups.outdated + $groups.missing) -and ($requirements[$path] | Where-Object { $_ -cin $groups.customized })) {
+                $groups.outdated = @($groups.outdated | Where-Object { $_ -cne $path })
+                $groups.missing = @($groups.missing | Where-Object { $_ -cne $path })
+                $groups.customized += $path
+            }
         }
-    }
+    } while ($groups.customized.Count -ne $before)
     return $groups
 }
 
@@ -189,6 +193,8 @@ function Get-WorkerReviewDependencies([string[]]$Files, [string[]]$Customized) {
     $contracts = @(
         ,@('SigningWorker.ps1','WaitingConsole.ps1','SigningQueue.ps1','SigningHost.ps1','SigningTools.ps1','SigningProgress.ps1','SigningProjects.ps1')
         ,@('WaitingConsole.ps1','SigningWorker.ps1','.github/workflows/sign.yml','Source-Request.ps1')
+        ,@('SigningRounds.ps1','SigningAdmission.ps1','WaitingConsole.ps1','SigningWorker.ps1','SigningQueue.ps1','Source-Request.ps1','.github/workflows/sign.yml')
+        ,@('Test-SigningCard.ps1','SigningProgress.ps1','SigningConfirmation.ps1','Sign-Files.ps1')
         ,@('.github/workflows/sign.yml','Receive-SigningInput.ps1','Source-Request.ps1','AuthenticodeRequest.ps1','SourceTokenExpiry.ps1','SigningProjects.ps1','SigningTools.ps1')
         ,@('.github/workflows/sign.yml','Invoke-SigningBatch.ps1','Sign-Files.ps1','SigningConfirmation.ps1','SigningDigests.ps1','SigningHost.ps1','Source-Request.ps1','SigningTools.ps1','SigningProgress.ps1')
     )

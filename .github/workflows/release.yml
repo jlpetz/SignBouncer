@@ -54,6 +54,8 @@ jobs:
         run: ./tests/Test-SigningConfirmation.ps1
       - name: Test interactive signing progress and final release timing
         run: ./tests/Test-SigningProgress.ps1
+      - name: Test overlapping releases, round approval and scoped cancellation
+        run: ./tests/Test-SigningRounds.ps1
       - name: Test Remote Desktop minidriver detection
         run: ./tests/Test-RdpMinidriver.ps1
       - name: Test certificate publication and source resolution

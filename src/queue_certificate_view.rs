@@ -17,6 +17,7 @@ enum Readiness<'a> {
     Sync,
     Unpublished,
     InUse,
+    Delayed,
     Expired,
     NotYetValid,
     Ready(&'a str),
@@ -94,7 +95,8 @@ impl Readiness<'_> {
             Self::Sync => "Certificate matched · update worker",
             Self::Unpublished => "Certificate publication pending",
             Self::Setup => "Certificate matched · check worker",
-            Self::InUse => "Worker using signing key",
+            Self::InUse => "Signing in progress · checks paused",
+            Self::Delayed => "Still waiting for SignTool",
             Self::Expired => "Certificate expired",
             Self::NotYetValid => "Certificate not yet valid",
             Self::Ready(_) => "Ready to sign for queue",
@@ -103,6 +105,9 @@ impl Readiness<'_> {
 }
 
 fn key_status(s: &Console) -> Readiness<'_> {
+    if s.delayed_signing() {
+        return Readiness::Delayed;
+    }
     let status = classify(
         s.certificate.current_snapshot(),
         s.certificate.policy.as_ref(),
@@ -124,6 +129,34 @@ fn key_status(s: &Console) -> Readiness<'_> {
     }
     status
 }
+pub(super) fn approval_issue(s: &Console) -> Option<&'static str> {
+    Some(match key_status(s) {
+        Readiness::Ready(_) => return None,
+        Readiness::Checking => "Waiting for a fresh signing key check.",
+        Readiness::NoKey => {
+            "Insert the signing key, or reconnect with smart-card redirection enabled."
+        }
+        Readiness::Empty => "The card has no supported code-signing certificate.",
+        Readiness::Unknown | Readiness::Partial => {
+            "The detected card does not have a verified match for this queue. Open Signing Key/Cert to compare fingerprints."
+        }
+        Readiness::Unreadable => {
+            "Windows could not read the signing key. Open Signing Key/Cert for the reader diagnostic."
+        }
+        Readiness::Expired | Readiness::NotYetValid => {
+            "The detected signing certificate is outside its validity dates."
+        }
+        Readiness::Sync => "Update the worker to the current queue policy before approving.",
+        Readiness::Unpublished => "Complete the queue's certificate publication before approving.",
+        Readiness::Setup | Readiness::Unconfigured | Readiness::Offline => {
+            "Open Signing Key/Cert to check the queue and worker before approving."
+        }
+        Readiness::InUse | Readiness::Delayed => {
+            "Another signing operation already holds this worker."
+        }
+    })
+}
+
 fn short(value: &str) -> String {
     if hex(value, 64) {
         format!("{}…{}", &value[..8], &value[56..])
@@ -179,12 +212,17 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
     if let Readiness::Ready(name) = status {
         rows.push(side_text(name).into());
     }
-    if status == Readiness::Unreadable {
+    if status == Readiness::Delayed {
+        rows.push(side_text("Check the signing request in Waiting").into());
+    } else if status == Readiness::Unreadable {
         rows.push(side_text("Couldn’t read the key").into());
     } else if status == Readiness::Partial {
         rows.push(side_text("Some readers unavailable").into());
     }
-    let (detected, expected) = sidebar_certificates(state, status == Readiness::InUse);
+    let (detected, expected) = sidebar_certificates(
+        state,
+        matches!(status, Readiness::InUse | Readiness::Delayed),
+    );
     if let Some(c) = detected {
         if !matches!(status, Readiness::Ready(_)) {
             rows.push(side_text("Detected on key").into());
@@ -311,9 +349,9 @@ fn queue_metadata_source(p: &Policy, matching: Option<&CardCert>) -> &'static st
 
 fn detected_certificates(st: &State, status: &Readiness, rows: &mut Vec<View>) {
     rows.push(bold("Detected on key", 16.).into());
-    if status == &Readiness::InUse {
+    if matches!(status, Readiness::InUse | Readiness::Delayed) {
         rows.push(label(
-            "Card checks are paused while the worker uses the key.",
+            "Reader polling is paused during signing. Windows handles any PIN prompt.",
         ));
         return;
     }
@@ -377,7 +415,7 @@ pub(crate) fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
         .into(),
     );
     if let Some(p) = &st.policy {
-        let matching = if status == Readiness::InUse {
+        let matching = if matches!(status, Readiness::InUse | Readiness::Delayed) {
             None
         } else {
             st.card(&p.certificate_sha256)

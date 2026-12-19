@@ -20,7 +20,8 @@ mod waiting_queues;
 use backend::{Job, Mode};
 use chrono::{DateTime, Utc};
 use model::{Config, Event, Identity, Line, Release};
-use std::collections::{HashSet, VecDeque};
+use progress::CancelTarget;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use windows_reactor::*;
@@ -65,6 +66,10 @@ enum Msg {
     Retry(String, Identity),
     Dismiss(String, Identity),
     ProgressTick,
+    ReviewCancellation(CancelTarget),
+    KeepSigning,
+    CancelAttempt(CancelTarget),
+    CancelResult(u64, CancelTarget, Result<(), String>),
     Confirm(String),
     Back,
     Stop,
@@ -98,8 +103,10 @@ struct Console {
     notice: String,
     listening: bool,
     timer: Option<ComponentTimer>,
-    progress: Option<progress::State>,
-    last_signing_failure: Option<(Identity, String)>,
+    progress: BTreeMap<Identity, progress::State>,
+    signing_failures: BTreeMap<Identity, String>,
+    cancel_review: Option<CancelTarget>,
+    cancel_job: Option<(CancelTarget, Arc<Job>)>,
     progress_timer: Option<ComponentTimer>,
     releases: Vec<Release>,
     incoming: Vec<Release>,
@@ -122,6 +129,9 @@ struct Console {
 impl Drop for Console {
     fn drop(&mut self) {
         self.history.stop();
+        if let Some((_, job)) = &self.cancel_job {
+            job.stop();
+        }
         if let Some(job) = &self.job {
             job.stop();
         }
@@ -161,9 +171,11 @@ impl Console {
         }
         self.active = None;
         self.timer = None;
-        self.progress = None;
+        self.progress.clear();
+        self.cancel_review = None;
+        self.cancel_job = None;
         self.progress_timer = None;
-        self.last_signing_failure = None;
+        self.signing_failures.clear();
         self.selected.clear();
         self.review = None;
         self.batch.clear();
@@ -214,6 +226,11 @@ impl Console {
             }
             self.page = Page::Queues;
         }
+    }
+
+    fn delayed_signing(&self) -> bool {
+        matches!(self.active, Some((Mode::Sign, _)))
+            && self.progress.values().any(progress::State::delayed)
     }
 
     fn signing_enabled(&self) -> bool {
@@ -304,7 +321,7 @@ impl Console {
         }
         if matches!(
             mode,
-            Mode::Sign | Mode::Reject | Mode::Retry | Mode::Dismiss
+            Mode::Sign | Mode::Reject | Mode::Retry | Mode::RetryFromArchive | Mode::Dismiss
         ) && !self.signing_enabled()
         {
             self.batch.clear();
@@ -313,7 +330,12 @@ impl Console {
         }
         if matches!(
             mode,
-            Mode::Sign | Mode::Setup | Mode::Reject | Mode::Retry | Mode::Dismiss
+            Mode::Sign
+                | Mode::Setup
+                | Mode::Reject
+                | Mode::Retry
+                | Mode::RetryFromArchive
+                | Mode::Dismiss
         ) && let Err(error) = self
             .queues
             .active()
@@ -328,21 +350,30 @@ impl Console {
         self.timer = None;
         self.worker_generation += 1;
         let generation = self.worker_generation;
-        self.active = Some((mode, item.clone()));
+        let mut requests: Vec<_> = item.into_iter().collect();
+        if mode == Mode::Sign {
+            requests.extend(self.batch.drain(..));
+        }
+        let single = match requests.as_slice() {
+            [r] => Some(r.clone()),
+            _ => None,
+        };
+        self.active = Some((mode, single.clone()));
         if mode == Mode::Queue {
             self.projects.begin_queue();
             self.queue_retention = None;
             self.queue_policy_generation = self.history.policy_generation();
         }
-        self.progress = item.as_ref().filter(|_| mode == Mode::Sign).map(|r| {
-            let mut state = progress::State::new(r, Utc::now());
-            state.approved = self.history.approval_at(&r.identity());
-            state
-        });
-        self.progress_timer = self
-            .progress
-            .as_ref()
-            .map(|_| cx.set_timeout(Duration::from_secs(1), Msg::ProgressTick));
+        self.progress.clear();
+        if mode == Mode::Sign {
+            let now = Utc::now();
+            for r in &requests {
+                let mut state = progress::State::new(r, now);
+                state.approved = self.history.approval_at(&r.identity());
+                self.progress.insert(r.identity(), state);
+            }
+            self.progress_timer = Some(cx.set_timeout(Duration::from_secs(1), Msg::ProgressTick));
+        }
         self.stopped = false;
         let previous = self.status.clone();
         self.status = match mode {
@@ -351,24 +382,18 @@ impl Console {
             Mode::Setup => "Checking worker tools and registration".into(),
             Mode::Sign => "Signing in progress".into(),
             Mode::Reject => "Rejecting the selected request".into(),
-            Mode::Retry => "Retrying a failed signing request".into(),
+            Mode::Retry | Mode::RetryFromArchive => "Reopening the signing request".into(),
             Mode::Dismiss => "Dismissing the failed attempt from Waiting".into(),
         };
-        match &item {
-            Some(r) => self.trace_for(
+        for r in &requests {
+            self.trace_for(
                 Some(r.identity()),
                 Utc::now(),
-                format!(
-                    "{} requested for {} · run {} · attempt {}.",
-                    mode.name(),
-                    r.repository,
-                    r.run_id,
-                    r.attempt
-                ),
-            ),
-            None if mode == Mode::Setup => self.trace(Utc::now(), self.status.clone()),
-            None if previous.is_empty() => self.trace(Utc::now(), self.status.clone()),
-            _ => {}
+                format!("{} requested for {}.", mode.name(), r.identity()),
+            );
+        }
+        if requests.is_empty() && (mode == Mode::Setup || previous.is_empty()) {
+            self.trace(Utc::now(), self.status.clone());
         }
         if self.demo {
             match mode {
@@ -386,8 +411,8 @@ impl Console {
                     }
                 }
                 Mode::Sign => return,
-                Mode::Reject | Mode::Retry | Mode::Dismiss => {
-                    if let Some(r) = &item {
+                Mode::Reject | Mode::Retry | Mode::RetryFromArchive | Mode::Dismiss => {
+                    if let Some(r) = &single {
                         self.trace_for(
                             Some(r.identity()),
                             Utc::now(),
@@ -418,12 +443,12 @@ impl Console {
         self.job = Some(Arc::clone(&job));
         let config = self.config.clone();
         let sender = cx.completion();
-        let request = item.as_ref().map(Release::identity);
+        let request = single.as_ref().map(Release::identity);
         let coordinator = self.active_coordinator().to_owned();
         cx.spawn_background(move |_| {
             Msg::Finished(
                 generation,
-                backend::run(mode, &config, &coordinator, item.as_ref(), &job, |e| {
+                backend::run(mode, &config, &coordinator, &requests, &job, |e| {
                     let _ = sender
                         .clone()
                         .complete(Msg::Event(generation, request.clone(), e));
@@ -432,6 +457,89 @@ impl Console {
         });
     }
 
+    fn current_cancel_target(&self, target: &CancelTarget) -> bool {
+        if !waiting_queues::is_active(self, &target.queue) {
+            return false;
+        }
+        self.progress
+            .get(&target.id)
+            .and_then(|p| {
+                let release = self.releases.iter().find(|r| r.identity() == target.id)?;
+                p.cancel_target(&target.queue, release)
+            })
+            .as_ref()
+            == Some(target)
+    }
+
+    fn cancel_attempt(&mut self, target: CancelTarget, cx: &ComponentContext<Self>) {
+        if self.cancel_review.take().as_ref() != Some(&target)
+            || self.cancel_job.is_some()
+            || !self.current_cancel_target(&target)
+        {
+            return;
+        }
+        let generation = self.worker_generation;
+        let job = match Job::new() {
+            Ok(job) => job,
+            Err(error) => {
+                self.issue_for(Some(target.id), error);
+                return;
+            }
+        };
+        self.cancel_job = Some((target.clone(), Arc::clone(&job)));
+        if self.demo {
+            let _ = cx
+                .sender()
+                .send(Msg::CancelResult(generation, target, Ok(())));
+            return;
+        }
+        let config = self.config.clone();
+        cx.spawn_background(move |_| {
+            let result = backend::cancel_signing(&config, &target, &job);
+            Msg::CancelResult(generation, target, result)
+        });
+    }
+
+    fn tick_progress(&mut self, cx: &ComponentContext<Self>) {
+        if self.progress.is_empty() {
+            return;
+        }
+        if self.demo {
+            if self.progress.values().all(|p| p.outcome.is_some()) {
+                self.releases
+                    .retain(|r| !self.progress.contains_key(&r.identity()));
+                self.finish(Ok(()), cx);
+                return;
+            }
+            let mut occupied = self.progress.values().any(progress::State::using_worker);
+            for r in &self.releases {
+                let Some(p) = self
+                    .progress
+                    .get(&r.identity())
+                    .filter(|p| p.outcome.is_none())
+                else {
+                    continue;
+                };
+                let mut update = p.demo_next(r);
+                if p.cancel_requested {
+                    update.phase = progress::Phase::Complete;
+                    update.conclusion = Some("cancelled".into());
+                    update.finished_at = Some(update.at);
+                } else if update.phase == progress::Phase::Prepare {
+                    if occupied {
+                        continue;
+                    }
+                    occupied = true;
+                }
+                let _ = cx.sender().send(Msg::Event(
+                    self.worker_generation,
+                    Some(r.identity()),
+                    Event::Progress(Box::new(update)),
+                ));
+            }
+        }
+        self.progress_timer = Some(cx.set_timeout(Duration::from_secs(1), Msg::ProgressTick));
+    }
     fn refresh(&mut self, cx: &ComponentContext<Self>) {
         if self.active.is_some() || self.review.is_some() {
             return;
@@ -449,10 +557,17 @@ impl Console {
 
     fn finish(&mut self, result: Result<(), String>, cx: &ComponentContext<Self>) {
         self.job = None;
-        let signing_diagnostic = self
-            .progress
-            .take()
-            .and_then(|progress| progress.diagnostic);
+        let completed = std::mem::take(&mut self.progress);
+        self.cancel_review = None;
+        // A cancellation may race normal workflow completion; its generation-bound reply cannot
+        // change a later batch. Let an already submitted GitHub request finish on its own.
+        self.cancel_job = None;
+        for (id, p) in &completed {
+            self.selected.remove(id);
+            if let Some(detail) = &p.diagnostic {
+                self.signing_failures.insert(id.clone(), detail.clone());
+            }
+        }
         self.progress_timer = None;
         let Some((mode, item)) = self.active.take() else {
             return;
@@ -474,7 +589,7 @@ impl Console {
         }
         if matches!(
             mode,
-            Mode::Sign | Mode::Reject | Mode::Retry | Mode::Dismiss
+            Mode::Sign | Mode::Reject | Mode::Retry | Mode::RetryFromArchive | Mode::Dismiss
         ) {
             self.history.invalidate();
         }
@@ -489,9 +604,6 @@ impl Console {
         } else if let Err(err) = result {
             self.batch.clear();
             self.incoming.clear();
-            if let (Some(r), Some(detail)) = (&item, &signing_diagnostic) {
-                self.last_signing_failure = Some((r.identity(), detail.clone()));
-            }
             if matches!(mode, Mode::Status | Mode::Queue | Mode::Setup) {
                 self.connected = false;
             }
@@ -501,7 +613,10 @@ impl Console {
                 format!(
                     "{} failed. {}",
                     mode.name(),
-                    signing_diagnostic.unwrap_or(err)
+                    item.as_ref()
+                        .and_then(|r| self.signing_failures.get(&r.identity()))
+                        .cloned()
+                        .unwrap_or(err)
                 ),
             );
         } else {
@@ -531,6 +646,9 @@ impl Console {
                             self.history.set_legacy_coordinator();
                         }
                     }
+                    self.incoming.retain(|r| self.history.waiting_visible(r));
+                    self.signing_failures
+                        .retain(|id, _| self.incoming.iter().any(|r| &r.identity() == id));
                     waiting_queues::sort_releases(&mut self.incoming);
                     self.releases = std::mem::take(&mut self.incoming);
                     self.history.observe_failures(&self.releases, self.demo);
@@ -549,7 +667,11 @@ impl Console {
                     self.refresh(cx);
                     return;
                 }
-                Mode::Sign | Mode::Reject | Mode::Retry | Mode::Dismiss => {
+                Mode::Sign => {
+                    self.refresh(cx);
+                    return;
+                }
+                Mode::Reject | Mode::Retry | Mode::RetryFromArchive | Mode::Dismiss => {
                     if let Some(r) = item {
                         self.trace_for(
                             Some(r.identity()),
@@ -566,6 +688,9 @@ impl Console {
                     if let Some(next) = self.batch.pop_front() {
                         self.start(mode, Some(next), cx);
                         return;
+                    }
+                    if mode == Mode::RetryFromArchive {
+                        self.page = Page::Waiting;
                     }
                     self.refresh(cx);
                     return;
@@ -635,8 +760,10 @@ impl Component for Console {
             notice: String::new(),
             listening: true,
             timer: None,
-            progress: None,
-            last_signing_failure: None,
+            progress: BTreeMap::new(),
+            signing_failures: BTreeMap::new(),
+            cancel_review: None,
+            cancel_job: None,
             progress_timer: None,
             releases,
             incoming: Vec::new(),
@@ -727,7 +854,18 @@ impl Component for Console {
                     self.issue(e);
                 }
             }
-            Msg::Archive(message) => archive_page::update(self, message, cx),
+            Msg::Archive(message) => {
+                let synced = matches!(message, archive_page::Message::Synced(..));
+                archive_page::update(self, message, cx);
+                if synced {
+                    // A separate archive refresh can finish before a stale Waiting query returns.
+                    // Keep a tracked request until its own terminal event records the final timing.
+                    self.releases.retain(|r| {
+                        self.progress.contains_key(&r.identity()) || self.history.waiting_visible(r)
+                    });
+                    self.retain_visible_selection();
+                }
+            }
             Msg::Projects(message) => projects::update(self, message, cx),
             Msg::Onboarding(action) => onboarding::update(self, action, cx),
             Msg::Page(page) => {
@@ -842,6 +980,12 @@ impl Component for Console {
                 {
                     return;
                 }
+                if mode == Mode::Sign
+                    && let Some(issue) = queue_certificate::approval_issue(self)
+                {
+                    self.issue(issue);
+                    return;
+                }
                 let items: Vec<_> = selected_for_review(
                     &self.releases,
                     &self.selected,
@@ -881,14 +1025,52 @@ impl Component for Console {
                 self.schedule(cx);
             }
             Msg::Confirm(queue) => {
-                if waiting_queues::is_active(self, &queue)
-                    && let Some((mode, items)) = self.review.take()
-                    && self.signing_enabled()
+                if !waiting_queues::is_active(self, &queue) || !self.signing_enabled() {
+                    return;
+                }
+                if matches!(self.review, Some((Mode::Sign, _)))
+                    && let Some(issue) = queue_certificate::approval_issue(self)
                 {
+                    self.issue(issue);
+                    return;
+                }
+                if let Some((mode, items)) = self.review.take() {
                     self.batch = items.into();
                     if let Some(r) = self.batch.pop_front() {
                         self.notice.clear();
                         self.start(mode, Some(r), cx);
+                    }
+                }
+            }
+            Msg::ReviewCancellation(target) => {
+                if self.cancel_job.is_none() && self.current_cancel_target(&target) {
+                    self.cancel_review = Some(target);
+                }
+            }
+            Msg::KeepSigning => self.cancel_review = None,
+            Msg::CancelAttempt(target) => self.cancel_attempt(target, cx),
+            Msg::CancelResult(generation, target, result) => {
+                if generation == self.worker_generation
+                    && self
+                        .cancel_job
+                        .as_ref()
+                        .is_some_and(|(key, _)| *key == target)
+                {
+                    self.cancel_job = None;
+                    match result {
+                        Ok(()) => {
+                            if self.current_cancel_target(&target)
+                                && let Some(p) = self.progress.get_mut(&target.id)
+                            {
+                                p.cancel_requested = true;
+                            }
+                            self.trace_for(Some(target.id), Utc::now(), format!(
+                                "Cancellation requested for the {} signing job. Waiting for GitHub to report the release outcome.", target.batch));
+                        }
+                        Err(e) => self.issue_for(
+                            Some(target.id),
+                            format!("Could not cancel the {} signing job. {e}", target.batch),
+                        ),
                     }
                 }
             }
@@ -903,7 +1085,7 @@ impl Component for Console {
                             .and_then(|(_, r)| r.as_ref())
                             .map(Release::identity),
                         Utc::now(),
-                        "Stopping the local operation and clearing the remaining batch.",
+                        "Stopping local work for this selection. GitHub may still be running a release.",
                     );
                 } else if self.demo && self.active.is_some() {
                     self.stopped = true;
@@ -933,16 +1115,30 @@ impl Component for Console {
                     message,
                     at,
                     github_at,
+                    repository,
+                    run_id,
+                    attempt,
                     ..
                 },
             ) => {
                 let at = at.unwrap_or_else(Utc::now);
-                if let Some((Mode::Sign, Some(r))) = &self.active
-                    && request.as_ref() == Some(&r.identity())
-                    && !r.has_progress
-                    && let Some(progress) = &mut self.progress
+                let request = match (repository, run_id, attempt) {
+                    (Some(repo), Some(run), Some(attempt)) => {
+                        let id = Identity(repo, run, attempt);
+                        if !self.progress.contains_key(&id)
+                            || request.as_ref().is_some_and(|expected| expected != &id)
+                        {
+                            return;
+                        }
+                        Some(id)
+                    }
+                    (None, None, None) => request,
+                    _ => return,
+                };
+                if let Some(id) = &request
+                    && let Some(p) = self.progress.get_mut(id)
                 {
-                    progress.last_trace = Some(message.clone());
+                    p.last_trace = Some(message.clone());
                 }
                 let message = match github_at {
                     Some(github) => format!(
@@ -955,35 +1151,47 @@ impl Component for Console {
                 };
                 self.trace_for(request, at, message)
             }
-            Msg::Event(_, Some(request), Event::Progress(update)) => {
-                if let Some((Mode::Sign, Some(r))) = &self.active
-                    && request == r.identity()
-                    && update.repository == r.repository
-                    && update.run_id == r.run_id
-                    && update.attempt == r.attempt
+            Msg::Event(_, request, Event::Progress(update)) => {
+                let id = Identity(update.repository.clone(), update.run_id, update.attempt);
+                if request.as_ref().is_some_and(|expected| expected != &id) {
+                    return;
+                }
+                if let Some(progress) = self.progress.get_mut(&id)
+                    && let Some(r) = self.releases.iter().find(|r| r.identity() == id).cloned()
                     && r.batches.rounds().any(|(batch, _)| batch == update.batch)
-                    && let Some(progress) = &mut self.progress
                 {
-                    let r = r.clone();
-                    if progress.apply(&r, &update) && update.phase != progress::Phase::Complete {
-                        let line = format!(
+                    let changed = progress.apply(&r, &update);
+                    let terminal = changed && update.phase == progress::Phase::Complete;
+                    if changed && !terminal {
+                        let mut line = format!(
                             "{} · Step {}",
                             progress.heading(&r),
                             progress.current(&self.config.worker_name)
                         );
-                        self.trace_for(Some(request), update.at, line);
+                        if let Some(detail) = &progress.diagnostic {
+                            line.push_str("  ");
+                            line.push_str(detail);
+                        }
+                        self.trace_for(Some(id.clone()), update.at, line);
+                    }
+                    if self.cancel_review.as_ref().is_some_and(|target| {
+                        target.id == id && !self.current_cancel_target(target)
+                    }) {
+                        self.cancel_review = None;
+                    }
+                    if terminal {
+                        self.selected.remove(&id);
+                        self.releases.retain(|release| release.identity() != id);
                     }
                     match self.history.observe_progress(&r, &update, self.demo) {
                         Ok(Some((id, at, text))) => self.trace_for(Some(id), at, text),
                         Ok(None) => {}
-                        Err(e) => self.issue_for(
-                            Some(r.identity()),
-                            format!("Could not save release timing. {e}"),
-                        ),
+                        Err(e) => {
+                            self.issue_for(Some(id), format!("Could not save release timing. {e}"))
+                        }
                     }
                 }
             }
-            Msg::Event(_, None, Event::Progress(_)) => {}
             Msg::Event(
                 _,
                 _,
@@ -999,28 +1207,7 @@ impl Component for Console {
                     self.queue_retention = Some((limits, can_edit));
                 }
             }
-            Msg::ProgressTick => {
-                if let Some((Mode::Sign, Some(r))) = &self.active
-                    && let Some(progress) = &self.progress
-                {
-                    if self.demo {
-                        if progress.outcome.is_some() {
-                            let id = r.identity();
-                            self.releases.retain(|entry| entry.identity() != id);
-                            self.finish(Ok(()), cx);
-                            return;
-                        }
-                        let update = progress.demo_next(r);
-                        let _ = cx.sender().send(Msg::Event(
-                            self.worker_generation,
-                            Some(r.identity()),
-                            Event::Progress(Box::new(update)),
-                        ));
-                    }
-                    self.progress_timer =
-                        Some(cx.set_timeout(Duration::from_secs(1), Msg::ProgressTick));
-                }
-            }
+            Msg::ProgressTick => self.tick_progress(cx),
             Msg::Event(
                 _,
                 _,
@@ -1104,6 +1291,9 @@ impl Component for Console {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["--read-signing-card"] {
+        std::process::exit(card_probe::child_main());
+    }
     let options = Options {
         demo: args.iter().any(|a| a == "--demo"),
         page: args

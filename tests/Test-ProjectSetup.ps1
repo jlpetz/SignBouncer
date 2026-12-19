@@ -409,7 +409,7 @@ try {
     $manual = $apply.Clone(); $manual.action = 'propose-template'
     Assert ((Invoke-ProjectSetup $manual | ConvertFrom-Json).pullRequest -ceq $covered.pullRequest) 'Explicit review duplicated an existing change.'
     $state.identical = $true
-    $state.bundledBlob = Run-TestGit @('-C',$root,'rev-parse','HEAD:template/signer/signbouncer-worker.json')
+    $state.bundledBlob = Run-TestGit @('-C',$root,'hash-object','template/signer/signbouncer-worker.json')
     $informational = Invoke-ProjectSetup $plan | ConvertFrom-Json
     Assert (!$informational.reviewRequired -and $informational.pullRequests.Count -eq 2 -and $informational.message -match 'same file contents') 'Matching bundled changes and extra team files on existing PRs unnecessarily blocked installation.'
     $state.hasOverlaps = $false; $state.denyReview = $true

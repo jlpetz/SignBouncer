@@ -83,17 +83,19 @@ Open **Projects** to see which repositories may request signatures from your coo
 
 **Worker updates.** While the active queue is listening and idle, SignBouncer automatically installs compatible worker files from this app release on the private coordinator and syncs this PC. Your existing settings carry forward. Open **Waiting → Worker updates** to see what changed or follow a review required by your team’s GitHub rules or custom code. [Worker update guide](docs/setup.md#update-the-app-and-worker-scripts)
 
-**Waiting** reads the release workflows in your coordinator’s project list. Open **Build** for the exact GitHub run or **Changes** to inspect its source changes. The worker processes selected releases in sequence. With an updated coordinator, a retained build whose signing authorization failed also appears here. Choose **Project setup** to repair its credentials, then **Retry failed job**. GitHub opens a fresh approval for that build.
+**Waiting** reads the release workflows in your coordinator’s project list. Open **Build** for the exact GitHub run or **Changes** to inspect its source changes. With the current worker, select several releases from the active queue to let GitHub prepare, package and verify them concurrently. While GitHub packages one installer, your worker can sign another release. One round at a time owns the YubiKey, from the named file confirmation until SignTool finishes.
 
 On **Waiting** and **Archive**, type or paste a release title, GitHub run ID, or commit SHA into the filter. Each tab remembers its own filter while the app is open. **Clear filter** restores the full list. Filtering Waiting deselects hidden requests before you approve or reject. Archive searches across every retained page.
 
 ![A failed demo request found by its run ID, with Project setup, Retry failed job and Dismiss from Waiting actions](docs/screenshots/failed-request.png)
 
-During signing, the release stays on **Waiting** with its round, filenames, numbered **Current** and **Next** milestones and elapsed time. **Your action needed** appears when the signing PC presents the file confirmation. Other selected releases show **Up next**. Use **Dismiss from Waiting** on a failed attempt to clear it for the signing team. Its original outcome remains in Archive. [Timing and retention](docs/setup.md#find-an-earlier-signing-attempt)
+Each active release stays on **Waiting** with its round, filenames, numbered **Current** and **Next** steps and elapsed time. **Your action needed** appears when the signing PC presents the file confirmation. If the key stops responding after confirmation, you can keep waiting or choose **Cancel signing attempt** for that release. Use **Dismiss from Waiting** to clear a completed, unsuccessful attempt from the queue. Its outcome remains in Archive. [PIN prompts and recovery](docs/setup.md#pin-prompts)
 
 ![An approved release shows its signing round, current and next numbered steps, files and elapsed time](docs/screenshots/signing-progress.png)
 
-**Archive** keeps completed signing attempts, including failures and cancellations. A failed attempt and its successful retry each have their own row and GitHub build link. The defaults keep every attempt from the last **90 days** and at least the newest **120 attempts**. An entry is removed only when it exceeds both thresholds. **Setup → Archive retention** applies the same policy to shared dismissals on the updated coordinator. The minimum age is 31 days to cover GitHub's 30-day rerun window. Archive history is stored on this PC and is available offline.
+**Archive** keeps completed signing attempts, including failures and cancellations. To recover a signing job, choose **Retry signing** on its latest attempt. SignBouncer asks GitHub to reuse the retained build. When the new attempt appears in **Waiting**, click **Approve** in SignBouncer. That click submits the GitHub environment approval using your login. The local file confirmation and any Windows PIN prompt follow when the files are ready. Each attempt keeps its own row, elapsed time when known, and GitHub link.
+
+Archive defaults keep every attempt from the last **90 days** and at least the newest **120 attempts**. An entry is removed only when it exceeds both thresholds. **Setup → Archive retention** applies the same policy to shared dismissals on the updated coordinator. The minimum age is 31 days to cover GitHub's 30-day rerun window. Archive history is stored on this PC and is available offline. [Timing and retention](docs/setup.md#find-an-earlier-signing-attempt)
 
 ![Archive showing a failed authorization and a successful retry as separate attempts](docs/screenshots/archive.png)
 
@@ -113,7 +115,7 @@ During signing, the release stays on **Waiting** with its round, filenames, numb
 
 The source workflow controls which code it builds. Protect the source release workflow and tags, restrict writers to the private coordinator, and assign signing review to the people who can authorize a release. A signed file names its certificate holder in Windows Properties.
 
-Before each batch, a local dialog shows the repository, branch or tag, run, attempt and every file in that batch. Choose **OK** or press **Enter** to start SignTool. Enter your PIN in the Windows prompt if it appears. Choose **Cancel** or press **Esc** to stop before using the key. For a bulk approval, cancellation also stops the remaining selections. The packaged installer gets its own dialog. [PIN behaviour and troubleshooting](docs/setup.md#pin-prompts)
+Before each batch, a local dialog shows the repository, branch or tag, run, attempt and every file in that batch. Choose **OK** or press **Enter** to start SignTool. Enter your PIN in the Windows prompt if it appears. Choose **Cancel** or press **Esc** to decline that batch. The packaged installer gets its own dialog. [PIN behaviour and troubleshooting](docs/setup.md#pin-prompts)
 
 ## Build or adapt SignBouncer
 
