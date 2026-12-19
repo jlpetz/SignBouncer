@@ -16,6 +16,7 @@ mod projects;
 mod queue_certificate;
 mod queues;
 mod release_filter;
+mod review_link;
 mod setup_bundle;
 mod views;
 mod waiting_queues;
@@ -169,6 +170,7 @@ impl Console {
     }
 
     fn reset_queue(&mut self, config: Config) {
+        self.waiting_queues.cancel_link();
         self.worker_generation += 1;
         if let Some(job) = self.job.take() {
             job.stop();
@@ -1098,20 +1100,7 @@ impl Component for Console {
                 }
             }
             Msg::Link(queue, id, changes) => {
-                if let Some(r) = waiting_queues::link(self, &queue, &id) {
-                    let url = if changes {
-                        r.changes_link()
-                    } else {
-                        Some(r.url.as_str())
-                    };
-                    if let Some(url) = url {
-                        if self.demo {
-                            self.issue(format!("Demo link: {url}"));
-                        } else if let Err(e) = backend::open_url(url) {
-                            self.issue(e);
-                        }
-                    }
-                }
+                waiting_queues::open_link(self, queue, id, changes, cx);
             }
             Msg::Event(
                 _,
@@ -1279,6 +1268,9 @@ impl Component for Console {
             // Archive sync receives records on its own read-only channel.
             Msg::Event(_, _, Event::Archived(_)) => {}
             Msg::Finished(_, result) => self.finish(result, cx),
+        }
+        if self.page != Page::Waiting {
+            self.waiting_queues.cancel_link();
         }
     }
     fn view(&self, _: &Options, cx: &mut ViewContext<Self>) -> View {

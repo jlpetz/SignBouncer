@@ -1,7 +1,8 @@
 use crate::backend::{self, Job, Mode};
 use crate::model::{Event, Identity, Release};
 use crate::queues::Profile;
-use crate::{Console, Msg};
+use crate::review_link::Target;
+use crate::{Console, Msg, Page};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,6 +14,13 @@ pub(super) enum Message {
     Tick,
     Loaded(String, u64, Result<Vec<Release>, String>),
     Project(String, Identity),
+    ChangesResolved(Arc<ChangesLookup>, String),
+}
+
+pub(super) struct ChangesLookup {
+    queue: String,
+    id: Identity,
+    target: Target,
 }
 
 struct Reader {
@@ -46,6 +54,7 @@ pub(super) struct State {
     groups: BTreeMap<String, Group>,
     generation: u64,
     timer: Option<ComponentTimer>,
+    opening_changes: Option<Arc<ChangesLookup>>,
 }
 
 pub(super) fn active(s: &Console) -> &str {
@@ -69,6 +78,22 @@ pub(super) fn queue_query<'a>(query: &'a str, name: &str) -> &'a str {
 }
 
 impl State {
+    pub(super) fn opening_changes(&self, queue: &str, id: &Identity) -> bool {
+        self.opening_changes
+            .as_ref()
+            .is_some_and(|r| r.queue == queue && r.id == *id)
+    }
+
+    pub(super) fn cancel_link(&mut self) {
+        self.opening_changes = None;
+    }
+
+    fn finish_link(&mut self, request: &Arc<ChangesLookup>) -> bool {
+        self.opening_changes
+            .take_if(|pending| Arc::ptr_eq(pending, request))
+            .is_some()
+    }
+
     // Keep a request paired with its coordinator even when two queues contain the same source attempt.
     pub(super) fn inactive_releases(&self, query: &str) -> Vec<(&str, &Release)> {
         let mut rows = Vec::new();
@@ -296,6 +321,18 @@ pub(super) fn update(s: &mut Console, message: Message, cx: &ComponentContext<Co
             dispatch(s, cx);
             schedule(s, cx);
         }
+        Message::ChangesResolved(request, url) => {
+            if s.waiting_queues.finish_link(&request)
+                && s.page == Page::Waiting
+                && link(s, &request.queue, &request.id)
+                    .and_then(Release::changes_target)
+                    .as_ref()
+                    == Some(&request.target)
+                && let Err(error) = backend::open_url(&url)
+            {
+                s.issue(error);
+            }
+        }
     }
 }
 
@@ -315,13 +352,52 @@ fn release_order(a: &Release, b: &Release) -> std::cmp::Ordering {
         .then_with(|| a.attempt.cmp(&b.attempt))
 }
 
-pub(super) fn link<'a>(s: &'a Console, name: &str, id: &Identity) -> Option<&'a Release> {
+fn link<'a>(s: &'a Console, name: &str, id: &Identity) -> Option<&'a Release> {
     let releases = if is_active(s, name) {
         &s.releases
     } else {
         &s.waiting_queues.snapshot(name)?.releases
     };
     releases.iter().find(|r| r.identity() == *id && r.valid())
+}
+
+pub(super) fn open_link(
+    s: &mut Console,
+    queue: String,
+    id: Identity,
+    changes: bool,
+    cx: &ComponentContext<Console>,
+) {
+    if s.page != Page::Waiting || (changes && s.waiting_queues.opening_changes(&queue, &id)) {
+        return;
+    }
+    let Some(r) = link(s, &queue, &id) else {
+        return;
+    };
+    let url = if changes {
+        r.changes_link()
+    } else {
+        Some(r.url.as_str())
+    };
+    if changes
+        && !s.demo
+        && (r.reference.is_some() || url.is_none())
+        && let Some(target) = r.changes_target()
+    {
+        let request = Arc::new(ChangesLookup { queue, id, target });
+        s.waiting_queues.opening_changes = Some(Arc::clone(&request));
+        cx.spawn_background(move |_| {
+            let url = request.target.resolve();
+            Msg::WaitingQueues(Message::ChangesResolved(request, url))
+        });
+    } else if let Some(url) = url {
+        if s.demo {
+            s.issue(format!("Demo link: {url}"));
+        } else if let Err(error) = backend::open_url(url) {
+            s.issue(error);
+        }
+        s.waiting_queues.cancel_link();
+    }
 }
 
 pub(super) fn demo_releases(queue: &str, now: DateTime<Utc>) -> Vec<Release> {
@@ -365,6 +441,32 @@ mod tests {
                 worker_name: "TEST".into(),
             },
         )
+    }
+
+    #[test]
+    fn only_the_current_changes_click_can_complete_after_a_queue_switch_or_second_click() {
+        let mut state = State::default();
+        let release = crate::model::sample(Utc::now()).0.remove(0);
+        let request = |queue: &str| {
+            Arc::new(ChangesLookup {
+                queue: queue.into(),
+                id: release.identity(),
+                target: release.changes_target().unwrap(),
+            })
+        };
+        let first = request("org/one");
+        state.opening_changes = Some(Arc::clone(&first));
+        assert!(state.opening_changes("org/one", &release.identity()));
+        assert!(!state.opening_changes("org/two", &release.identity()));
+        state.cancel_link();
+        assert!(!state.finish_link(&first));
+
+        // The same row can be opened again after returning to its queue.
+        let next = request("org/one");
+        state.opening_changes = Some(Arc::clone(&next));
+        assert!(!state.finish_link(&first));
+        assert!(state.finish_link(&next));
+        assert!(!state.finish_link(&next));
     }
 
     #[test]

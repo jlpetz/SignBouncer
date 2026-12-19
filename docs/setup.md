@@ -174,7 +174,9 @@ Start SignBouncer, open **Waiting**, then start your source repository's **Actio
 gh workflow run release.yml --repo $source --ref main
 ```
 
-Review each selected release. Follow **Trace** through hosted intake, hardware signing, hosted packaging and final verification. An eligible failed request reappears in **Waiting** while its producer artifacts remain available. SignBouncer's own workflow keeps the source state for 30 days. A retry needs a usable producer artifact and a valid certificate. The release repository owns the final verification and publication.
+In **Waiting**, choose **Changes** to compare the selected commit with the most recent earlier published release, excluding the build’s own tag. SignBouncer looks up the release history in the background through your GitHub CLI login when you click. If GitHub is unavailable or no earlier release qualifies, **Changes** opens the selected commit.
+
+Follow **Trace** through hosted intake, hardware signing, hosted packaging and final verification. An eligible failed request reappears in **Waiting** while its producer artifacts remain available. SignBouncer's own workflow keeps the source state for 30 days. A retry needs a usable producer artifact and a valid certificate. The release repository owns the final verification and publication.
 
 In the source repository's **Settings → Rules → Rulesets**, protect `v*.*.*` tags against updates and deletions. Review changes to the workflows on `main`. The pipeline checks the commit behind the tag again just before publication. For distributions that include scripts, the signed installer covers its entire packaged payload. Check a portable ZIP against the published checksum before extracting it, and keep its bundled scripts with the executable.
 

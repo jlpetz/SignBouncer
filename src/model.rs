@@ -101,6 +101,7 @@ pub struct Release {
     pub title: String,
     #[serde(default)]
     pub sha: Option<String>,
+    pub reference: Option<String>,
     pub waiting_since: Option<DateTime<Utc>>,
     pub submitted_at: Option<DateTime<Utc>>,
     pub url: String,
@@ -165,6 +166,15 @@ impl Release {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b":/.-_~%".contains(&c)))
         .then_some(url)
+    }
+
+    pub fn changes_target(&self) -> Option<crate::review_link::Target> {
+        crate::review_link::Target::new(
+            &self.repository,
+            self.sha.as_deref()?,
+            self.reference.as_deref(),
+            self.submitted_at,
+        )
     }
 }
 

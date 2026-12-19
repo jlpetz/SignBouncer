@@ -10,11 +10,11 @@
 - [x] **Setup handoffs.** After coordinator creation or cloning, Setup opens worker registration with the checkout selected. After adding a project, it opens the signing environment and prefills the queue certificate location when known.
 - [x] **Native file and folder pickers.** Setup, queue registration and certificate renewal use app-owned Windows dialogs for the checkout, PEM and public certificate.
 - [x] **Hosted build.** Independent PowerShell checks run alongside the Rust release build. The first signing request depends on both jobs passing.
+- [x] **Waiting → Changes.** Rust looks up the previous published release in the background when the operator opens **Changes**, using the signed-in GitHub CLI. If the lookup fails or no earlier release qualifies, the app opens the selected build’s exact commit. Queue refreshes skip the release-history request.
 
 ## Potential follow-ups
 
-- [ ] **Waiting → Changes (0.2.9 candidate).** Resolve the comparison in Rust when the operator opens **Changes**. Compare the selected commit with the most recent earlier release, excluding the run’s own tag. Fall back to the selected commit if release history is unavailable. This saves one GitHub CLI call per project with waiting rows on every refresh.
 - [ ] **Getting started and worker replacement.** Guide the operator from prerequisites and GitHub sign-in through a successful rehearsal. Include old-runner retirement on replacement and show which local history needs a backup.
 - [ ] **Connecting projects.** Prepare a reviewable workflow change. Guide App installation, artifact access and rehearsal from SignBouncer using supported GitHub APIs and CLI actions, with browser handoffs for account consent and credential issuance.
-- [ ] **Busy queues.** Measure queue polling, runner pickup and hosted packaging during multi-project signing. Check anonymous GitHub API usage under load before changing polling or credentials.
+- [ ] **Busy queues.** Measure authenticated queue polling, runner pickup and hosted packaging during multi-project signing. The hardware job rechecks the public source run, tag and commit after file confirmation and before returning signatures. Those reads share GitHub’s anonymous quota for the worker’s IP. Evaluate using the signed-in controller for fresh source checks while keeping its credentials out of the signing job.
 - [ ] **Rust workstation operations.** Move individual operations into Rust where that eliminates wrapper processes, reduces update work or improves cancellation. Keep existing coordinators compatible. Validate admission, revocation and hardware confirmation before changing the signing path.

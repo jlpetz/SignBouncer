@@ -155,7 +155,10 @@ function gh {
             $data = [Text.Encoding]::UTF8.GetBytes('{"schema":1,"templateVersion":"88.0.0","minimumAppVersion":"88.0.0","workerProtocol":1}')
             @{sha='3'*40;encoding='base64';content=[Convert]::ToBase64String($data)} | ConvertTo-Json -Compress
         }
-        'repos/other-owner/app/releases*' { '[{"draft":false,"tag_name":"v1.0.0","published_at":"2025-01-01T00:00:00Z"}]' }
+        'repos/*/releases*' {
+            $global:releaseHistoryRequested = $true
+            throw 'A queue refresh requested GitHub release history.'
+        }
         default { throw "Unexpected GitHub operation: $($args[-1])" }
     }
 }
@@ -167,6 +170,7 @@ if ($env:SIGNBOUNCER_TEST_LEGACY_SELECTION) {
 & $Adapter @options -Mode $Action -WorkerName Custom-Worker -WorkerCheckout $Checkout -ExpectedCoordinator $queue -Repository other-owner/app -RunId 777 -Attempt $SelectedAttempt `
     -WithRetention:$WithRetention -ExpectedDays 90 -ExpectedRecords 120 -ArchiveDays 33 -ArchiveRecords 5
 if (!$?) { exit 1 }
+if ($global:releaseHistoryRequested) { throw 'A queue refresh attempted to resolve Changes.' }
 '@ | Set-Content -LiteralPath (Join-Path $temp.FullName 'mock.ps1')
     @'
 function Get-QueueDismissals { @{Days=90;Limit=120;Records=@{}} }
@@ -174,7 +178,7 @@ function Set-QueueRetention($Days,$Records,$ExpectedDays,$ExpectedRecords) {
     if ($Days -ne 33 -or $Records -ne 5 -or $ExpectedDays -ne 90 -or $ExpectedRecords -ne 120) { throw 'Wrong queue retention payload.' }
 }
 function Get-SigningWaiting($Projects, [switch]$IncludeSetupFailures, $DismissalState) {
-    [pscustomobject]@{ Project=$Projects[0]; Repository='other-owner/app'; RunId=777; Attempt=2; Number=12; Ref='main'; Sha='a'*40
+    [pscustomobject]@{ Project=$Projects[0]; Repository='other-owner/app'; RunId=777; Attempt=2; Number=12; Ref='v1.2.0-rc.1'; Sha='a'*40
         CreatedAt=[DateTimeOffset]'2026-01-01T19:00:00Z'; WaitingSince=[DateTimeOffset]'2026-01-01T19:10:00Z'
         Url='https://github.com/other-owner/app/actions/runs/777'; Batch='app'; Kind='SetupFailure'
         FailedStep=if ($IncludeSetupFailures) { 'Authorize the private signing request' } }
@@ -232,7 +236,7 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
     $savedSettings = Invoke-AdapterFixture Retention
     Assert-Result ($savedSettings.type -ceq 'retention' -and $savedSettings.days -eq 33 -and $savedSettings.records -eq 5) 'Missing shared policy save acknowledgement.'
     Assert-Result ($item.batch -ceq 'app' -and $item.batches.app.Count -eq 2 -and $item.batches.setup.Count -eq 1 -and
-        !$item.hasProgress -and !$item.isTag) 'Legacy checkout lost the planned rounds or advertised unsupported live progress.'
+        !$item.hasProgress -and $item.isTag) 'Legacy checkout lost the planned rounds or advertised unsupported live progress.'
     Assert-Result ($item.failedStep -ceq 'Authorize the private signing request') 'Setup failure did not reach the GUI.'
     $retry = Invoke-AdapterFixture Retry
     Assert-Result ($item.canDismiss -eq $true -and $item.kind -ceq 'SetupFailure') 'Missing shared dismissal action.'
@@ -253,7 +257,8 @@ if ($SelectedAttempt -ne 2) { throw 'Attempt changed. Refresh Waiting.' }
     $oldRetry = @(Invoke-AdapterFixture Retry 1 1)
     Assert-Result ($oldRetry[-1].message -match 'Stale setup failure') 'Stale setup failure was retried.'
     Assert-Result ($item.type -ceq 'item' -and $item.runId -eq 777 -and $item.sha -ceq ('a' * 40) -and $item.attempt -eq 2 -and $item.files.Count -eq 3 -and
-        $item.waitingSince -cne $item.submittedAt -and $item.changesUrl -match '/compare/v1.0.0\.\.\.') 'Invalid Waiting row.'
+        $item.waitingSince -cne $item.submittedAt -and [DateTimeOffset]$item.submittedAt -eq [DateTimeOffset]'2026-01-01T19:00:00Z' -and
+        $item.reference -ceq 'v1.2.0-rc.1' -and $item.changesUrl -ceq "https://github.com/other-owner/app/commit/$('a' * 40)") 'Invalid Waiting row.'
     foreach ($action in 'Sign','Reject') {
         $trace = @(Invoke-AdapterFixture $action | Where-Object githubAt)
         Assert-Result ($trace.Count -eq 1 -and $trace[0].type -ceq 'trace' -and $trace[0].message -match 'other-owner/app 777 2') "Missing $action selection event."

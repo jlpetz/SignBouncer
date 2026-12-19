@@ -137,18 +137,6 @@ function Test-CurrentWorkerCompatibility([string]$Checkout) {
         return $check
     } catch { return @{ Compatible=$false; Reason=$_.Exception.Message; RequiredAppVersion=$null } }
 }
-function Get-ReviewLink($Item) {
-    $source = $Item.Repository
-    if (!$history.ContainsKey($source)) {
-        try { $history[$source] = @(Read-GitHub "repos/$source/releases?per_page=100") }
-        catch { $history[$source] = @() }
-    }
-    $previous = $history[$source] | Where-Object {
-        !$_.draft -and $_.published_at -and [DateTimeOffset]$_.published_at -lt $Item.CreatedAt -and $_.tag_name -cne $Item.Ref
-    } | Sort-Object { [DateTimeOffset]$_.published_at } -Descending | Select-Object -First 1
-    if ($previous) { return "https://github.com/$source/compare/$([Uri]::EscapeDataString($previous.tag_name))...$($Item.Sha)" }
-    return "https://github.com/$source/commit/$($Item.Sha)"
-}
 
 function Stop-SelectedRemoteSigning($Projects) {
     $project = @($Projects | Where-Object repository -CEQ $Repository)
@@ -291,18 +279,17 @@ try {
             Send-Trace "GitHub accepted the retry for $Repository run $RunId. Refresh Waiting to approve the new attempt."
             return
         }
-        $history = @{}
         $hasProgress = $workerParameters.ContainsKey('ProgressSink')
         foreach ($item in (Get-SigningWaiting -Projects $projects @options)) {
             $files = @($item.Project.batches[$item.Batch])
             if ($item.Batch -ceq 'app' -and 'setup' -cin $item.Project.batches.Keys) { $files += $item.Project.batches.setup }
             $since = if ($item.WaitingSince) { $item.WaitingSince.ToUniversalTime().ToString('o') }
             Send-Record @{ type = 'item'; repository = $item.Repository; runId = $item.RunId; attempt = $item.Attempt
-                sha = $item.Sha
+                sha = $item.Sha; reference = $item.Ref
                 kind = $(if ($item.Interrupted) { 'Interrupted' } else { $item.Kind }); canDismiss = ($canDismiss -and $item.Kind -cin 'SetupFailure','Retry')
                 title = Get-SigningRowLabel $item; waitingSince = $since; submittedAt = $item.CreatedAt.ToUniversalTime().ToString('o')
                 batches = $item.Project.batches; batch = $item.Batch; isTag = $item.Ref -cne 'main'; hasProgress = $hasProgress
-                url = $item.Url; changesUrl = Get-ReviewLink $item; files = @($files); failedStep = $item.FailedStep }
+                url = $item.Url; changesUrl = "https://github.com/$($item.Repository)/commit/$($item.Sha)"; files = @($files); failedStep = $item.FailedStep }
         }
         return
     }

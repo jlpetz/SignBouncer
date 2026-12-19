@@ -216,14 +216,25 @@ fn queue_card(s: &Console, queue: &str, r: &Release, cx: &ViewContext<Console>) 
         .on_is_checked_changed(cx.callback(move |v: Option<bool>| {
             Msg::Choose(choose_queue.clone(), choose.clone(), v.unwrap_or(false))
         }));
+    let opening_changes = s.waiting_queues.opening_changes(queue, &id);
     let links = horizontal().children((
         button("Build", Msg::Link(queue.to_owned(), id.clone(), false), cx)
             .style(ButtonStyle::TextLink)
             .automation_name(format!("Open build for {}", r.title)),
-        button("Changes", Msg::Link(queue.to_owned(), id.clone(), true), cx)
-            .is_enabled(r.changes_link().is_some())
-            .style(ButtonStyle::TextLink)
-            .automation_name(format!("Open changes for {}", r.title)),
+        button(
+            if opening_changes {
+                "Opening…"
+            } else {
+                "Changes"
+            },
+            Msg::Link(queue.to_owned(), id.clone(), true),
+            cx,
+        )
+        .is_enabled(
+            !opening_changes && (r.changes_link().is_some() || r.changes_target().is_some()),
+        )
+        .style(ButtonStyle::TextLink)
+        .automation_name(format!("Open changes for {}", r.title)),
     ));
     let now = Utc::now();
     let idle = s.active.is_none() && s.review.is_none() && !s.onboarding.busy();
