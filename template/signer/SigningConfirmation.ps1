@@ -82,7 +82,9 @@ function Assert-LocalSigningCard([string]$Fingerprint, [string]$Batch, [long]$De
     }
     $process = [Diagnostics.Process]::Start($info)
     try {
-        $code = if (!$process.WaitForExit($ms)) { 5 } else {
+        $code = if (!$process.WaitForExit($ms)) { 5 } elseif ($process.ExitCode -lt 0) {
+            [BitConverter]::ToUInt32([BitConverter]::GetBytes($process.ExitCode), 0)
+        } else {
             switch ($process.ExitCode) { 0 { 0 }; 10 { 2 }; 11 { 3 }; default { 4 } }
         }
     } finally {

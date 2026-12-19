@@ -103,6 +103,8 @@ Archive defaults keep every attempt from the last **90 days** and at least the n
 
 ![SignBouncer Trace with timestamped approval, worker and packaging events](docs/screenshots/trace.png)
 
+Trace and the daily log use the PC’s local time and UTC offset, with three digits for milliseconds, for example `2026-12-19T15:51:05.763+11:00`. In the daily log the first timestamp is when SignBouncer recorded the line. The `event=` timestamp is when the event occurred. A whole-second GitHub time displays `.000`.
+
 ## How a release is signed
 
 | Stage | Where | What happens |

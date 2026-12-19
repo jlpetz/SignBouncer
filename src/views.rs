@@ -808,7 +808,7 @@ fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
         {
             continue;
         }
-        let stamp = txt(model::stamp(line.at), 14.)
+        let stamp = txt(journal::local_stamp(line.at), 13.)
             .font_family("Consolas")
             .is_text_selection_enabled(true);
         let mut details: Vec<View> =
@@ -832,7 +832,7 @@ fn trace_events(s: &Console, cx: &mut ViewContext<Console>) -> View {
             .padding(Thickness::xy(0., 9.))
             .content(
                 Grid::new()
-                    .columns([GridLength::Pixel(82.), GridLength::STAR])
+                    .columns([GridLength::Auto, GridLength::STAR])
                     .column_spacing(10.)
                     .children((
                         stamp,

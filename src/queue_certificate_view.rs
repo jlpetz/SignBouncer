@@ -9,9 +9,10 @@ enum Readiness<'a> {
     Checking,
     NoKey,
     Empty,
-    Unknown,
+    Mismatch,
     Partial,
-    Unreadable,
+    UnreadableCertificate,
+    ReaderError,
     Unconfigured,
     Offline,
     Setup,
@@ -38,11 +39,13 @@ fn classify<'a>(
         return Readiness::Checking;
     };
     let Ok(cards) = observation else {
-        return Readiness::Unreadable;
+        return Readiness::ReaderError;
     };
     if cards.certs.is_empty() {
-        return if cards.issue.is_some() {
-            Readiness::Unreadable
+        return if cards.issue.is_some() && cards.cards_present {
+            Readiness::UnreadableCertificate
+        } else if cards.issue.is_some() {
+            Readiness::ReaderError
         } else if cards.cards_present {
             Readiness::Empty
         } else {
@@ -60,7 +63,7 @@ fn classify<'a>(
         return if cards.issue.is_some() {
             Readiness::Partial
         } else {
-            Readiness::Unknown
+            Readiness::Mismatch
         };
     };
     if now < cert.not_before {
@@ -93,8 +96,11 @@ impl Readiness<'_> {
         match self {
             Self::Checking => "Checking key…",
             Self::NoKey => "No key detected",
-            Self::Empty => "No cert on key",
-            Self::Unknown | Self::Partial | Self::Unreadable => "Cert unknown",
+            Self::Empty => "No signing certificate found",
+            Self::Mismatch => "Queue certificate mismatch",
+            Self::Partial => "Certificate check incomplete",
+            Self::UnreadableCertificate => "Key detected · certificate unreadable",
+            Self::ReaderError => "Smart-card reader unavailable",
             Self::Unconfigured => "Queue certificate unavailable",
             Self::Offline => "Certificate matched · queue offline",
             Self::Sync => "Certificate matched · update worker",
@@ -173,11 +179,17 @@ pub(super) fn approval_issue(s: &Console) -> Option<&'static str> {
             "Insert the signing key, or reconnect with smart-card redirection enabled."
         }
         Readiness::Empty => "The card has no supported code-signing certificate.",
-        Readiness::Unknown | Readiness::Partial => {
-            "The detected card does not have a verified match for this queue. Open Signing Key/Cert to compare fingerprints."
+        Readiness::Mismatch => {
+            "The certificate fingerprints read from the key differ from this queue’s fingerprint. Open Signing Key/Cert to compare them."
         }
-        Readiness::Unreadable => {
-            "Windows could not read the signing key. Open Signing Key/Cert for the reader diagnostic."
+        Readiness::Partial => {
+            "The reader check was incomplete. Open Signing Key/Cert for the available certificates and Windows diagnostic."
+        }
+        Readiness::UnreadableCertificate => {
+            "Windows detected a smart card but could not read its signing certificate. Open Signing Key/Cert for the reader diagnostic."
+        }
+        Readiness::ReaderError => {
+            "Windows could not check for a signing key. Open Signing Key/Cert for the reader diagnostic."
         }
         Readiness::Expired | Readiness::NotYetValid => {
             "The detected signing certificate is outside its validity dates."
@@ -252,10 +264,11 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
         rows.push(side_text("Check the signing request in Waiting").into());
     } else if matches!(status, Readiness::Paused(text) if text != "Reader checks paused") {
         rows.push(side_text("Reader checks paused").into());
-    } else if status == Readiness::Unreadable {
-        rows.push(side_text("Couldn’t read the key").into());
-    } else if status == Readiness::Partial {
-        rows.push(side_text("Some readers unavailable").into());
+    } else if matches!(
+        status,
+        Readiness::UnreadableCertificate | Readiness::ReaderError | Readiness::Partial
+    ) {
+        rows.push(side_link("View reader diagnostic", Message::Details, cx).into());
     }
     let (detected, expected) = sidebar_certificates(state, status.checks_paused());
     if let Some(c) = detected {
@@ -263,7 +276,7 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
             rows.push(side_text("Detected on key").into());
         }
         rows.push(side_text(&c.holder).into());
-        if matches!(status, Readiness::Unknown | Readiness::Partial) {
+        if matches!(status, Readiness::Mismatch | Readiness::Partial) {
             rows.push(
                 side_link(&short(&c.sha256), Message::Ask(c.sha256.clone()), cx)
                     .is_enabled(editable(s))
@@ -393,7 +406,9 @@ fn detected_certificates(st: &State, status: &Readiness, rows: &mut Vec<View>) {
     let cards = match st.current_snapshot() {
         Some(Ok(cards)) => cards,
         Some(Err(e)) => {
-            rows.push(label("The certificate on the key could not be verified."));
+            rows.push(label(
+                "Windows could not check for a signing key in this session.",
+            ));
             rows.push(label(e));
             return;
         }
@@ -403,6 +418,15 @@ fn detected_certificates(st: &State, status: &Readiness, rows: &mut Vec<View>) {
         }
     };
     if let Some(issue) = &cards.issue {
+        if *status == Readiness::UnreadableCertificate {
+            rows.push(label(
+                "Windows detected a smart card. Its signing certificate could not be read.",
+            ));
+        } else if *status == Readiness::ReaderError {
+            rows.push(label(
+                "Windows could not confirm whether a smart card is present.",
+            ));
+        }
         rows.push(label(issue));
     } else if cards.certs.is_empty() {
         rows.push(label(if cards.cards_present {
@@ -606,7 +630,7 @@ mod tests {
                 false,
                 Utc::now()
             ),
-            Readiness::Unknown
+            Readiness::Mismatch
         );
         state.policy = Some(renewal::demo_policy(&Binding::from_profile(
             &queues.profiles()[0],
@@ -653,8 +677,8 @@ mod tests {
         for (present, complete, expected) in [
             (false, true, Readiness::NoKey),
             (true, true, Readiness::Empty),
-            (true, false, Readiness::Unreadable),
-            (false, false, Readiness::Unreadable),
+            (true, false, Readiness::UnreadableCertificate),
+            (false, false, Readiness::ReaderError),
         ] {
             let snap = Ok(Snapshot {
                 cards_present: present,
@@ -671,8 +695,42 @@ mod tests {
                 false,
                 now
             ),
-            Readiness::Unreadable
+            Readiness::ReaderError
         );
+    }
+
+    #[test]
+    fn a_present_card_with_provider_error_keeps_its_windows_diagnostic_and_queue_expectation() {
+        let mut state = State::new(true);
+        let detail = "Forwarded smart card · provider returned 0x80090009";
+        state.snapshot = Some(Ok(Snapshot {
+            cards_present: true,
+            certs: vec![],
+            issue: Some(detail.into()),
+        }));
+        let state_now = classify(
+            state.current_snapshot(),
+            state.policy.as_ref(),
+            true,
+            false,
+            Utc::now(),
+        );
+        assert_eq!(state_now.text(), "Key detected · certificate unreadable");
+        let (detected, expected) = sidebar_certificates(&state, false);
+        assert!(detected.is_none());
+        assert!(expected.is_some());
+        assert_eq!(
+            state
+                .current_snapshot()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .issue
+                .as_deref(),
+            Some(detail)
+        );
+        assert_ne!(Readiness::Mismatch.text(), state_now.text());
+        assert_ne!(Readiness::ReaderError.text(), state_now.text());
     }
 
     #[test]
@@ -782,7 +840,7 @@ mod tests {
         p.certificate_sha256 = "AB".repeat(32);
         assert_eq!(
             classify(snapshot, Some(&p), true, false, now),
-            Readiness::Unknown
+            Readiness::Mismatch
         );
     }
 }

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Local, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
@@ -230,10 +230,6 @@ pub fn age(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
         60..1440 => format!("{}h {}m", mins / 60, mins % 60),
         _ => format!("{}d {}h", mins / 1440, (mins % 1440) / 60),
     }
-}
-
-pub fn stamp(at: DateTime<Utc>) -> String {
-    at.with_timezone(&Local).format("%H:%M:%S").to_string()
 }
 
 pub fn sample(now: DateTime<Utc>) -> (Vec<Release>, Vec<Line>) {

@@ -2,9 +2,10 @@
 . "$PSScriptRoot/SigningProgress.ps1"
 
 function Write-SigningEvent([string]$Message, $GitHubAt) {
-    $stamp = 'yyyy-MM-dd HH:mm:ss zzz'
-    $line = "[$([DateTimeOffset]::Now.ToString($stamp))] $Message"
-    if ($GitHubAt) { $line += " (GitHub $(([DateTimeOffset]$GitHubAt).ToLocalTime().ToString($stamp)))" }
+    $stamp = "yyyy-MM-dd'T'HH:mm:ss.fffzzz"
+    $culture = [CultureInfo]::InvariantCulture
+    $line = "[$([DateTimeOffset]::Now.ToString($stamp, $culture))] $Message"
+    if ($GitHubAt) { $line += " (GitHub $(([DateTimeOffset]$GitHubAt).ToLocalTime().ToString($stamp, $culture)))" }
     if ($EventSink) { & $EventSink $Message $GitHubAt } else { Write-Host $line }
     if ($consoleTrace.Path) {
         try { [IO.File]::AppendAllText($consoleTrace.Path, $line + [Environment]::NewLine) }

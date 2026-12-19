@@ -27,6 +27,9 @@ use windows_sys::Win32::System::Threading::{
 
 const MAX_CERT_BYTES: usize = 64 * 1024;
 const MAX_FILE_BYTES: usize = 128 * 1024;
+// Microsoft's smart-card certificate enumeration opens the named reader's default container silently,
+// then reads PP_USER_CERTSTORE. See "Certificate Requirements and Enumeration" in the Windows docs.
+const CARD_STORE_FLAGS: u32 = CRYPT_SILENT;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct CardCert {
@@ -327,18 +330,20 @@ fn reader_certificates(reader: &[u16], certs: &mut Vec<CardCert>) -> Result<(), 
         .chain([b'\\' as u16, 0])
         .collect();
     let mut handle = 0;
-    let flags = CRYPT_VERIFYCONTEXT | CRYPT_SILENT | CRYPT_DEFAULT_CONTAINER_OPTIONAL;
     if unsafe {
         CryptAcquireContextW(
             &mut handle,
             container.as_ptr(),
             MS_SCARD_PROV_W,
             PROV_RSA_FULL,
-            flags,
+            CARD_STORE_FLAGS,
         )
     } == 0
     {
         let code = unsafe { GetLastError() };
+        if code == windows_sys::Win32::Foundation::NTE_BAD_FLAGS as u32 {
+            return Err("Windows rejected the flags for opening this card’s provider (NTE_BAD_FLAGS, 0x80090009).".into());
+        }
         return Err(format!(
             "Windows could not silently open this card’s provider (0x{code:08X})."
         ));
@@ -621,6 +626,14 @@ fn single_der_sequence(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_and_worker_open_the_named_default_container_with_the_documented_store_flags() {
+        assert_eq!(CARD_STORE_FLAGS, 0x40);
+        let worker = include_str!("../template/signer/Test-SigningCard.ps1");
+        assert!(worker.contains("const uint CardStoreFlags = 0x40;"));
+        assert!(worker.contains("RsaFull, CardStoreFlags))"));
+    }
 
     #[test]
     fn reader_helper_timeout_reaps_a_blocked_child_and_allows_a_fresh_check() {
