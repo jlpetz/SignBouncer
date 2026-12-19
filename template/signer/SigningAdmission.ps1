@@ -17,13 +17,29 @@ function New-RoundAdmission([string]$Session, $Item, [long]$Artifact, [string]$C
     if ($Artifact -le 0 -or $Channel -cnotmatch '\ASignBouncer-Progress-([a-f0-9]{32})\z') { throw 'Missing approved artifact or progress channel.' }
     $channelBytes = [Convert]::FromHexString($Matches[1])
     $name = Get-RoundAdmissionName $Session $Item.Repository $Item.RunId $Item.Attempt $Item.Sha $Item.Batch
-    $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew($name, 32)
+    # Preserve the v0.2.8 header. The worker can write only a challenge in the separate request map.
+    # The reply holds the controller's reviewed ref/run number hash (32), verdict (64) and answered nonce (72).
+    $request=$requests=$view=$null
+    $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew($name, 80)
     try {
-        $view = $map.CreateViewAccessor(0,32)
+        $view = $map.CreateViewAccessor(0,80)
         $view.Write(8,$Artifact)
         $view.WriteArray(16,$channelBytes,0,$channelBytes.Length)
-        return @{Map=$map;View=$view;PrivateRun=0L; StopRoute=$null; Item=$Item.PSObject.Copy(); Channel=$Channel}
-    } catch { if ($view) { $view.Dispose() }; $map.Dispose(); throw }
+        $identity = Get-SourceRefDigest $Item.Ref $Item.Number
+        $view.WriteArray(32,$identity,0,32)
+        $requests = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew("$name-SourceRequest",8)
+        $request = $requests.CreateViewAccessor(0,8)
+        return @{Map=$map;View=$view;PrivateRun=0L; StopRoute=$null; Item=$Item.PSObject.Copy(); Channel=$Channel
+            Requests=$requests; Request=$request; Nonce=0L; Query=$null}
+    } catch {
+        if ($request) { $request.Dispose() }; if ($requests) { $requests.Dispose() }
+        if ($view) { $view.Dispose() }; $map.Dispose(); throw
+    }
+}
+
+function Get-SourceRefDigest([string]$Ref,[string]$Number) {
+    if (!$Ref -or $Number -cnotmatch '\A[1-9][0-9]{0,18}\z') { throw 'The public release ref or build number is missing.' }
+    return ,([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$Number/$Ref")))
 }
 
 # A second GUI operation can stop just the native operation after GitHub accepts cancellation of this private run.
@@ -47,6 +63,7 @@ function Confirm-RoundDispatch($Admission, [long]$PrivateRun, [string]$Coordinat
         finally { $view.Dispose() }
         $Admission.View.Write(0,$PrivateRun)
         $Admission.PrivateRun = $PrivateRun
+        $Admission.BoundAt = [DateTimeOffset]::UtcNow
         $Admission.StopRoute = $route
     } catch { $route.Dispose(); throw }
 }
@@ -69,14 +86,69 @@ function Request-LocalRoundStop([string]$Name,[string]$Batch) {
 function Close-RoundAdmission($Admission) {
     if ($Admission) {
         try { $Admission.View.Write(0,-1L) } finally {
+            $Admission.Request.Dispose()
+            $Admission.Requests.Dispose()
             if ($Admission.StopRoute) { $Admission.StopRoute.Dispose() }
             $Admission.View.Dispose()
             $Admission.Map.Dispose()
+            if ($Admission.Query) { Stop-ControllerSourceQuery $Admission.Query }
         }
     }
 }
 
-function Assert-HardwareRoundAdmission([switch]$Wait) {
+function Request-ControllerSourceCheck {
+    if (!$env:SIGNBOUNCER_SOURCE_CHECK) { return 'legacy' }
+    if ($env:SIGNBOUNCER_SOURCE_CHECK -cne '1') { throw 'Unknown signing controller source-check protocol.' }
+    Assert-HardwareRoundAdmission
+    Assert-RequestTime $env:REQUEST_DEADLINE
+    $name = Get-RoundAdmissionName $env:SIGNBOUNCER_REVIEW_SESSION $sourceRepository $env:SOURCE_RUN $env:SOURCE_ATTEMPT $env:SOURCE_SHA $env:BATCH
+    $expected = Get-SourceRefDigest $env:SOURCE_REF $env:SOURCE_RUN_NUMBER
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $admission=$reply=$requests=$request=$progress=$stop=$nonce=$null
+    try {
+        $admission = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($name,[IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+        $reply = $admission.CreateViewAccessor(0,80,[IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+        $identity = [byte[]]::new(32)
+        $null = $reply.ReadArray(32,$identity,0,32)
+        if (![Security.Cryptography.CryptographicOperations]::FixedTimeEquals($expected,$identity)) {
+            throw 'The controller reviewed a different public ref or build number.'
+        }
+        $requests = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("$name-SourceRequest",[IO.MemoryMappedFiles.MemoryMappedFileRights]::ReadWrite)
+        $request = $requests.CreateViewAccessor(0,8)
+        $progress = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($env:SIGNBOUNCER_PROGRESS_CHANNEL,[IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+        $stop = $progress.CreateViewAccessor(0,96,[IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+        $stopOffset = if ($env:BATCH -ceq 'app') { 88 } else { 92 }
+        do { $nonce = [BitConverter]::ToInt64([Security.Cryptography.RandomNumberGenerator]::GetBytes(8)) }
+        while (!$nonce -or $nonce -eq $reply.ReadInt64(72) -or $nonce -eq $request.ReadInt64(0))
+        $request.Write(0,$nonce)
+        while ($true) {
+            Assert-RequestTime $env:REQUEST_DEADLINE
+            if ($reply.ReadInt64(0) -ne [long]$env:GITHUB_RUN_ID -or $stop.ReadInt32($stopOffset)) {
+                throw 'The controller withdrew this signing round during the source check.'
+            }
+            if ($request.ReadInt64(0) -ne $nonce) { throw 'The local source check was superseded.' }
+            if ($reply.ReadInt64(72) -eq $nonce) {
+                $verdict = $reply.ReadInt32(64)
+                Assert-HardwareRoundAdmission -CheckStop
+                Assert-RequestTime $env:REQUEST_DEADLINE
+                if ($verdict -eq 1) { return 'verified' }
+                if ($verdict -eq 2) { return 'anonymous' }
+                throw 'The controller could not verify the approved public source. See the release Trace.'
+            }
+            if ($clock.Elapsed.TotalSeconds -ge 90) { throw 'The signing controller timed out checking the public source.' }
+            [Threading.Thread]::Sleep(100)
+        }
+    } finally {
+        if ($stop) { $stop.Dispose() }; if ($progress) { $progress.Dispose() }
+        if ($request) {
+            if ($nonce -and $request.ReadInt64(0) -eq $nonce) { $request.Write(0,0L) }
+            $request.Dispose()
+        }
+        if ($requests) { $requests.Dispose() }; if ($reply) { $reply.Dispose() }; if ($admission) { $admission.Dispose() }
+    }
+}
+
+function Assert-HardwareRoundAdmission([switch]$Wait,[switch]$CheckStop) {
     $name = Get-RoundAdmissionName $env:SIGNBOUNCER_REVIEW_SESSION $sourceRepository $env:SOURCE_RUN $env:SOURCE_ATTEMPT $env:SOURCE_SHA $env:BATCH
     if ($env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,18}\z' -or
         $env:INPUT_ARTIFACT -cnotmatch '\A[1-9][0-9]{0,18}\z') { throw 'The hardware job is missing its private run or input artifact identity.' }
@@ -98,6 +170,15 @@ function Assert-HardwareRoundAdmission([switch]$Wait) {
         }
         if ($privateRun) {
             $env:SIGNBOUNCER_PROGRESS_CHANNEL = 'SignBouncer-Progress-' + [Convert]::ToHexStringLower($channel)
+            if ($CheckStop -and $env:SIGNBOUNCER_SOURCE_CHECK -ceq '1') {
+                $progress = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($env:SIGNBOUNCER_PROGRESS_CHANNEL,[IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+                try {
+                    $stop = $progress.CreateViewAccessor(0,96,[IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+                    try {
+                        if ($stop.ReadInt32($(if ($env:BATCH -ceq 'app') { 88 } else { 92 }))) { throw 'The operator stopped this signing round.' }
+                    } finally { $stop.Dispose() }
+                } finally { $progress.Dispose() }
+            }
             return
         }
         if (!$Wait -or $clock.Elapsed.TotalMinutes -ge 4) { throw 'The public bridge has not confirmed this private dispatch on this PC.' }

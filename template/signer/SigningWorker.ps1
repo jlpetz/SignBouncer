@@ -241,9 +241,8 @@ Assert-CurrentCertificate $status
 if (-not $signTool -or -not $driver) { throw 'The worker is missing machine prerequisites. See the Install command above.' }
 if ($Mode -eq 'Check') { return }
 
-# The public repository API returns 404 for a private repo without credentials. Refuse a public repo or indeterminate response.
-$visibility = Invoke-WebRequest "https://api.github.com/repos/$($hostSettings.Coordinator)" -SkipHttpErrorCheck -TimeoutSec 20
-if ($visibility.StatusCode -ne 404) { throw "Expected a private signing repository (anonymous API status $($visibility.StatusCode)). Check its visibility." }
+. (Join-Path $PSScriptRoot 'LiveSourceRun.ps1')
+Assert-PrivateWorkerCoordinator $hostSettings.Coordinator
 $null = [IO.Directory]::CreateDirectory($workerRoot)
 try {
     $lock = [IO.File]::Open((Join-Path $workerRoot 'worker.lock'), 'OpenOrCreate', 'ReadWrite', 'None')

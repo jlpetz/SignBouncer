@@ -11,10 +11,11 @@
 - [x] **Native file and folder pickers.** Setup, queue registration and certificate renewal use app-owned Windows dialogs for the checkout, PEM and public certificate.
 - [x] **Hosted build.** Independent PowerShell checks run alongside the Rust release build. The first signing request depends on both jobs passing.
 - [x] **Waiting → Changes.** Rust looks up the previous published release in the background when the operator opens **Changes**, using the signed-in GitHub CLI. If the lookup fails or no earlier release qualifies, the app opens the selected build’s exact commit. Queue refreshes skip the release-history request.
+- [x] **Signing-time GitHub checks.** The desktop controller uses its GitHub CLI login to recheck an approved public release after file confirmation and before signatures are returned. If the login becomes unavailable, Trace records the fallback and the worker repeats the checks anonymously.
 
 ## Potential follow-ups
 
 - [ ] **Getting started and worker replacement.** Guide the operator from prerequisites and GitHub sign-in through a successful rehearsal. Include old-runner retirement on replacement and show which local history needs a backup.
 - [ ] **Connecting projects.** Prepare a reviewable workflow change. Guide App installation, artifact access and rehearsal from SignBouncer using supported GitHub APIs and CLI actions, with browser handoffs for account consent and credential issuance.
-- [ ] **Busy queues.** Measure authenticated queue polling, runner pickup and hosted packaging during multi-project signing. The hardware job rechecks the public source run, tag and commit after file confirmation and before returning signatures. Those reads share GitHub’s anonymous quota for the worker’s IP. Evaluate using the signed-in controller for fresh source checks while keeping its credentials out of the signing job.
+- [ ] **Busy queues.** Measure queue polling, runner assignment and hosted packaging during multi-project signing.
 - [ ] **Rust workstation operations.** Move individual operations into Rust where that eliminates wrapper processes, reduces update work or improves cancellation. Keep existing coordinators compatible. Validate admission, revocation and hardware confirmation before changing the signing path.

@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "templateVersion": "0.2.8",
-  "minimumAppVersion": "0.2.8",
+  "templateVersion": "0.2.9",
+  "minimumAppVersion": "0.2.9",
   "workerProtocol": 1,
   "queueCertificateProtocol": 1
 }

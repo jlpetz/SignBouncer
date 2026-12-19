@@ -1,6 +1,94 @@
 #Requires -Version 7.6
 . "$PSScriptRoot/SigningAdmission.ps1"
 
+function Start-ControllerSourceQuery($Item) {
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+    $info.WorkingDirectory = $PSScriptRoot
+    $info.CreateNoWindow = $true
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $info.StandardInputEncoding = $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $script = {
+        $ErrorActionPreference = 'Stop'
+        [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        . ./LiveSourceRun.ps1
+        try {
+            $item = [Console]::ReadLine() | ConvertFrom-Json -DateKind String
+            Invoke-ControllerSourceCheck $item | ConvertTo-Json -Compress
+        } catch {
+            $diagnostic = $_.Exception.Data['SignBouncerSourceDiagnostic'] ?? 'The controller could not verify the approved public source.'
+            @{status='denied';message=$diagnostic} | ConvertTo-Json -Compress
+        }
+    }
+    foreach ($arg in '-NoLogo','-NoProfile','-NonInteractive','-Command',$script.ToString()) { $info.ArgumentList.Add($arg) }
+    foreach ($key in 'GH_DEBUG','GH_TOKEN','GITHUB_TOKEN','GH_ENTERPRISE_TOKEN','GITHUB_ENTERPRISE_TOKEN') {
+        $null = $info.Environment.Remove($key)
+    }
+    $p = [Diagnostics.Process]::Start($info)
+    try {
+        $task = @{Process=$p; Out=$p.StandardOutput.ReadToEndAsync(); Err=$p.StandardError.ReadToEndAsync(); Timer=[Diagnostics.Stopwatch]::StartNew()}
+        $p.StandardInput.WriteLine(($Item | Select-Object Repository,RunId,Attempt,Sha,Ref,Number,@{n='Project';e={@{repository=$_.Project.repository;workflow=$_.Project.workflow}}} | ConvertTo-Json -Compress))
+        $p.StandardInput.Close()
+        return $task
+    } catch { Stop-ControllerSourceQuery @{Process=$p}; throw }
+}
+
+function Stop-ControllerSourceQuery($Query) {
+    $p = $Query.Process
+    try {
+        if (!$p.HasExited) { try { $p.Kill($true) } catch [InvalidOperationException] { if (!$p.HasExited) { throw } } }
+    } finally { $p.Dispose() }
+}
+
+function Update-ControllerSourceCheck($Permit) {
+    if (!$Permit.PrivateRun) { return }
+    $nonce = $Permit.Request.ReadInt64(0)
+    # A new hardware request supersedes any abandoned lookup. Never reuse its result for the new challenge.
+    if ($Permit.Query -and $nonce -ne $Permit.Nonce) { Stop-ControllerSourceQuery $Permit.Query; $Permit.Query=$null }
+    if (!$nonce -or $Permit.View.ReadInt64(72) -eq $nonce) { return }
+    $verdict = 3
+    try {
+        if (!$Permit.Query) {
+            $Permit.Nonce=$nonce
+            $Permit.Query=Start-ControllerSourceQuery $Permit.Item
+        }
+        $query = $Permit.Query
+        if ($query.Timer.Elapsed.TotalSeconds -gt 75) { throw 'The authenticated source check timed out.' }
+        if (!$query.Process.HasExited -or !$query.Out.IsCompleted -or !$query.Err.IsCompleted) { return }
+        if ($query.Process.ExitCode) { throw 'The controller source-check helper exited before it finished.' }
+        $result = $query.Out.GetAwaiter().GetResult() | ConvertFrom-Json -DateKind String
+        switch -CaseSensitive ($result.status) {
+            'verified' {
+                if ($result.ref -cne $Permit.Item.Ref -or [string]$result.number -cne [string]$Permit.Item.Number) {
+                    throw 'The controller observed a different source ref or build number.'
+                }
+                Write-SigningEvent "Verified the public $($Permit.Item.Batch) signing request using the controller's GitHub CLI login."
+                $verdict=1
+            }
+            'anonymous' {
+                Write-SigningEvent 'Warning: the controller GitHub CLI login is unavailable. This round is checking the public source anonymously.'
+                $verdict=2
+            }
+            'denied' { throw $result.message }
+            default { throw 'The controller source-check helper returned an invalid response.' }
+        }
+    } catch {
+        Write-SigningEvent "Signing stopped during the controller source check. $($_.Exception.Message)"
+    }
+    if ($Permit.Query) { Stop-ControllerSourceQuery $Permit.Query; $Permit.Query=$null }
+    $Permit.View.Write(64,[int]$verdict)
+    $Permit.View.Write(72,$nonce)
+}
+
+function Test-BoundLoginOutage($Lane, [Exception]$ErrorDetail) {
+    # The private signing job has a 50-minute timeout. The worker still enforces the request's own deadline.
+    if (!$Lane.Admission.PrivateRun -or ([DateTimeOffset]::UtcNow - $Lane.Admission.BoundAt).TotalMinutes -ge 50) { return $false }
+    for ($e=$ErrorDetail; $e; $e=$e.InnerException) {
+        if ($e.Data['SignBouncerLoginUnavailable'] -eq $true) { return $true }
+    }
+    return $false
+}
+
 function New-ReviewLane($Projects, $Selection) {
     $item = Get-SelectedQueueItem $Projects $Selection.repository $Selection.runId $Selection.attempt
     if ($item.Kind -cne 'Pending' -or $item.Sha -cne $Selection.sha -or $item.Batch -cne $Selection.batch) {
@@ -203,7 +291,7 @@ function Invoke-SigningRounds($Projects, [object[]]$Selections, [scriptblock]$Ru
     $controller = @{Session=[Guid]::NewGuid().ToString('N'); Coordinator=$Coordinator; Registration=$Registration; Lanes=$lanes; Sink=$EventSink}
     $runner = $null
     try {
-        $runner = & $RunnerFactory ([pscustomobject]@{ReviewSession=$controller.Session})
+        $runner = & $RunnerFactory ([pscustomobject]@{ReviewSession=$controller.Session;SourceCheck=1})
         if (!$runner -or $runner.HasExited) { throw 'The interactive signing runner could not start.' }
         $controller.Runner=$runner
         Wait-SelectedSigningListener $runner $controller $StartupTimeout
@@ -221,7 +309,18 @@ function Invoke-SigningRounds($Projects, [object[]]$Selections, [scriptblock]$Ru
                         throw 'GitHub did not identify the exact private signing dispatch in time. Refresh Waiting to see whether the approval is still pending.'
                     }
                     $lane.Failures = 0
+                    if ($lane.LoginWarning) {
+                        & $controller.Sink 'The GitHub CLI login is available again. Authenticated release monitoring has resumed.' $null $lane.Item
+                    }
+                    $lane.LoginWarning = $false
                 } catch {
+                    if (Test-BoundLoginOutage $lane $_.Exception) {
+                        if (!$lane.LoginWarning) {
+                            & $controller.Sink 'The controller lost its GitHub login while monitoring this admitted signing round. Public source checks can fall back to anonymous access. Sign in again to see private status and approve further rounds.' $null $lane.Item
+                            $lane.LoginWarning = $true
+                        }
+                        continue
+                    }
                     $lane.Failures++
                     & $controller.Sink "Could not update $(Get-SigningRowLabel $lane.Item). $($_.Exception.Message)" $null $lane.Item
                     if ($lane.Failures -ge 3) {
@@ -242,6 +341,7 @@ function Invoke-SigningRounds($Projects, [object[]]$Selections, [scriptblock]$Ru
                 foreach ($lane in $lanes) {
                     if ($lane.Admission) {
                         $EventSink = { param($message,$at) & $controller.Sink $message $at $lane.Item }
+                        Update-ControllerSourceCheck $lane.Admission
                         Read-LocalSigningProgress $lane.Progress $lane.Item
                     }
                 }

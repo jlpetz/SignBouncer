@@ -13,8 +13,8 @@ $first = @{repository='sample/first';runId=51;attempt=2;sha='a'*40;batch='app'}
 $second = @{repository='sample/second';runId=52;attempt=1;sha='b'*40;batch='app'}
 function Get-SelectedQueueItem($projects,$repo,$id,$attempt) {
     $source = if ($id -eq 51) { $first } else { $second }
-    $project = @{displayName=$repo; batches=@{app=@('sample.exe');setup=@('setup.exe')}}
-    [pscustomobject]@{Repository=$repo; RunId=[long]$id; Number=$id; Attempt=$attempt; Sha=$source.sha; Ref='main'
+    $project = @{displayName=$repo; repository=$repo; workflow='release.yml'; batches=@{app=@('sample.exe');setup=@('setup.exe')}}
+    [pscustomobject]@{Repository=$repo; RunId=[long]$id; Number=[long]$id; Attempt=$attempt; Sha=$source.sha; Ref='main'
         Url='https://example.invalid/run'; Kind='Pending'; Batch='app'; Project=$project}
 }
 function Assert-RequestTime {}
@@ -48,6 +48,11 @@ function Get-SigningQueueRun($item,[switch]$IncludeStage) {
     $counts[$id]=$i+1
     if ($i -ge $frames[$id].Count) { throw 'Unexpected extra release poll.' }
     $frame=$frames[$id][$i]
+    if ($frame.LoginLost) {
+        $failure = [InvalidOperationException]::new('Fixture login unavailable.')
+        $failure.Data['SignBouncerLoginUnavailable']=$true
+        throw $failure
+    }
     $gates[$id]=$frame.Gate
     if ($frame.Hardware) {
         $script:hardwareReady = $frame.Hardware
@@ -77,7 +82,7 @@ function Get-PrivateSigningProgress($id) {
     return @{Phase='queued'; Message="Ready $id"}
 }
 function Start-Sleep {}
-function Run-OverlapFixture {
+function Run-OverlapFixture([switch]$LoginOutage) {
     $counts.Clear();$posts.Clear();$records.Clear();$trace.Clear()
     $script:hardwareReady = 0
     $script:started=0
@@ -101,6 +106,13 @@ function Run-OverlapFixture {
         @{status='in_progress';PrivateRunId='504';Hardware=504},
         @{status='completed';conclusion='success';updated_at=[DateTimeOffset]::UtcNow}
     )
+    if ($LoginOutage) {
+        # Drop four consecutive controller polls after dispatch and recover without resubmitting consent.
+        foreach ($id in 51L,52L) {
+            $sequence = $frames[$id]
+            $frames[$id] = $sequence[0..1] + (@(@{LoginLost=$true})*4) + $sequence[2..($sequence.Count-1)]
+        }
+    }
     $testRunner.Stopped=$false
     Invoke-SigningRounds @() @($first,$second) $factory 'sample/coordinator'
     Assert ($script:started -eq 1 -and $testRunner.Stopped) 'Expected one listener, through cleanup.'
@@ -109,6 +121,10 @@ function Run-OverlapFixture {
     Assert (@($records | Where-Object { $_.phase -ceq 'complete' -and $_.conclusion -ceq 'success'}).Count -eq 2) 'Terminal progress not associated with both attempts.'
     Assert (@($records | Where-Object { $_.phase -ceq 'dispatch' -and $_.batch -ceq 'app' -and $_.approvedAt }).Count -eq 2) 'Missing confirmed approval time.'
     Assert (!($trace | Where-Object { $_ -notmatch '^sample/(first|second) ' })) 'Trace events lost their release identity.'
+    if ($LoginOutage) {
+        Assert (($trace -like '*lost its GitHub login*').Count -eq 2) 'The controller did not report each scoped login outage once.'
+        Assert (($trace -like '*Authenticated release monitoring has resumed*').Count -eq 2) 'The controller did not report login recovery.'
+    }
 }
 
 function Test-PickupDiagnostics {
@@ -243,8 +259,92 @@ function Test-CancelSigningRound {
     Stop-SelectedRemoteSigning @($project)
     Assert ($writes.Count -eq 1 -and $writes[0] -ceq 'repos/sample/coordinator/actions/runs/701/cancel') 'Cancelled something other than the exact queued private run.'
 }
+
+function Test-ControllerChecks($permit,$ipc) {
+    $fixture = [IO.Directory]::CreateTempSubdirectory('signbouncer-source-round-')
+    try {
+        foreach ($file in 'SigningRounds.ps1','SigningAdmission.ps1') {
+            Copy-Item -LiteralPath "$PSScriptRoot/../template/signer/$file" -Destination $fixture.FullName
+        }
+        # The real helper process receives only its controller's selection. No network, card or stored login.
+        @'
+function Invoke-ControllerSourceCheck($Item) {
+    if ($Item.Repository -cne 'sample/first' -or $Item.Project.repository -cne $Item.Repository -or $Item.Project.workflow -cne 'release.yml' -or
+        $Item.RunId -ne 51 -or $Item.Attempt -ne 2 -or $Item.Sha -cne ('a'*40) -or $Item.Ref -cne 'main' -or $Item.Number -ne 51 -or $env:GH_TOKEN) {
+        throw 'Unexpected controller selection or credentials.'
+    }
+    [IO.File]::AppendAllText("$PSScriptRoot/requests.txt", '1')
+    switch ([IO.File]::ReadAllText("$PSScriptRoot/outcome.txt")) {
+        verified { return @{status='verified';ref=$Item.Ref;number=$Item.Number} }
+        anonymous { return @{status='anonymous'} }
+        mismatch { return @{status='verified';ref='v1.2.3';number=$Item.Number} }
+        denied { throw 'Unvetted diagnostic that must not reach the Trace.' }
+    }
+}
+'@ | Set-Content -LiteralPath (Join-Path $fixture.FullName 'LiveSourceRun.ps1')
+        . (Join-Path $fixture.FullName 'SigningRounds.ps1')
+        $env:SIGNBOUNCER_SOURCE_CHECK='1'
+        $env:SOURCE_REF='main';$env:SOURCE_RUN_NUMBER='51';$env:REQUEST_DEADLINE=[string][DateTimeOffset]::UtcNow.AddMinutes(2).ToUnixTimeSeconds()
+        $env:GH_TOKEN='fixture-ci-token'
+        $EventSink = { param($message,$at) $trace.Add($message) }
+        foreach ($step in 'verified','anonymous','mismatch','denied') {
+            $worker = [PowerShell]::Create()
+            $check = {
+                param($admissionScript)
+                $ErrorActionPreference='Stop'
+                . $admissionScript
+                $sourceRepository='sample/first'
+                function Assert-RequestTime($deadline) {
+                    if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$deadline) { throw 'Expired fixture.' }
+                }
+                try { Request-ControllerSourceCheck } catch { 'failed' }
+            }
+            try {
+                [IO.File]::WriteAllText((Join-Path $fixture.FullName 'outcome.txt'),$step)
+                $null=$worker.AddScript($check).AddArgument((Join-Path $fixture.FullName 'SigningAdmission.ps1'))
+                $pending=$worker.BeginInvoke()
+                $clock=[Diagnostics.Stopwatch]::StartNew()
+                while (!$pending.IsCompleted -and $clock.Elapsed.TotalSeconds -lt 10) {
+                    Update-ControllerSourceCheck $permit
+                    [Threading.Thread]::Sleep(20)
+                }
+                Assert $pending.IsCompleted 'Controller handshake did not finish.'
+                $expected = if ($step -cin 'verified','anonymous') { $step } else { 'failed' }
+                Assert (($worker.EndInvoke($pending) -join '') -ceq $expected) "Wrong controller answer for $step."
+            } finally { $worker.Stop(); $worker.Dispose() }
+        }
+        Assert ([IO.File]::ReadAllText((Join-Path $fixture.FullName 'requests.txt')) -ceq '1111') 'A source check was reused or repeated.'
+        Assert ($trace -like '*checking the public source anonymously*') 'The login fallback was not visible in Trace.'
+        Assert (!($trace -like '*Unvetted diagnostic*')) 'A raw controller diagnostic leaked into the Trace.'
+        $env:SOURCE_REF='v1.0.0'
+        Expect-Failure { Request-ControllerSourceCheck }
+        $env:SOURCE_REF='main'
+        $env:SIGNBOUNCER_SOURCE_CHECK=$null
+        Assert ((Request-ControllerSourceCheck) -ceq 'legacy') 'An older controller could not use its standard public checks.'
+        $env:SIGNBOUNCER_SOURCE_CHECK='1'
+        Set-StopSigningRound $ipc app
+        Expect-Failure { Assert-HardwareRoundAdmission -CheckStop }
+        Expect-Failure { Request-ControllerSourceCheck }
+        $ipc.View.Write(88,[int]0) # Restore the fixture for the existing scoped-cancellation assertions.
+
+        $unavailable = [InvalidOperationException]::new('Account signed out')
+        $unavailable.Data['SignBouncerLoginUnavailable']=$true
+        Assert (Test-BoundLoginOutage @{Admission=$permit} $unavailable) 'A bound signing job was stopped for a lost login.'
+        Assert (!(Test-BoundLoginOutage @{Admission=$null} $unavailable)) 'A lost login could approve a new round.'
+        Assert (!(Test-BoundLoginOutage @{Admission=$permit} ([InvalidOperationException]::new('HTTP 404')))) 'An actual refusal was ignored.'
+        $bound=$permit.BoundAt
+        try {
+            $permit.BoundAt=$bound.AddMinutes(-51)
+            Assert (!(Test-BoundLoginOutage @{Admission=$permit} $unavailable)) 'An expired admission kept running.'
+        } finally { $permit.BoundAt=$bound }
+    } finally {
+        if ($fixture.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and $fixture.Name.StartsWith('signbouncer-source-round-')) {
+            Remove-Item -LiteralPath $fixture.FullName -Recurse -Force
+        }
+    }
+}
 $vars = @{}
-foreach ($key in 'SIGNBOUNCER_REVIEW_SESSION','SOURCE_RUN','SOURCE_ATTEMPT','SOURCE_SHA','BATCH','INPUT_ARTIFACT','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','SIGNBOUNCER_PROGRESS_CHANNEL') {
+foreach ($key in 'SIGNBOUNCER_REVIEW_SESSION','SOURCE_RUN','SOURCE_ATTEMPT','SOURCE_SHA','BATCH','INPUT_ARTIFACT','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','SIGNBOUNCER_PROGRESS_CHANNEL','SIGNBOUNCER_SOURCE_CHECK','SOURCE_REF','SOURCE_RUN_NUMBER','REQUEST_DEADLINE','GH_TOKEN') {
     $vars[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 try {
@@ -254,6 +354,7 @@ try {
         Assert (!$posts.Count -and !$counts.Count -and $testRunner.Stopped) 'An unready or conflicting runner submitted an approval or was left running.'
     } finally { $script:neverReady=$false }
     Run-OverlapFixture
+    Run-OverlapFixture -LoginOutage
     $script:loseReply=$true
     Run-OverlapFixture
     $item = Get-SelectedQueueItem @() 'sample/first' 51L 2
@@ -269,6 +370,7 @@ try {
         Confirm-RoundDispatch $permit 701 'sample/coordinator'
         Assert-HardwareRoundAdmission
         Assert ($env:SIGNBOUNCER_PROGRESS_CHANNEL -ceq $channel) 'Selected the wrong status/control channel.'
+        Test-ControllerChecks $permit $ipc
         foreach ($key in 'BATCH','SOURCE_RUN','SOURCE_ATTEMPT','SOURCE_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','INPUT_ARTIFACT') {
             $v = [Environment]::GetEnvironmentVariable($key)
             $wrong = switch ($key) { BATCH {'setup'} SOURCE_SHA {'f'*40} default {'9'} }
@@ -286,9 +388,10 @@ try {
         Assert ((Test-StopSigningRound $ipc.View 'app') -and !(Test-StopSigningRound $ipc.View 'setup')) 'Stopping an app round did not respect its boundary.'
     } finally { Close-RoundAdmission $permit; $ipc.View.Dispose(); $ipc.Map.Dispose() }
     Expect-Failure { Assert-HardwareRoundAdmission }
+    Expect-Failure { Request-ControllerSourceCheck }
     Test-PickupDiagnostics
     Test-ApprovalFailure
     Test-HostedFallback
     Test-CancelSigningRound
-    Write-Host 'Listener readiness, release overlap, scoped admission and cancellation, pickup diagnostics, lost responses and revocation passed.'
+    Write-Host 'Listener readiness, release overlap, scoped admission, fresh controller source checks, login fallback and recovery, cancellation and revocation passed.'
 } finally { foreach ($key in $vars.Keys) { [Environment]::SetEnvironmentVariable($key,$vars[$key]) } }

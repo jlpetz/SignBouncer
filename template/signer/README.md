@@ -57,6 +57,8 @@ In SignBouncer, open **Setup**, select the **private** local checkout and enter 
 .\SigningWorker.ps1 -Mode Register -WorkerName $env:COMPUTERNAME
 ```
 
+Registration and listener startup check the coordinator’s exact name and private visibility using the Windows account’s stored GitHub CLI login. If that login is missing or expired, the worker logs a warning and checks for GitHub’s anonymous 404 response. A permission error or rate limit stops the check.
+
 The `storageDirectory` setting names the folder under `%LOCALAPPDATA%` that holds the runner registration. Use a distinct folder for each coordinator and match the runner label in `signing-host.json` and `.github/workflows/sign.yml`. Open SignBouncer in the Windows account that owns the registration and the token's certificate. In **Waiting**, select one or more releases from the active queue and choose **Approve…**. One attended listener handles that selection. The key signs one confirmed round at a time. Keep one signing PC active per coordinator when using the shared runner label. A CLI session can also select requests with `.\SigningWorker.ps1`.
 
 On a replacement PC, clone this coordinator and register a new runner. Remove the former runner in the coordinator's **Settings → Actions → Runners** before reusing its name. Insert the existing YubiKey, check **Signing Key/Cert** and rehearse a source release from `main`. The queue's policy and source credentials are already in GitHub. Each PC has its own runner credentials and local archive.
@@ -102,7 +104,9 @@ When upgrading an existing coordinator, cancel any outstanding private signing r
 
 In **Projects → Add project**, enter the public repository and its exact executable names, then confirm **Add project to policy**. Open that project's **Signing environment** to connect its workflow to the queue's public certificate and dispatch App. Choose **Rehearse…** to test the integration. [Project setup](https://github.com/jlpetz/SignBouncer/blob/main/docs/setup.md#set-up-signing-in-the-app)
 
-For manual configuration, add an entry in `signing-projects.json` on private `main` using the first project as an example. Set `repository` to its exact GitHub slug, `workflow` to its release workflow filename, and `batches.app` and optional `batches.setup` to flat executable names. Each project needs a compatible source workflow and protected environment. The hardware step reads public source state without a GitHub reader credential.
+For manual configuration, add an entry in `signing-projects.json` on private `main` using the first project as an example. Set `repository` to its exact GitHub slug, `workflow` to its release workflow filename, and `batches.app` and optional `batches.setup` to flat executable names. Each project needs a compatible source workflow and protected environment.
+
+With the 0.2.9 desktop and worker files, the hardware job asks the local controller for a fresh check after you confirm the files and again before returning signatures. The controller uses the operator’s stored GitHub CLI login to check the public repository, workflow run, attempt, tag and commit against its approved selection. The job receives the result for its round. A missing or expired login produces a warning in Trace and the job log, then the job performs the public checks anonymously. A moved tag, changed attempt, denied request or rate limit stops the check. Standalone launchers without the desktop controller use the anonymous path and record it in the job log.
 
 For a source under another resource owner, create a separate least-privilege source-reader token. Set that project's `sourceTokenSecret` to a distinct name such as `SIGNING_SOURCE_READ_TOKEN_PARTNER` and save the value under the same name on this coordinator. The permission is scoped to selected repositories of that owner. Only hosted intake receives the selected secret.
 

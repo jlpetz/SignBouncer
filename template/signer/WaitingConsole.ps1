@@ -40,11 +40,12 @@ function Start-SelectedSigningRunner([string]$RunnerDirectory, $Item) {
         $null = $start.Environment.Remove($name)
     }
     # Always derive hardware authority from this invocation, including when launched by an older console.
-    foreach ($name in 'SIGNBOUNCER_REVIEW_SESSION','SIGNING_SELECTED_REPOSITORY','SIGNING_SELECTED_RUN','SIGNING_SELECTED_ATTEMPT') {
+    foreach ($name in 'SIGNBOUNCER_REVIEW_SESSION','SIGNBOUNCER_SOURCE_CHECK','SIGNING_SELECTED_REPOSITORY','SIGNING_SELECTED_RUN','SIGNING_SELECTED_ATTEMPT') {
         $null = $start.Environment.Remove($name)
     }
     if ($Item.ReviewSession) {
         $start.Environment['SIGNBOUNCER_REVIEW_SESSION'] = $Item.ReviewSession
+        if ($Item.SourceCheck -ceq 1) { $start.Environment['SIGNBOUNCER_SOURCE_CHECK'] = '1' }
     } else {
         $start.Environment['SIGNING_SELECTED_REPOSITORY'] = $Item.Repository
         $start.Environment['SIGNING_SELECTED_RUN'] = [string]$Item.RunId

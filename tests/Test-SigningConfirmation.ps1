@@ -15,7 +15,7 @@ function Assert-Result([bool]$Condition, [string]$Failure) {
 try {
     $project = @{ repository = 'example-owner/example-project'; displayName = 'Example Project'; environment = 'signing'; workflow = 'release.yml'
         batches = @{ app = @('example-app.exe', 'uninstaller.exe'); setup = @('example-setup.exe') } }
-    foreach ($name in 'Source-Request.ps1','SigningProjects.ps1') {
+    foreach ($name in 'Source-Request.ps1','LiveSourceRun.ps1','SigningProjects.ps1') {
         Copy-Item -LiteralPath (Join-Path $SignerRoot $name) -Destination $fixture.FullName
     }
     ConvertTo-Json -InputObject @($project) -Depth 6 | Set-Content -LiteralPath (Join-Path $fixture.FullName 'signing-projects.json')
@@ -30,6 +30,51 @@ try {
     Assert-Result (!$env:COORDINATOR_POLICY_TOKEN) 'The private job credential remained in the native process environment.'
     . (Join-Path $SignerRoot 'SigningTools.ps1')
     . (Join-Path $SignerRoot 'SigningConfirmation.ps1')
+
+    & {
+        $admissionFile = Join-Path $fixture.FullName 'SigningAdmission.ps1'
+        'function Assert-HardwareRoundAdmission([switch]$Wait,[switch]$CheckStop) { if ($CheckStop) { $events.Add("check-stop") } }' | Set-Content -LiteralPath $admissionFile
+        'function Request-ControllerSourceCheck { $events.Add("controller"); $reply }' | Add-Content -LiteralPath $admissionFile
+        Set-FixtureEnvironment SIGNBOUNCER_REVIEW_SESSION ('f' * 32)
+        Set-FixtureEnvironment SIGNBOUNCER_SOURCE_CHECK '1'
+        Set-FixtureEnvironment SOURCE_RUN '141'
+        Set-FixtureEnvironment SOURCE_ATTEMPT '2'
+        Set-FixtureEnvironment SOURCE_REF 'main'
+        Set-FixtureEnvironment SOURCE_RUN_NUMBER '41'
+        Set-FixtureEnvironment REQUEST_DEADLINE ([DateTimeOffset]::UtcNow.AddMinutes(3).ToUnixTimeSeconds())
+        $events = [Collections.Generic.List[string]]::new()
+        function Get-SourceData([string]$Resource, [switch]$Anonymous) {
+            Assert-Result $Anonymous.IsPresent 'Fallback attempted to use a credential.'
+            $events.Add('anonymous')
+            if ($Resource -ceq 'actions/runs/141') {
+                $repo = @{full_name=$project.repository; private=$false}
+                return @{id=141; run_attempt=2; run_number=41; head_sha=$env:SOURCE_SHA; head_branch='main'; event='workflow_dispatch'
+                    status='in_progress'; path='.github/workflows/release.yml'; repository=$repo; head_repository=$repo}
+            }
+            Assert-Result ($Resource -ceq "compare/$($env:SOURCE_SHA)...main?per_page=1") 'Unexpected fallback request.'
+            @{status='identical'; merge_base_commit=@{sha=$env:SOURCE_SHA}}
+        }
+        $reply='verified'
+        Confirm-LiveRequest
+        Assert-Result (($events -join ',') -ceq 'controller') 'A verified controller reply read the anonymous API.'
+        $events.Clear()
+        $reply='anonymous'
+        $notice = @(Confirm-LiveRequest 3>&1)
+        Assert-Result (($events -join ',') -ceq 'controller,anonymous,anonymous,check-stop' -and $notice -like '*anonymously*') 'Login fallback bypassed fresh evidence, cancellation or its warning.'
+        foreach ($reply in 'denied','unknown',$null) {
+            $events.Clear()
+            $failure=$null
+            try { Confirm-LiveRequest } catch { $failure=$_.Exception.Message }
+            Assert-Result ($failure -and ($events -join ',') -ceq 'controller') 'An invalid controller response permitted anonymous fallback.'
+        }
+        'function Assert-HardwareRoundAdmission { }' | Set-Content -LiteralPath $admissionFile
+        $events.Clear()
+        $failure=$null
+        try { Confirm-LiveRequest } catch { $failure=$_.Exception.Message }
+        Assert-Result ($failure -and !$events.Count) 'Missing advertised controller helper permitted fallback.'
+        Set-FixtureEnvironment SIGNBOUNCER_REVIEW_SESSION ''
+        Set-FixtureEnvironment SIGNBOUNCER_SOURCE_CHECK ''
+    }
 
     # Use an isolated kernel job and harmless process. Even when reporting breaks after launch,
     # the caller retains its handle and another worker cannot claim the key while that process lives.
@@ -109,7 +154,8 @@ try {
     }
 
     # Exercise selection, liveness, expiry and renewal checks with a fixture clock, API replies and desktop dialog.
-    function Get-SourceData([string]$Resource) {
+    function Get-SourceData([string]$Resource, [switch]$Anonymous) {
+        Assert-Result $Anonymous.IsPresent 'Standalone signing used a credential for a public fallback.'
         if ($Resource -ceq "actions/runs/$env:SOURCE_RUN") { $events.Add('run'); return $runData }
         if ($Resource -ceq "compare/${env:SOURCE_SHA}...main?per_page=1") {
             return @{ status = 'identical'; merge_base_commit = @{ sha = $env:SOURCE_SHA } }
@@ -194,7 +240,7 @@ try {
         Set-FixtureEnvironment ("${selection}ATTEMPT") $Attempt
         $runData = @{ id = $Run; run_number = $Run - 100; run_attempt = $Attempt; head_sha = $env:SOURCE_SHA; status = 'in_progress'
             head_branch = 'main'; event = 'workflow_dispatch'; path = ".github/workflows/$($project.workflow)"
-            repository = @{ full_name = $project.repository }; head_repository = @{ full_name = $project.repository } }
+            repository = @{ full_name = $project.repository; private = $false }; head_repository = @{ full_name = $project.repository; private = $false } }
         if ($Run -eq 142) { $runData.event = 'push'; $runData.head_branch = 'v2.0.0' }
         Set-FixtureEnvironment SOURCE_RUN_NUMBER $runData.run_number
         Set-FixtureEnvironment SOURCE_REF $runData.head_branch

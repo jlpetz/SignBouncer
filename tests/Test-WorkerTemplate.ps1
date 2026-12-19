@@ -151,9 +151,8 @@ try {
     Assert ($status.current.Count -eq $paths.Count + 1 -and !$status.customized.Count -and !$status.missing.Count) 'Identical semantic declaration marked pending.'
     $patchStatus = Get-WorkerTemplateStatus $checkout $repo $head -AppVersion $nextPatch
     Assert ($patchStatus.current.Count -eq $status.current.Count) 'Template comparison failed for a newer compatible GUI patch.'
-    # An older SignBouncer workflow does not supply a private policy reader to the hardware job.
-    # No part of that upgrade can be proposed automatically when one piece has unreviewed private changes.
-    $liveFiles = @('.github/workflows/sign.yml','Source-Request.ps1','Invoke-SigningBatch.ps1','SigningConfirmation.ps1')
+    # Keep private policy enforcement and both ends of signing-time source checks together on upgrade.
+    $liveFiles = @('.github/workflows/sign.yml','Source-Request.ps1','Invoke-SigningBatch.ps1','SigningConfirmation.ps1','SigningRounds.ps1','SigningAdmission.ps1')
     foreach ($path in $liveFiles) {
         $old = "# fixture previous version of $path"
         $history['v0.2.1'][$path] = Get-TemplateBlobId $old
@@ -164,6 +163,12 @@ try {
     $previous = Test-Git @('commit-tree',(Test-Git @('write-tree')),'-p',$head,'-m','Pre-live-policy worker')
     $previousStatus = Get-WorkerTemplateStatus $checkout $repo $previous
     Assert (($liveFiles | Where-Object { $_ -cnotin $previousStatus.outdated }).Count -eq 0) 'Clean coordinator cannot propose the complete live-policy upgrade.'
+    [IO.File]::WriteAllText("$checkout/LiveSourceRun.ps1", '# private source verifier')
+    $null = Test-Git @('add','LiveSourceRun.ps1')
+    $customVerifier = Test-Git @('commit-tree',(Test-Git @('write-tree')),'-p',$previous,'-m','Team-maintained source verifier')
+    $verifierStatus = Get-WorkerTemplateStatus $checkout $repo $customVerifier
+    Assert (($liveFiles | Where-Object { $_ -cnotin $verifierStatus.customized }).Count -eq 0) 'Proposed a partial source-check upgrade with a team-maintained verifier.'
+    $null = Test-Git @('restore','--source=HEAD','--staged','--worktree','--','LiveSourceRun.ps1')
     [IO.File]::WriteAllText((Join-Path $checkout $liveFiles[0]), '# customized coordinator workflow')
     $null = Test-Git @('add','.')
     $mixed = Test-Git @('commit-tree',(Test-Git @('write-tree')),'-p',$previous,'-m','Private workflow customization')

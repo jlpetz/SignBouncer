@@ -16,6 +16,45 @@ try {
     $project = @(Get-SigningProjects (Join-Path $checkout 'signing-projects.json'))
     Assert-Result ($project.Count -eq 1 -and $project[0].sourceTokenSecret -ceq 'SIGNING_SOURCE_READ_TOKEN_PARTNER') 'Cross-owner reader configuration failed.'
     Assert-Result ((Get-SigningHost (Join-Path $checkout 'signing-host.json')).Coordinator -ceq $inputs.Coordinator) 'Coordinator setup failed.'
+    & {
+        $repo = $inputs.Coordinator
+        $fixture = @{login=$true; status=200; name=$repo.ToUpperInvariant(); visibility='private'; publicStatus=404; authenticated=0; anonymous=0}
+        function Get-ControllerSourceCredential { if ($fixture.login) { ConvertTo-SecureString 'fixture' -AsPlainText -Force } }
+        function Invoke-RestMethod($Uri, $Authentication, $Token, $MaximumRedirection) {
+            $fixture.authenticated++
+            Assert-Result ($Uri -ceq "https://api.github.com/repos/$repo" -and $Authentication -ceq 'Bearer' -and
+                $Token -is [SecureString] -and $MaximumRedirection -eq 0) 'Invalid coordinator check parameters.'
+            if ($fixture.status -ne 200) {
+                throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('private diagnostic', [Net.Http.HttpResponseMessage]::new($fixture.status))
+            }
+            @{full_name=$fixture.name; private=$fixture.visibility -cne 'public'; visibility=$fixture.visibility}
+        }
+        function Invoke-WebRequest($Uri,$MaximumRedirection,$Authentication,$Token) {
+            $fixture.anonymous++
+            Assert-Result ($Uri -ceq "https://api.github.com/repos/$repo" -and $MaximumRedirection -eq 0 -and !$Authentication -and !$Token) 'Invalid anonymous coordinator check.'
+            @{StatusCode=$fixture.publicStatus}
+        }
+        Assert-PrivateWorkerCoordinator $repo
+        $fixture.name = 'another-owner/signer'
+        try { Assert-PrivateWorkerCoordinator $repo; throw 'accepted' } catch { if ($_.Exception.Message -notmatch 'canonical owner/name') { throw } }
+        $fixture.name = $repo
+        foreach ($visibility in 'public','internal') {
+            $fixture.visibility = $visibility
+            try { Assert-PrivateWorkerCoordinator $repo; throw 'accepted' } catch { if ($_.Exception.Message -notmatch 'canonical owner/name') { throw } }
+        }
+        foreach ($code in 403,404,429) {
+            $fixture.status = $code
+            try { Assert-PrivateWorkerCoordinator $repo; throw 'accepted' } catch { if ($_.Exception.Message -notmatch "HTTP $code") { throw } }
+        }
+        Assert-Result (!$fixture.anonymous -and $fixture.authenticated -eq 7) 'Private coordinator validation used the anonymous quota or discarded a refusal.'
+        $fixture.status = 401
+        $warning = @(Assert-PrivateWorkerCoordinator $repo 3>&1)
+        Assert-Result ($fixture.anonymous -eq 1 -and $warning -match 'anonymously') 'Expired login did not warn before the unauthenticated visibility check.'
+        $fixture.login = $false
+        Assert-PrivateWorkerCoordinator $repo 3>$null
+        $fixture.publicStatus = 429
+        try { Assert-PrivateWorkerCoordinator $repo 3>$null; throw 'accepted' } catch { if ($_.Exception.Message -notmatch 'anonymous API status 429') { throw } }
+    }
     $storageNames = foreach ($id in 'fixture-owner/a-b','fixture-owner-a/b') {
         $newQueue = $inputs.Clone()
         $newQueue.Remove('StorageDirectory')

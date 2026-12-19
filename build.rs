@@ -19,6 +19,7 @@ fn embed_project_setup(out: &Path) {
         "template/signer/.github/workflows/sign.yml",
         "template/signer/AuthenticodeRequest.ps1",
         "template/signer/Invoke-SigningBatch.ps1",
+        "template/signer/LiveSourceRun.ps1",
         "template/signer/README.md",
         "template/signer/Receive-SigningInput.ps1",
         "template/signer/Sign-Files.ps1",

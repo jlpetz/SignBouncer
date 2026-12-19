@@ -59,6 +59,7 @@ mod tests {
             "tools/WorkerCompatibility.ps1",
             "template/signer/signbouncer-worker.json",
             "template/signer/.github/workflows/sign.yml",
+            "template/signer/LiveSourceRun.ps1",
             "template/signer/SigningConfirmation.ps1",
             "template/signer/SigningAdmission.ps1",
             "template/signer/SigningRounds.ps1",

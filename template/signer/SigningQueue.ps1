@@ -3,14 +3,28 @@
 
 # Use the operator's existing github.com CLI login. Discovery is read-only.
 function Invoke-QueueGitHub([string]$Path, [string]$Method = 'GET', [hashtable]$Data) {
-    $gh = (Get-Command gh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $PSNativeCommandUseErrorActionPreference = $false # Classify the gh exit code even in an operator shell that throws on it.
+    $gh = (Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (!$gh) {
+        $failure = [InvalidOperationException]::new('GitHub CLI is unavailable. Reopen SignBouncer with gh.exe on PATH.')
+        $failure.Data['SignBouncerLoginUnavailable'] = $true
+        throw $failure
+    }
     $arguments = @('api', '--hostname', 'github.com', '--method', $Method, $Path)
     $output = if ($Data) {
         $Data | ConvertTo-Json -Compress -Depth 6 | & $gh @arguments --input - 2>&1
     } else {
         & $gh @arguments 2>&1
     }
-    if ($LASTEXITCODE -ne 0) { throw "GitHub $Method $Path failed: $($output -join ' ')" }
+    if ($LASTEXITCODE -ne 0) {
+        # gh exits with 4 when login is required. An expired login can instead reach the API and receive HTTP 401.
+        if ($LASTEXITCODE -eq 4 -or ($output -match '^gh: [^\r\n]*\(HTTP 401\)\s*$')) {
+            $failure = [InvalidOperationException]::new('GitHub CLI login for github.com is unavailable. Sign in again with gh auth login.')
+            $failure.Data['SignBouncerLoginUnavailable'] = $true
+            throw $failure
+        }
+        throw "GitHub $Method $Path failed: $($output -join ' ')"
+    }
     if ($output) { ($output -join "`n") | ConvertFrom-Json -DateKind String }
 }
 

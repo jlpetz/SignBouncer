@@ -80,7 +80,7 @@ function Get-TrustedCheckout {
     }
     $files = @('signing-host.json','signing-projects.json','signing-policy.json','SigningHost.ps1','SigningProjects.ps1',
         'SigningTools.ps1','SigningQueue.ps1','SigningWorker.ps1','WaitingConsole.ps1')
-    foreach ($file in 'SigningProgress.ps1','SigningAdmission.ps1','SigningRounds.ps1') {
+    foreach ($file in 'SigningProgress.ps1','SigningAdmission.ps1','SigningRounds.ps1','LiveSourceRun.ps1') {
         if (Test-Path -LiteralPath (Join-Path $checkout $file)) { $files += $file }
     }
     $null = & git -C $checkout ls-files --error-unmatch -- @files 2>$null

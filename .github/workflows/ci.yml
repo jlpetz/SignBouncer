@@ -42,6 +42,8 @@ jobs:
         run: ./tests/Test-SigningArchive.ps1
       - name: Test the local signing confirmation
         run: ./tests/Test-SigningConfirmation.ps1
+      - name: Test signing-time source checks
+        run: ./tests/Test-LiveSourceRun.ps1
       - name: Test interactive signing progress and final release timing
         run: ./tests/Test-SigningProgress.ps1
       - name: Test overlapping releases, round approval and scoped cancellation
