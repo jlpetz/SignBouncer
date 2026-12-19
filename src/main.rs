@@ -228,11 +228,6 @@ impl Console {
         }
     }
 
-    fn delayed_signing(&self) -> bool {
-        matches!(self.active, Some((Mode::Sign, _)))
-            && self.progress.values().any(progress::State::delayed)
-    }
-
     fn signing_enabled(&self) -> bool {
         self.connected
             && !self.certificate.busy()

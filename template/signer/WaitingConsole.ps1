@@ -57,7 +57,7 @@ function Start-SelectedSigningRunner([string]$RunnerDirectory, $Item) {
             # expose only the two known connection states, never the raw output.
             $process | Add-Member -NotePropertyName SigningOutput -NotePropertyValue @{
                 Out=$process.StandardOutput.ReadLineAsync(); Err=$process.StandardError.ReadLineAsync()
-                Conflict=$false; Reconnected=$false
+                Listening=$false; Conflict=$false; Reconnected=$false
             }
         } elseif ($EventSink) { $process.BeginOutputReadLine(); $process.BeginErrorReadLine() }
     } catch { Stop-SelectedSigningRunner $process; throw }
@@ -67,14 +67,18 @@ function Start-SelectedSigningRunner([string]$RunnerDirectory, $Item) {
 function Read-SigningRunnerConnection($Runner) {
     $output = $Runner.SigningOutput
     if (!$output) { return }
-    foreach ($stream in 'Out','Err') {
+    foreach ($stream in 'Err','Out') {
         $reader = if ($stream -ceq 'Out') { $Runner.StandardOutput } else { $Runner.StandardError }
         for ($i=0; $i -lt 64 -and $output[$stream] -and $output[$stream].IsCompleted; $i++) {
             $line = $output[$stream].GetAwaiter().GetResult()
             if ($null -eq $line) { $output[$stream]=$null; break }
             if ($line -match 'session for this runner already exists|TaskAgentSessionConflictException') {
                 $output.Conflict=$true; $output.Reconnected=$false
-            } elseif ($output.Conflict -and $line -match 'Listening for Jobs') { $output.Reconnected=$true }
+            } elseif ($stream -ceq 'Out' -and $line -cmatch '\A\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z: Listening for Jobs\z') {
+                # This line comes from the current child after its broker session is created. "Connected to GitHub" comes earlier.
+                $output.Listening=$true
+                $output.Reconnected=$output.Conflict
+            }
             $output[$stream] = $reader.ReadLineAsync()
         }
     }

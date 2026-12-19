@@ -1,4 +1,5 @@
 use super::*;
+use crate::progress::Phase;
 use crate::views::{bold, button, card, muted, txt};
 use chrono::DateTime;
 use windows_reactor::*;
@@ -16,7 +17,7 @@ enum Readiness<'a> {
     Setup,
     Sync,
     Unpublished,
-    InUse,
+    Paused(&'static str),
     Delayed,
     Expired,
     NotYetValid,
@@ -27,11 +28,11 @@ fn classify<'a>(
     snapshot: Option<&Result<Snapshot, String>>,
     policy: Option<&'a Policy>,
     online: bool,
-    signing: bool,
+    checks_paused: bool,
     now: DateTime<Utc>,
 ) -> Readiness<'a> {
-    if signing {
-        return Readiness::InUse;
+    if checks_paused {
+        return Readiness::Paused("Reader checks paused");
     }
     let Some(observation) = snapshot else {
         return Readiness::Checking;
@@ -84,6 +85,10 @@ fn classify<'a>(
 }
 
 impl Readiness<'_> {
+    fn checks_paused(&self) -> bool {
+        matches!(self, Self::Paused(_) | Self::Delayed)
+    }
+
     fn text(&self) -> &str {
         match self {
             Self::Checking => "Checking key…",
@@ -95,7 +100,7 @@ impl Readiness<'_> {
             Self::Sync => "Certificate matched · update worker",
             Self::Unpublished => "Certificate publication pending",
             Self::Setup => "Certificate matched · check worker",
-            Self::InUse => "Signing in progress · checks paused",
+            Self::Paused(status) => status,
             Self::Delayed => "Still waiting for SignTool",
             Self::Expired => "Certificate expired",
             Self::NotYetValid => "Certificate not yet valid",
@@ -104,9 +109,40 @@ impl Readiness<'_> {
     }
 }
 
+// Several releases can be in flight. An attended local operation takes precedence over hosted work.
+fn signing_status(phases: impl Iterator<Item = Phase>) -> Readiness<'static> {
+    let phase = phases.max_by_key(|p| match p {
+        Phase::Delayed => 8,
+        Phase::Sign => 7,
+        Phase::Ready | Phase::Recheck => 6,
+        Phase::Prepare => 5,
+        Phase::Stopping => 4,
+        Phase::Queued => 3,
+        Phase::Package | Phase::Verify | Phase::Publish | Phase::Return => 2,
+        _ => 1,
+    });
+    match phase {
+        Some(Phase::Delayed) => Readiness::Delayed,
+        Some(Phase::Sign) => Readiness::Paused("SignTool is signing"),
+        Some(Phase::Ready) => Readiness::Paused("Waiting for your file confirmation"),
+        Some(Phase::Recheck) => Readiness::Paused("Worker is rechecking the release"),
+        Some(Phase::Prepare) => Readiness::Paused("Worker is preparing the files"),
+        Some(Phase::Queued) => Readiness::Paused("Awaiting signing worker"),
+        Some(Phase::Stopping) => Readiness::Paused("Signing round is stopping"),
+        Some(Phase::Package) => Readiness::Paused("GitHub is packaging the installer"),
+        Some(Phase::Verify) => Readiness::Paused("GitHub is verifying the release"),
+        Some(Phase::Publish) => Readiness::Paused("GitHub is publishing the release"),
+        Some(Phase::Return) => Readiness::Paused("Returning signatures to GitHub"),
+        Some(Phase::Dispatch | Phase::Validate) => {
+            Readiness::Paused("GitHub is preparing the release")
+        }
+        _ => Readiness::Paused("Checking signing requests"),
+    }
+}
+
 fn key_status(s: &Console) -> Readiness<'_> {
-    if s.delayed_signing() {
-        return Readiness::Delayed;
+    if matches!(s.active, Some((backend::Mode::Sign, _))) {
+        return signing_status(s.progress.values().filter_map(|p| p.active_phase()));
     }
     let status = classify(
         s.certificate.current_snapshot(),
@@ -151,8 +187,8 @@ pub(super) fn approval_issue(s: &Console) -> Option<&'static str> {
         Readiness::Setup | Readiness::Unconfigured | Readiness::Offline => {
             "Open Signing Key/Cert to check the queue and worker before approving."
         }
-        Readiness::InUse | Readiness::Delayed => {
-            "Another signing operation already holds this worker."
+        Readiness::Paused(_) | Readiness::Delayed => {
+            "Wait for the active operation and the next reader check before approving."
         }
     })
 }
@@ -214,15 +250,14 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
     }
     if status == Readiness::Delayed {
         rows.push(side_text("Check the signing request in Waiting").into());
+    } else if matches!(status, Readiness::Paused(text) if text != "Reader checks paused") {
+        rows.push(side_text("Reader checks paused").into());
     } else if status == Readiness::Unreadable {
         rows.push(side_text("Couldn’t read the key").into());
     } else if status == Readiness::Partial {
         rows.push(side_text("Some readers unavailable").into());
     }
-    let (detected, expected) = sidebar_certificates(
-        state,
-        matches!(status, Readiness::InUse | Readiness::Delayed),
-    );
+    let (detected, expected) = sidebar_certificates(state, status.checks_paused());
     if let Some(c) = detected {
         if !matches!(status, Readiness::Ready(_)) {
             rows.push(side_text("Detected on key").into());
@@ -349,9 +384,9 @@ fn queue_metadata_source(p: &Policy, matching: Option<&CardCert>) -> &'static st
 
 fn detected_certificates(st: &State, status: &Readiness, rows: &mut Vec<View>) {
     rows.push(bold("Detected on key", 16.).into());
-    if matches!(status, Readiness::InUse | Readiness::Delayed) {
+    if status.checks_paused() {
         rows.push(label(
-            "Reader polling is paused during signing. Windows handles any PIN prompt.",
+            "Reader checks are paused until this operation finishes.",
         ));
         return;
     }
@@ -415,7 +450,7 @@ pub(crate) fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
         .into(),
     );
     if let Some(p) = &st.policy {
-        let matching = if matches!(status, Readiness::InUse | Readiness::Delayed) {
+        let matching = if status.checks_paused() {
             None
         } else {
             st.card(&p.certificate_sha256)
@@ -528,6 +563,32 @@ pub(crate) fn setup(s: &Console, cx: &ViewContext<Console>) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_and_hosted_rounds_keep_the_key_unchecked_until_a_local_signing_phase() {
+        let mut release = crate::model::sample(Utc::now()).0.remove(0);
+        release.is_tag = true;
+        let mut progress = crate::progress::State::new(&release, Utc::now());
+        let mut update = progress.demo_next(&release);
+        update.phase = Phase::Queued;
+        assert!(progress.apply(&release, &update));
+        assert!(progress.current("local").starts_with("4/"));
+        let status = signing_status(progress.active_phase().into_iter());
+        assert!(status.checks_paused());
+        assert_eq!(status.text(), "Awaiting signing worker");
+        assert_eq!(
+            signing_status([Phase::Package].into_iter()).text(),
+            "GitHub is packaging the installer"
+        );
+        assert_eq!(
+            signing_status([Phase::Sign, Phase::Package, Phase::Queued].into_iter()).text(),
+            "SignTool is signing"
+        );
+        assert_eq!(
+            signing_status([Phase::Delayed, Phase::Queued].into_iter()),
+            Readiness::Delayed
+        );
+    }
 
     #[test]
     fn switching_demo_queues_rechecks_the_same_card_against_the_chosen_queue() {
@@ -701,7 +762,7 @@ mod tests {
         );
         assert_eq!(
             classify(snapshot, Some(&p), true, true, now),
-            Readiness::InUse
+            Readiness::Paused("Reader checks paused")
         );
         assert_eq!(
             classify(snapshot, Some(&p), true, false, p.not_after.unwrap()),

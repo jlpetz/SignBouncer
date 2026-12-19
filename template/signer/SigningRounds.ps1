@@ -15,6 +15,34 @@ function Stop-ReviewLane($Lane) {
     if ($Lane.Admission) { Close-RoundAdmission $Lane.Admission; $Lane.Admission=$null }
 }
 
+function Wait-SelectedSigningListener($Runner, $Controller, [timespan]$Timeout) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($lane in $Controller.Lanes) {
+        Send-SigningProgress $lane.Progress $lane.Item check
+        & $Controller.Sink 'Connecting the local GitHub runner before approving this signing request. You can stop local work during this wait.' $null $lane.Item
+    }
+    $reportedConflict=$false
+    do {
+        Read-SigningRunnerConnection $Runner
+        if ($Runner.HasExited) { throw 'The runner exited before it began listening. Your approvals are still waiting. Check the runner in Setup and try again.' }
+        if ($Runner.SigningOutput.Conflict -and !$reportedConflict) {
+            $reportedConflict=$true
+            foreach ($lane in $Controller.Lanes) {
+                & $Controller.Sink 'GitHub reports another session for this runner. The listener is reconnecting. Your signing request is still awaiting approval.' $null $lane.Item
+            }
+        }
+        if ($Runner.SigningOutput.Listening) {
+            foreach ($lane in $Controller.Lanes) {
+                & $Controller.Sink 'The current local runner is listening for jobs. Rechecking this release before sending its approval.' $null $lane.Item
+            }
+            return
+        }
+        if ($clock.Elapsed -ge $Timeout) { break }
+        Start-Sleep -Milliseconds 200
+    } while ($true)
+    throw 'The local runner did not confirm it was listening in time. SignBouncer has not approved these releases. Check the runner connection in Setup and any other listener using this registration, then retry from Waiting.'
+}
+
 function Update-QueuedSigningProgress($Lane, $Controller, $Progress) {
     $now = [DateTimeOffset]::UtcNow
     $queued = $Progress.QueuedSince ?? $Progress.EventAt
@@ -163,7 +191,8 @@ function Update-ReviewLane($Lane, $Controller) {
     Write-SigningEvent "Approved $($item.Batch) signing for $(Get-SigningRowLabel $item). Waiting for the public bridge."
 }
 
-function Invoke-SigningRounds($Projects, [object[]]$Selections, [scriptblock]$RunnerFactory, [string]$Coordinator, $Registration) {
+function Invoke-SigningRounds($Projects, [object[]]$Selections, [scriptblock]$RunnerFactory, [string]$Coordinator, $Registration,
+    [timespan]$StartupTimeout = [timespan]::FromMinutes(5)) {
     if (!$Selections.Count) { throw 'Select at least one release.' }
     $lanes = [Collections.Generic.List[hashtable]]::new()
     $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -177,6 +206,7 @@ function Invoke-SigningRounds($Projects, [object[]]$Selections, [scriptblock]$Ru
         $runner = & $RunnerFactory ([pscustomobject]@{ReviewSession=$controller.Session})
         if (!$runner -or $runner.HasExited) { throw 'The interactive signing runner could not start.' }
         $controller.Runner=$runner
+        Wait-SelectedSigningListener $runner $controller $StartupTimeout
         while ($lanes | Where-Object { !$_.Done }) {
             if ($runner) {
                 Read-SigningRunnerConnection $runner

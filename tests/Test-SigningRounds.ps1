@@ -23,10 +23,22 @@ $records = [Collections.Generic.List[hashtable]]::new()
 $EventSink = { param($message,$at,$item) $trace.Add("$($item.Repository) $message") }
 $ProgressSink = { param($record) $records.Add($record) }
 $script:started=0
-$testRunner = [pscustomobject]@{HasExited=$false; Stopped=$false}
+$testRunner = [pscustomobject]@{HasExited=$false; Stopped=$false; StandardOutput=$null; StandardError=$null; SigningOutput=@{}}
 $testRunner | Add-Member ScriptMethod Stop { $this.Stopped=$true }
 $testRunner | Add-Member ScriptMethod Dispose {}
-$factory = { param($settings) $script:started++; $env:SIGNBOUNCER_REVIEW_SESSION=$settings.ReviewSession; return $testRunner }
+$factory = {
+    param($settings)
+    $script:started++
+    $env:SIGNBOUNCER_REVIEW_SESSION=$settings.ReviewSession
+    $lines = if ($script:neverReady) {
+        # Earlier success messages and arbitrary mentions of "Listening for Jobs" do not indicate readiness.
+        "Connected to GitHub`nWaiting for Listening for Jobs"
+    } else { '2026-12-19 04:25:28Z: Listening for Jobs' }
+    $testRunner.StandardOutput=[IO.StringReader]::new($lines)
+    $testRunner.StandardError=[IO.StringReader]::new('A session for this runner already exists.')
+    $testRunner.SigningOutput=@{Out=$testRunner.StandardOutput.ReadLineAsync(); Err=$testRunner.StandardError.ReadLineAsync()}
+    return $testRunner
+}
 $counts = @{}
 $gates = @{}
 $frames = @{}
@@ -50,6 +62,7 @@ function Get-SigningGate($item) {
 $posts = [Collections.Generic.List[string]]::new()
 $script:loseReply = $false
 function Submit-SigningGate($item,$decision,$ExpectedArtifactId,$Receipt) {
+    Assert ($testRunner.SigningOutput.Listening) 'Sent a source approval before the current listener reported ready.'
     $key="$($item.Repository):$($item.Batch)"
     Assert (!$posts.Contains($key)) 'The worker resubmitted the same approval.'
     Assert ($ExpectedArtifactId -eq ($item.RunId*2 + [int]($item.Batch -ceq 'setup'))) 'Unbound public artifact'
@@ -91,6 +104,7 @@ function Run-OverlapFixture {
     $testRunner.Stopped=$false
     Invoke-SigningRounds @() @($first,$second) $factory 'sample/coordinator'
     Assert ($script:started -eq 1 -and $testRunner.Stopped) 'Expected one listener, through cleanup.'
+    Assert (@($trace | Where-Object { $_ -like '*another session*' }).Count -eq 2) 'Expected one scoped connection-conflict trace for each selected release.'
     Assert (($posts -join ',') -ceq 'sample/first:app,sample/second:app,sample/first:setup,sample/second:setup') "Wrong signing order: $($posts -join ', '); $($trace -join ' / ')"
     Assert (@($records | Where-Object { $_.phase -ceq 'complete' -and $_.conclusion -ceq 'success'}).Count -eq 2) 'Terminal progress not associated with both attempts.'
     Assert (@($records | Where-Object { $_.phase -ceq 'dispatch' -and $_.batch -ceq 'app' -and $_.approvedAt }).Count -eq 2) 'Missing confirmed approval time.'
@@ -123,7 +137,7 @@ function Test-PickupDiagnostics {
     Read-SigningRunnerConnection $listener
     Update-QueuedSigningProgress $lane $controller $status
     Assert ($server.calls -eq 1 -and $records[-1].diagnostic -like '*another session*' -and $records[-1].diagnostic -notlike '*Private detail*') 'Runner conflicts must appear immediately and omit raw output.'
-    $listener.StandardOutput = [IO.StringReader]::new('Listening for Jobs')
+    $listener.StandardOutput = [IO.StringReader]::new('2026-12-19 04:25:28Z: Listening for Jobs')
     $listener.SigningOutput.Out = $listener.StandardOutput.ReadLineAsync()
     Read-SigningRunnerConnection $listener
     Update-QueuedSigningProgress $lane $controller $status
@@ -234,6 +248,11 @@ foreach ($key in 'SIGNBOUNCER_REVIEW_SESSION','SOURCE_RUN','SOURCE_ATTEMPT','SOU
     $vars[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 try {
+    $script:neverReady=$true
+    try {
+        Expect-Failure { Invoke-SigningRounds @() @($first,$second) $factory 'sample/coordinator' -StartupTimeout ([timespan]::Zero) }
+        Assert (!$posts.Count -and !$counts.Count -and $testRunner.Stopped) 'An unready or conflicting runner submitted an approval or was left running.'
+    } finally { $script:neverReady=$false }
     Run-OverlapFixture
     $script:loseReply=$true
     Run-OverlapFixture
@@ -271,5 +290,5 @@ try {
     Test-ApprovalFailure
     Test-HostedFallback
     Test-CancelSigningRound
-    Write-Host 'Release overlap, scoped admission and cancellation, pickup diagnostics, lost responses and revocation passed.'
+    Write-Host 'Listener readiness, release overlap, scoped admission and cancellation, pickup diagnostics, lost responses and revocation passed.'
 } finally { foreach ($key in $vars.Keys) { [Environment]::SetEnvironmentVariable($key,$vars[$key]) } }

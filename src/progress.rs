@@ -284,6 +284,10 @@ impl State {
         changed
     }
 
+    pub fn active_phase(&self) -> Option<Phase> {
+        self.outcome.is_none().then_some(self.phase)
+    }
+
     pub fn delayed(&self) -> bool {
         self.phase == Phase::Delayed && self.outcome.is_none()
     }

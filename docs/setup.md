@@ -212,7 +212,9 @@ Look above **Worker** in the left sidebar. Open **Signing Key/Cert** to compare 
 
 ## PIN prompts
 
-After approval, GitHub dispatches the request and validates the signing inputs. **Waiting** shows the signing round, numbered current and next steps, files and elapsed time for each active release. GitHub can package an installer while the worker signs files for another release from the same queue. When a round reaches the front of the local worker and its inputs are ready, a dialog names the repository, branch or tag, run, attempt and each executable in the batch. Choose **OK** or press **Enter** to confirm. Choose **Cancel** or press **Esc** to decline. The worker checks the active release and the card before invoking SignTool.
+After you approve in SignBouncer, the current worker starts its listener and waits for **Listening for Jobs** before sending the first approval to GitHub. If the runner is reconnecting, **Trace** explains the wait. The same listener handles the other releases in your selection. GitHub dispatches each approved request and validates its inputs.
+
+**Waiting** shows the signing round, numbered current and next steps, files and elapsed time for each active release. GitHub can package an installer while the worker signs files for another release from the same queue. When a round reaches the front of the local worker and its inputs are ready, a dialog names the repository, branch or tag, run, attempt and each executable in the batch. Choose **OK** or press **Enter** to confirm. Choose **Cancel** or press **Esc** to decline. The worker checks the active release and the card before invoking SignTool.
 
 ![SignBouncer shows the approved release and filenames in a Windows dialog before using the key](screenshots/ready-to-sign.png)
 
