@@ -1,6 +1,8 @@
 # SignBouncer development checklist
 
-## Built for 0.2.9
+## Built for 0.2.10
+
+The 0.2.9 release stopped before signing because a passing test returned its mock CLI's failure code to GitHub Actions. The 0.2.10 build corrects the test exit status and includes the same worker template (0.2.9).
 
 - [x] **Theme.** The sidebar offers System, Light and Dark. The per-user choice persists in `queues.json` across restarts and queue changes.
 - [x] **Readable timestamps.** Trace and Archive show local time to seconds using the Windows 12/24-hour preference. Daily logs retain milliseconds and UTC offsets.

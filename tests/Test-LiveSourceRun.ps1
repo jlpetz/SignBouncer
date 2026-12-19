@@ -124,3 +124,5 @@ class FakeCli {
         !$fixture.Name.StartsWith('source-check-')) { throw 'Unexpected test directory.' }
     Remove-Item -LiteralPath $fixture.FullName -Recurse -Force
 }
+# The mock CLI deliberately returns nonzero. Report the test result to the calling shell.
+exit 0
