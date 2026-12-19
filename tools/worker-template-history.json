@@ -90,5 +90,27 @@
     "SourceTokenExpiry.ps1": "695f2506e9b5b06fb0730c3568ffd50c8a5e11b1",
     "WaitingConsole.ps1": "88d79bc607c45d95558e9b5212e9b8da587836e5",
     "signbouncer-worker.json": "a9df740cd718267f51b3f1ee84f208d758480aa6"
+  },
+  "v0.2.7": {
+    ".github/workflows/sign.yml": "8dec76fbf06c590461c3f73b3095e00b38d9e766",
+    "AuthenticodeRequest.ps1": "c12143a545ac16ba03f91912d4bc3d0d2a97dbfa",
+    "Invoke-SigningBatch.ps1": "e1a53593a03288b3e91c61156605c1da21629db6",
+    "Receive-SigningInput.ps1": "f74f0d7fc3935313564af21b63fc1b8d9db5dd7d",
+    "Sign-Files.ps1": "de98a69c0a19c08ce863f527d4dd01e6f9740e6c",
+    "SigningAdmission.ps1": "71fdad349ce63acad8d92a04dac142873b5ff78d",
+    "SigningConfirmation.ps1": "f5e50799b8488a8a69f21cc750c3eb9a0b066b34",
+    "SigningDigests.ps1": "71d9fe6107ddff2d462513676b60e07ee3c572ab",
+    "SigningHost.ps1": "569a1730339bc9c8cb98bd05f2b3e736343c6eab",
+    "SigningProgress.ps1": "edd500f6e3b52563b3a1ed9fbb6baade7e194901",
+    "SigningProjects.ps1": "f4555488c40a9817e3ab3f2947ab53c28cb97511",
+    "SigningQueue.ps1": "948484d7a55a53ea2f81530ba0dcc100505b5130",
+    "SigningRounds.ps1": "99dea2af993afb35b4fc5bcae65c463ed1feb5a2",
+    "SigningTools.ps1": "237ef68df5615631e7fc81d8a1cda42a7dd38edf",
+    "SigningWorker.ps1": "c43ae1e50ee9bc43d324c7283cdca618719ce6cc",
+    "Source-Request.ps1": "a1e8f767777978c6800f2fad235c489f07088f8e",
+    "SourceTokenExpiry.ps1": "695f2506e9b5b06fb0730c3568ffd50c8a5e11b1",
+    "Test-SigningCard.ps1": "35ad5b0aec001bc2fe84e3e3941188db0b36a8f8",
+    "WaitingConsole.ps1": "1c5a902ccac684ac479c50cb33d8b7435569b5f5",
+    "signbouncer-worker.json": "ff0d644cfcf9d0782f7e719ffb943e2d67b5b2f7"
   }
 }

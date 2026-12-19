@@ -6,6 +6,28 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $SignerRoot 'SigningConfirmation.ps1')
 
 function Assert-Progress($Condition, [string]$Message) { if (!$Condition) { throw $Message } }
+& {
+    $consoleTrace = @{Path=[IO.Path]::GetTempFileName()}
+    $originalCulture=[CultureInfo]::CurrentCulture
+    $culture=[CultureInfo]::GetCultureInfo('th-TH').Clone()
+    $culture.DateTimeFormat.TimeSeparator='.'
+    try {
+        [CultureInfo]::CurrentCulture=$culture
+        foreach ($source in '2026-12-18T22:00:01Z','2026-12-18T22:00:01.1234567Z') {
+            $received=[Collections.Generic.List[string]]::new()
+            $EventSink={ param($message,$at) $received.Add($at) }
+            Write-SigningEvent 'Reviewed' $source
+            $local=[DateTimeOffset]::Parse($source,[CultureInfo]::InvariantCulture).ToLocalTime()
+            $rendered=$local.ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz",[CultureInfo]::InvariantCulture)
+            $line=Get-Content -LiteralPath $consoleTrace.Path -Tail 1
+            Assert-Progress ($line -cmatch '^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}\] Reviewed ' -and
+                $line.EndsWith("(GitHub $rendered)") -and $received[0] -ceq $source) 'Local trace timestamps or the original event instant changed.'
+        }
+    } finally {
+        [CultureInfo]::CurrentCulture=$originalCulture
+        Remove-Item -LiteralPath $consoleTrace.Path
+    }
+}
 $events = [Collections.Generic.List[hashtable]]::new()
 $frames = [Collections.Generic.Queue[hashtable]]::new()
 $ProgressSink = { param($record) $events.Add($record) }

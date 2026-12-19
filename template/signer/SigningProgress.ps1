@@ -20,11 +20,13 @@ function Get-SigningDiagnosticMessage([uint32]$Code) {
         6 { return 'The operator stopped this signing round for recovery. Check the key and retry the retained signing job in Waiting.' }
         7 { return 'Windows is still releasing the previous signing process. Reconnect the key before retrying. Another signing round remains blocked until the process exits.' }
         8 { return 'SignTool exited but Windows kept its output open. The worker discarded this signing result. Check the key and retry the retained signing job.' }
+        0x80090009u { return 'Windows rejected the flags for opening the smart-card provider (NTE_BAD_FLAGS, 0x80090009). Update the app and its worker files, then check Signing Key/Cert.' }
         0x80100004u {
             return 'Windows reported an invalid smart-card parameter (0x80100004). If you are using RDP, check smart-card redirection and the Yubico minidriver on the remote host. See the Remote Desktop section of the SignBouncer README.'
         }
         0x8010006Bu { return 'Windows reported an incorrect smart-card PIN (0x8010006B). Check the PIN before retrying. Further incorrect entries can block the PIN.' }
         0x8010006Cu { return 'Windows reported that the smart-card PIN is blocked (0x8010006C). Follow the PIN recovery instructions from your key provider before retrying.' }
+        default { return ('Windows returned smart-card error 0x{0:X8}. Check Signing Key/Cert in the signing session before retrying.' -f $Code) }
     }
 }
 

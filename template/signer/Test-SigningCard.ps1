@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 # Read the public store of each currently present card, even across RDP. No PIN or key operation.
 Add-Type -TypeDefinition @'
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -16,7 +17,9 @@ using System.Security.Cryptography.X509Certificates;
 public static class SigningCardReader {
     const int NoReaders = unchecked((int)0x8010002e);
     const uint Unknown = 0x4, Unavailable = 0x8, Empty = 0x10, Present = 0x20, Exclusive = 0x80, Mute = 0x200;
-    const uint CryptoVerifyContext = 0xf0000000, CryptoSilent = 0x40, DefaultContainerOptional = 0x80;
+    // Windows "Certificate Requirements and Enumeration": open the named reader's default container
+    // with CRYPT_SILENT, then retrieve PP_USER_CERTSTORE. No key or container operations are required.
+    const uint CardStoreFlags = 0x40;
     const uint RsaFull = 1, UserCertStore = 42;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -40,11 +43,13 @@ public static class SigningCardReader {
 
     static bool CardMatches(string name, string expected) {
         if (!CryptAcquireContextW(out IntPtr provider, @"\\.\" + name + @"\", "Microsoft Base Smart Card Crypto Provider",
-                RsaFull, CryptoVerifyContext | CryptoSilent | DefaultContainerOptional))
-            throw new InvalidOperationException("Card provider could not be opened.");
+                RsaFull, CardStoreFlags))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not open the card provider");
         try {
             uint size = (uint)IntPtr.Size;
-            if (!CryptGetProvParam(provider, UserCertStore, out IntPtr store, ref size, 0) || store == IntPtr.Zero)
+            if (!CryptGetProvParam(provider, UserCertStore, out IntPtr store, ref size, 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not read the card's public certificate store");
+            if (store == IntPtr.Zero)
                 throw new InvalidOperationException("Card certificate store is unavailable.");
             try {
                 using var publicStore = new X509Store(store); // duplicates the handle
@@ -60,21 +65,29 @@ public static class SigningCardReader {
         } finally { CryptReleaseContext(provider, 0); }
     }
 
-    // Exit codes are a closed protocol. The worker maps them to operator diagnostics.
+    // Preserve native errors across the process boundary; ordinary Win32 codes use HRESULT_FROM_WIN32.
+    static int HResult(int error) => error < 0 ? error : error == 0 ? 12 : unchecked((int)0x80070000) | (error & 0xffff);
+
     public static int Check(string fingerprint) {
-        if (SCardEstablishContext(0, IntPtr.Zero, IntPtr.Zero, out IntPtr context) != 0) return 12;
+        int code = SCardEstablishContext(0, IntPtr.Zero, IntPtr.Zero, out IntPtr context);
+        if (code != 0) return HResult(code);
         try {
             uint size = 0;
-            int code = SCardListReadersW(context, null, null, ref size);
+            code = SCardListReadersW(context, null, null, ref size);
             if (code == NoReaders || (code == 0 && size == 0)) return 10;
-            if (code != 0 || size > 65536) return 12;
+            if (code != 0) return HResult(code);
+            if (size > 65536) return 12;
             var buffer = new char[size];
-            if (SCardListReadersW(context, null, buffer, ref size) != 0) return 12;
+            code = SCardListReadersW(context, null, buffer, ref size);
+            if (code != 0) return HResult(code);
             bool present = false, unreadable = false;
+            int? firstError = null;
             foreach (var name in new string(buffer).Split('\0', StringSplitOptions.RemoveEmptyEntries)) {
                 var states = new[] { new ReaderState { Name = name, Atr = new byte[36] } };
-                if (SCardGetStatusChangeW(context, 0, states, 1) != 0 || (states[0].Event & (Unknown | Unavailable | Exclusive | Mute)) != 0) {
+                code = SCardGetStatusChangeW(context, 0, states, 1);
+                if (code != 0 || (states[0].Event & (Unknown | Unavailable | Exclusive | Mute)) != 0) {
                     unreadable = true;
+                    if (code != 0) firstError ??= HResult(code);
                     continue;
                 }
                 if ((states[0].Event & Present) == 0) {
@@ -83,9 +96,11 @@ public static class SigningCardReader {
                 }
                 present = true;
                 try { if (CardMatches(name, fingerprint)) return 0; }
+                catch (Win32Exception e) { firstError ??= HResult(e.NativeErrorCode); unreadable = true; }
+                catch (CryptographicException e) { firstError ??= e.HResult; unreadable = true; }
                 catch (Exception) { unreadable = true; }
             }
-            return unreadable ? 12 : present ? 11 : 10;
+            return firstError ?? (unreadable ? 12 : present ? 11 : 10);
         } finally { SCardReleaseContext(context); }
     }
 }

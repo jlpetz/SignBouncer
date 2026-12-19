@@ -266,9 +266,9 @@ impl Console {
         let text = text.into();
         if !self.demo {
             if let Some(id) = &request {
-                log::info!(target: "signbouncer::worker", "event={} queue={queue} repo={} run={} attempt={} {text}", at.to_rfc3339(), id.0, id.1, id.2);
+                log::info!(target: "signbouncer::worker", "event={} queue={queue} repo={} run={} attempt={} {text}", journal::local_stamp(at), id.0, id.1, id.2);
             } else {
-                log::info!(target: "signbouncer::worker", "event={} queue={queue} {text}", at.to_rfc3339());
+                log::info!(target: "signbouncer::worker", "event={} queue={queue} {text}", journal::local_stamp(at));
             }
         }
         if self.lines.len() >= 500 {
@@ -1136,12 +1136,7 @@ impl Component for Console {
                     p.last_trace = Some(message.clone());
                 }
                 let message = match github_at {
-                    Some(github) => format!(
-                        "{message} · GitHub {}",
-                        github
-                            .with_timezone(&chrono::Local)
-                            .format("%Y-%m-%d %H:%M:%S %:z")
-                    ),
+                    Some(github) => format!("{message} · GitHub {}", journal::local_stamp(github)),
                     None => message,
                 };
                 self.trace_for(request, at, message)

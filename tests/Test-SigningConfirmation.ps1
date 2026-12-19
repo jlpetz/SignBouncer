@@ -90,7 +90,8 @@ try {
         . (Join-Path $fixture.FullName 'SigningConfirmation.ps1')
         $probePath = Join-Path $fixture.FullName 'Test-SigningCard.ps1'
         $probe = 'param($sha); if ($sha -cne ("F" * 64)) { exit 99 }; '
-        foreach ($case in @(@(0,''), @(10,'No signing key'), @(11,'expected queue certificate'), @(12,'could not read'))) {
+        foreach ($case in @(@(0,''), @(10,'No signing key'), @(11,'expected queue certificate'), @(12,'could not read'),
+                @(-2146893815,'NTE_BAD_FLAGS, 0x80090009'), @(-2146435043,'0x8010001D'))) {
             [IO.File]::WriteAllText($probePath, $probe + "exit $($case[0])")
             $failure = $null
             try { Assert-LocalSigningCard ('F' * 64) app ([DateTimeOffset]::UtcNow.AddMinutes(1).ToUnixTimeSeconds()) }

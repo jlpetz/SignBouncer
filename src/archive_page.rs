@@ -832,10 +832,7 @@ pub(super) fn view(s: &Console, cx: &ViewContext<Console>) -> View {
             txt(
                 format!(
                     "{status} · {}",
-                    entry
-                        .updated_at
-                        .with_timezone(&Local)
-                        .format("%Y-%m-%d %H:%M:%S")
+                    crate::journal::local_stamp(entry.updated_at)
                 ),
                 14.,
             )
