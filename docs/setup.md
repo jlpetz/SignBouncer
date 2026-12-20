@@ -180,6 +180,8 @@ In **Waiting**, choose **Changes** to compare the selected commit with the most 
 
 Follow **Trace** through hosted intake, hardware signing, hosted packaging and final verification. An eligible failed request reappears in **Waiting** while its producer artifacts remain available. SignBouncer's own workflow keeps the source state for 30 days. A retry needs a usable producer artifact and a valid certificate. The release repository owns the final verification and publication.
 
+On a shared RDP host, you can leave the signing account signed out while the hosted build waits for approval. Sign in when you are ready to handle a batch. Keep the session connected through all its signing rounds, including an installer built from signed binaries. Once the batch finishes or is cancelled and the local worker exits, close SignBouncer and choose **Sign out** in the signing desktop. Closing the RDP window leaves the session allocated. Run `quser` from the development account to confirm the slot is free.
+
 In the source repository's **Settings → Rules → Rulesets**, protect `v*.*.*` tags against updates and deletions. Review changes to the workflows on `main`. The pipeline checks the commit behind the tag again just before publication. For distributions that include scripts, the signed installer covers its entire packaged payload. Check a portable ZIP against the published checksum before extracting it, and keep its bundled scripts with the executable.
 
 To bring another project into the same queue, use **Projects → Add project**, connect its signing environment and workflow, then rehearse from `main`. [Connect another project](../README.md#connect-a-project)
