@@ -2,7 +2,7 @@
 
 Work on one change at a time directly on `main`. Create a feature branch only when the owner explicitly asks for one for a larger feature.
 
-On the shared development server, the operator's signing desktop and GUI testing share the second RDP slot. Check `quser` before signing in. If the slot is occupied, wait for its owner to release it. Use the signing account only for the signing batch, including any installer round. After the batch finishes or is cancelled and the worker exits, close SignBouncer, sign out of that Windows account and verify with `quser` that its session is gone. Disconnecting RDP keeps the slot occupied.
+The operator chooses the Windows account for manual signing. They can use their existing development desktop with the YubiKey and keep it signed in afterward. If they choose a separate signing desktop, it shares the second RDP slot with GUI testing on this server. Check `quser` before opening it and wait for the current user of that slot to finish. Keep the separate session only for the signing batch, including any installer round. When the batch finishes or is cancelled and the worker exits, sign out of the session opened for signing and verify its removal with `quser`.
 
 The [development checklist](TODO.md) tracks the current build and potential follow-ups.
 
