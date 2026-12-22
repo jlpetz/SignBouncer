@@ -1,4 +1,5 @@
-use crate::{Console, Msg, Page, appearance::Theme, model::Config, onboarding};
+use crate::appearance::{SidebarStyle, Theme};
+use crate::{Console, Msg, Page, model::Config, onboarding};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -93,6 +94,8 @@ struct Saved {
     startup_queue: Option<String>,
     #[serde(default)]
     theme: Theme,
+    #[serde(default)]
+    sidebar_style: SidebarStyle,
 }
 
 impl Default for Saved {
@@ -103,6 +106,7 @@ impl Default for Saved {
             last_active: None,
             startup_queue: None,
             theme: Theme::System,
+            sidebar_style: SidebarStyle::Navy,
         }
     }
 }
@@ -332,6 +336,16 @@ impl State {
         self.persist(next)
     }
 
+    pub(crate) fn sidebar_style(&self) -> SidebarStyle {
+        self.data.sidebar_style
+    }
+
+    pub(crate) fn set_sidebar_style(&mut self, style: SidebarStyle) -> Result<(), String> {
+        let mut next = self.data.clone();
+        next.sidebar_style = style;
+        self.persist(next)
+    }
+
     pub(crate) fn active(&self) -> Option<&Profile> {
         self.active_id.as_ref().and_then(|id| self.data.find(id))
     }
@@ -432,6 +446,7 @@ pub(super) enum Message {
     ConfirmRemove(String),
     Startup(Option<String>),
     Theme(Theme),
+    SidebarStyle(SidebarStyle),
     Reload,
     WorkerSetup,
     Create,
@@ -441,6 +456,12 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
     if let Message::Theme(theme) = msg {
         if let Err(e) = s.queues.set_theme(theme) {
             s.issue(format!("Could not save the app theme. {e}"));
+        }
+        return;
+    }
+    if let Message::SidebarStyle(style) = msg {
+        if let Err(e) = s.queues.set_sidebar_style(style) {
+            s.issue(format!("Could not save the sidebar style. {e}"));
         }
         return;
     }
@@ -501,7 +522,7 @@ pub(super) fn update(s: &mut Console, msg: Message, cx: &ComponentContext<Consol
                     Msg::Queues(Message::Picked(result))
                 });
             }
-            Message::Pick | Message::Picked(_) | Message::Theme(_) => {}
+            Message::Pick | Message::Picked(_) | Message::Theme(_) | Message::SidebarStyle(_) => {}
             Message::Save => {
                 let config = s
                     .queues
@@ -683,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn theme_defaults_for_old_settings_and_survives_queue_changes_and_restart() {
+    fn appearance_defaults_for_old_settings_and_survives_queue_changes_and_restart() {
         let tmp = Temp::new("theme");
         fs::write(
             tmp.0.join("queues.json"),
@@ -694,7 +715,9 @@ mod tests {
         let mut state = load();
         let mut stale = load();
         assert_eq!(state.theme(), Theme::System);
+        assert_eq!(state.sidebar_style(), SidebarStyle::Navy);
         state.set_theme(Theme::Dark).unwrap();
+        state.set_sidebar_style(SidebarStyle::Windows).unwrap();
         state
             .save_worker(tmp.checkout("one", "example/one", "Worker One"), false)
             .unwrap();
@@ -702,11 +725,18 @@ mod tests {
             .save_worker(tmp.checkout("two", "example/two", "Worker Two"), false)
             .unwrap();
         assert!(stale.set_theme(Theme::Light).is_err());
+        assert!(stale.set_sidebar_style(SidebarStyle::Windows).is_err());
         let mut relaunched = load();
         assert_eq!(relaunched.active().unwrap().coordinator, "example/two");
         assert_eq!(relaunched.theme(), Theme::Dark);
+        assert_eq!(relaunched.sidebar_style(), SidebarStyle::Windows);
         relaunched.set_theme(Theme::Light).unwrap();
-        assert_eq!(load().theme(), Theme::Light);
+        assert_eq!(load().sidebar_style(), SidebarStyle::Windows);
+        relaunched.set_sidebar_style(SidebarStyle::Navy).unwrap();
+        let restored = load();
+        assert_eq!(restored.theme(), Theme::Light);
+        assert_eq!(restored.sidebar_style(), SidebarStyle::Navy);
+        assert_eq!(restored.active().unwrap().coordinator, "example/two");
         relaunched.set_theme(Theme::System).unwrap();
         assert_eq!(load().theme(), Theme::System);
     }

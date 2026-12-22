@@ -6,7 +6,9 @@ Sign Windows releases from several public GitHub projects at one Windows 11 work
 
 ![Relay Agent and Orbit CLI selected for approval in the same signing queue](docs/screenshots/waiting.png)
 
-*The screenshots show the 0.2.9 demo. The projects, signing certificate and available-update notice are sample data.*
+*The screenshots show the 0.2.11 demo in Dark with the navy sidebar. The projects, signing certificate and available-update notice are sample data.*
+
+Choose **System**, **Light** or **Dark** at the bottom of the sidebar. Navy is the default sidebar colour. To use the 0.2.10 appearance, turn on **Match sidebar to app theme** beside the **Setup** heading. SignBouncer remembers both choices for your Windows account.
 
 ## Get the app
 

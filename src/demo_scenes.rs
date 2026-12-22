@@ -1,4 +1,9 @@
-use crate::{Console, Page, appearance::Theme, backend::Mode, progress, projects, queues};
+use crate::{
+    Console, Page,
+    appearance::{SidebarStyle, Theme},
+    backend::Mode,
+    progress, projects, queues,
+};
 use chrono::{Duration, Utc};
 use windows_reactor::ComponentContext;
 
@@ -35,6 +40,9 @@ impl Scene {
         s.queues
             .set_theme(Theme::Dark)
             .expect("in-memory demo theme");
+        s.queues
+            .set_sidebar_style(SidebarStyle::Navy)
+            .expect("in-memory demo sidebar");
         match self {
             Self::Waiting => {
                 s.page = Page::Waiting;

@@ -63,7 +63,7 @@ fn glyph(code: &str, brush: Brush) -> TextBlock {
         .foreground(brush)
 }
 fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
-    let palette = appearance::SidebarPalette::current();
+    let palette = appearance::SidebarPalette::current(s.queues.sidebar_style());
     // Two columns leave room for both certificate fingerprints and the worker controls on
     // short laptop and remote desktops. Tab order follows the same row-major reading order.
     let columns = if s.sidebar_height < 620. { 2 } else { 1 };
@@ -127,6 +127,9 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
             .vertical_alignment(VerticalAlignment::Center),
     ));
     let mut footer = Vec::<View>::new();
+    let release_button = |label: &str, msg, id: &str| {
+        palette.release_button(button(label, msg, cx).automation_id(id), label)
+    };
     if let app_update::Status::Available(version) = &s.app_update
         && (s.compatibility_error.is_none()
             || s.required_app_version
@@ -134,16 +137,22 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
                 .is_some_and(|minimum| app_update::meets_minimum(version, minimum)))
     {
         footer.push(
-            button(format!("Open v{version} release"), Msg::OpenAppRelease, cx)
-                .automation_id("open-app-release")
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into(),
+            release_button(
+                &format!("Open v{version} release"),
+                Msg::OpenAppRelease,
+                "open-app-release",
+            )
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .into(),
         );
     } else if s.compatibility_error.is_some() {
         footer.push(
-            button("View app releases", Msg::OpenCompatibleReleases, cx)
-                .automation_id("open-compatible-releases")
-                .into(),
+            release_button(
+                "View app releases",
+                Msg::OpenCompatibleReleases,
+                "open-compatible-releases",
+            )
+            .into(),
         );
     }
     footer.push(queue_certificate::sidebar(s, cx, &palette));
@@ -195,7 +204,13 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
         ));
     // Stretch the footer to the bottom at ordinary sizes. Allow the entire navigation pane
     // to scroll when text scaling, the update button or long certificate names need more room.
-    Border::new().background(palette.background).content(
+    let mut pane = Border::new().background(palette.background);
+    if s.queues.sidebar_style() == appearance::SidebarStyle::Windows {
+        pane = pane
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness::new(0., 0., 1., 0.));
+    }
+    pane.content(
         ScrollViewer::new()
             .automation_id("sidebar-scroll")
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
@@ -953,9 +968,46 @@ pub(super) fn console(s: &Console, cx: &mut ViewContext<Console>) -> View {
             "Connect a worker or configure a release project on GitHub.",
         ),
     };
+    let heading = bold(title, 34.);
+    let title_row: View = if s.page == Page::Setup {
+        use appearance::SidebarStyle;
+        let matches_theme = s.queues.sidebar_style() == SidebarStyle::Windows;
+        let sender = cx.sender();
+        let switch = ToggleSwitch::new()
+            .automation_id("sidebar-match-theme")
+            .automation_name("Match sidebar to app theme")
+            .automation_help_text("Turn off to use the navy sidebar.")
+            .off_content("Match sidebar to app theme")
+            .on_content("Match sidebar to app theme")
+            .is_on(matches_theme)
+            .on_toggled(move |enabled| {
+                if enabled != matches_theme {
+                    let style = if enabled {
+                        SidebarStyle::Windows
+                    } else {
+                        SidebarStyle::Navy
+                    };
+                    let _ = sender.send(Msg::Queues(queues::Message::SidebarStyle(style)));
+                }
+            });
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(12.)
+            .children((
+                heading
+                    .automation_id("setup-heading")
+                    .horizontal_alignment(HorizontalAlignment::Left),
+                switch
+                    .grid_column(1)
+                    .vertical_alignment(VerticalAlignment::Center),
+            ))
+            .into()
+    } else {
+        heading.into()
+    };
     let header = StackPanel::new()
         .spacing(4.)
-        .children((bold(title, 34.), txt(subtitle, 15.).opacity(0.78)));
+        .children((title_row, txt(subtitle, 15.).opacity(0.78)));
     let account = if s.connected && !s.account.is_empty() {
         format!("GitHub  ·  {}", s.account)
     } else if s.connected {

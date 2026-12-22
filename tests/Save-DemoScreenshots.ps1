@@ -91,11 +91,12 @@ function Check-Sidebar([int]$Height) {
     }
 }
 
-function Check-ThemeSelector {
+function Check-ThemeSelector([string]$Style) {
     Add-Type -AssemblyName PresentationFramework
     $highContrast = [System.Windows.SystemParameters]::HighContrast
     $navy = [Drawing.Color]::FromArgb(23, 37, 47).ToArgb()
     $mint = [Drawing.Color]::FromArgb(143, 229, 197).ToArgb()
+    $buttonNavy = [Drawing.Color]::FromArgb(38, 53, 63).ToArgb()
     foreach ($choice in 'light','system','dark') {
         $id = "theme-$choice"
         $item = Find-Control $element::AutomationIdProperty $id
@@ -104,14 +105,13 @@ function Check-ThemeSelector {
         $null = Wait-For {
             $fresh = Find-Control $element::AutomationIdProperty $id
             $fresh -and $fresh.GetCurrentPattern($pattern).Current.IsSelected
-        } "The theme selector did not select $choice."
+        } "The $Style theme selector did not select $choice."
         if ($highContrast) { continue }  # Windows supplies the contrast palette.
 
         # Selection changes before the compositor paints. Sample inside the two empty gutters.
         Start-Sleep -Milliseconds 200
         $null = Wait-For {
             $pane = (Find-Control $element::AutomationIdProperty 'sidebar-scroll').Current.BoundingRectangle
-            $option = (Find-Control $element::AutomationIdProperty $id).Current.BoundingRectangle
             $frame = [DemoCapture]::FrameBounds($hwnd)
             $inset = [Math]::Round(5 * $dpi / 96)
             $y = [Math]::Round($pane.Top - $frame.Top + 24 * $dpi / 96)
@@ -119,17 +119,50 @@ function Check-ThemeSelector {
             try {
                 $sidebar = $image.GetPixel([Math]::Round($pane.Left - $frame.Left + $inset), $y)
                 $page = $image.GetPixel([Math]::Round($pane.Right - $frame.Left + $inset), $y)
+                if (($choice -eq 'light' -and $page.GetBrightness() -le 0.6) -or
+                    ($choice -eq 'dark' -and $page.GetBrightness() -ge 0.4)) { return $false }
+                if ($Style -eq 'Windows') {
+                    return $sidebar.ToArgb() -ne $navy -and
+                        [Math]::Abs($sidebar.GetBrightness() - $page.GetBrightness()) -lt 0.2
+                }
+                $option = (Find-Control $element::AutomationIdProperty $id).Current.BoundingRectangle
                 $dotX = [Math]::Round($option.Left - $frame.Left + 10 * $dpi / 96)
                 $dotY = [Math]::Round($option.Top - $frame.Top + $option.Height / 2)
                 $dotCenter = $image.GetPixel($dotX, $dotY)
                 $dotInterior = $image.GetPixel($dotX + [Math]::Round(2 * $dpi / 96), $dotY)
+                $button = (Find-Control $element::AutomationIdProperty 'open-app-release').Current.BoundingRectangle
+                $buttonFill = $image.GetPixel([Math]::Round($button.Left - $frame.Left + $inset),
+                    [Math]::Round($button.Top - $frame.Top + $button.Height / 2))
                 $sidebar.ToArgb() -eq $navy -and
-                    $dotCenter.ToArgb() -eq $mint -and $dotInterior.ToArgb() -eq $mint -and
-                    ($choice -ne 'light' -or $page.GetBrightness() -gt 0.6) -and
-                    ($choice -ne 'dark' -or $page.GetBrightness() -lt 0.4)
+                    $dotCenter.ToArgb() -eq $mint -and $dotInterior.ToArgb() -eq $mint -and $buttonFill.ToArgb() -eq $buttonNavy
             } finally { $image.Dispose() }
-        } "The $choice theme did not render the navy sidebar, solid mint selection dot and expected page background."
+        } "Unexpected $Style sidebar colours in the $choice theme."
     }
+}
+
+function Check-SidebarStyles {
+    $invoke = [Windows.Automation.InvokePattern]::Pattern
+    (Find-Control $element::AutomationIdProperty 'nav-setup').GetCurrentPattern($invoke).Invoke()
+    $toggle = [Windows.Automation.TogglePattern]::Pattern
+    $control = Wait-For { Find-Control $element::AutomationIdProperty 'sidebar-match-theme' } 'Missing Setup sidebar toggle.'
+    if ($control.GetCurrentPattern($toggle).Current.ToggleState -ne 'Off') { throw 'The demo should start with a navy sidebar.' }
+    $null = Wait-For {
+        $title = (Find-Control $element::AutomationIdProperty 'setup-heading').Current.BoundingRectangle
+        $switch = (Find-Control $element::AutomationIdProperty 'sidebar-match-theme').Current.BoundingRectangle
+        $title -and $switch.Width -gt 0 -and $switch.Left -ge $title.Right - 1 -and
+            $switch.Top -lt $title.Bottom -and $switch.Bottom -gt $title.Top
+    } 'The sidebar toggle should be to the right of the Setup heading on the same row.'
+    foreach ($style in 'Windows','Navy') {
+        $expectedState = if ($style -eq 'Windows') { 'On' } else { 'Off' }
+        (Find-Control $element::AutomationIdProperty 'sidebar-match-theme').GetCurrentPattern($toggle).Toggle()
+        $null = Wait-For {
+            $fresh = Find-Control $element::AutomationIdProperty 'sidebar-match-theme'
+            $fresh -and $fresh.GetCurrentPattern($toggle).Current.ToggleState -eq $expectedState
+        } "The Setup toggle did not switch to $style."
+        Check-ThemeSelector $style
+    }
+    (Find-Control $element::AutomationIdProperty 'nav-waiting').GetCurrentPattern($invoke).Invoke()
+    $null = Wait-For { Find-Control $element::NameProperty $markers['waiting'] } 'Could not restore the Waiting scene.'
 }
 
 function Get-WindowImage {
@@ -188,7 +221,7 @@ try {
             if ($dpi -ne $settings.dpi) { throw "The capture monitor is $dpi DPI. Use -ExpectedDpi $dpi or a monitor at $($settings.dpi) DPI." }
             $null = Wait-For { Find-Control $element::NameProperty $markers[$scene] } 'Expected demo content did not load.'
             if ($settings.layout -and $scene -in 'waiting','queue-certificate') {
-                if ($scene -eq 'waiting') { Check-ThemeSelector }
+                if ($scene -eq 'waiting') { Check-SidebarStyles }
                 Check-Sidebar 520
                 Check-Sidebar 620
             }

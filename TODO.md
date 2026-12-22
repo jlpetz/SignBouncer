@@ -1,5 +1,9 @@
 # SignBouncer development checklist
 
+## Built for 0.2.11
+
+- [x] **Sidebar appearance.** Restore the navy sidebar, mint selection dot and compact navigation across app themes. Style the release button to match. A switch beside the Setup heading restores the 0.2.10 theme-matched sidebar. Save the choice per Windows user. Capture the four README demo scenes in Dark with the navy sidebar.
+
 ## Built for 0.2.10
 
 The 0.2.9 release stopped before signing because a passing test returned its mock CLI's failure code to GitHub Actions. The 0.2.10 build corrects the test exit status and includes the same worker template (0.2.9).
