@@ -55,7 +55,7 @@ pub(super) fn release_filter_box(
         .into()
 }
 
-fn glyph(code: &str, brush: ThemeBrush) -> TextBlock {
+fn glyph(code: &str, brush: Brush) -> TextBlock {
     TextBlock::new()
         .font_family("Segoe Fluent Icons")
         .text(code)
@@ -63,6 +63,7 @@ fn glyph(code: &str, brush: ThemeBrush) -> TextBlock {
         .foreground(brush)
 }
 fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
+    let palette = appearance::SidebarPalette::current();
     // Two columns leave room for both certificate fingerprints and the worker controls on
     // short laptop and remote desktops. Tab order follows the same row-major reading order.
     let columns = if s.sidebar_height < 620. { 2 } else { 1 };
@@ -81,15 +82,15 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
             glyph(
                 icon,
                 if active {
-                    ThemeBrush::AccentText
+                    palette.accent
                 } else {
-                    ThemeBrush::PrimaryText
+                    palette.detail
                 },
             )
             .vertical_alignment(VerticalAlignment::Center),
-            txt(label, 14.),
+            txt(label, 14.).foreground(palette.text),
         ));
-        let b = Button::new()
+        let mut b = Button::new()
             .content(row)
             .automation_name(label)
             .automation_id(format!("nav-{}", label.to_lowercase()))
@@ -98,12 +99,15 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
             .padding(Thickness::xy(7., 4.))
             .grid_row((index / columns) as i32)
             .grid_column((index % columns) as i32)
-            .style(if active {
+            .style(if active && palette.selected.is_none() {
                 ButtonStyle::Default
             } else {
                 ButtonStyle::Subtle
             })
             .on_click(cx.message(Msg::Page(page)));
+        if active && let Some(fill) = palette.selected {
+            b = b.background(fill);
+        }
         items.push(b.into());
     }
     let worker = if s.config.worker_name.is_empty() {
@@ -118,7 +122,9 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
             )))
             .width(34.)
             .height(34.),
-        bold("SignBouncer", 20.).vertical_alignment(VerticalAlignment::Center),
+        bold("SignBouncer", 20.)
+            .foreground(palette.text)
+            .vertical_alignment(VerticalAlignment::Center),
     ));
     let mut footer = Vec::<View>::new();
     if let app_update::Status::Available(version) = &s.app_update
@@ -140,15 +146,17 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
                 .into(),
         );
     }
-    footer.push(queue_certificate::sidebar(s, cx));
+    footer.push(queue_certificate::sidebar(s, cx, &palette));
     footer.push(
         StackPanel::new()
             .spacing(2.)
             .children((
                 txt("WORKER", 11.)
-                    .foreground(ThemeBrush::AccentText)
+                    .foreground(palette.accent)
                     .font_weight(FontWeight::BOLD),
-                bold(worker, 14.).automation_id("sidebar-worker-name"),
+                bold(worker, 14.)
+                    .foreground(palette.text)
+                    .automation_id("sidebar-worker-name"),
                 txt(
                     if s.demo {
                         "Demo session"
@@ -159,15 +167,15 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
                     },
                     12.,
                 )
-                .opacity(0.82),
+                .foreground(palette.detail),
                 txt(concat!("SignBouncer v", env!("CARGO_PKG_VERSION")), 12.)
-                    .opacity(0.82)
+                    .foreground(palette.detail)
                     .automation_id("app-version")
                     .is_text_selection_enabled(true),
             ))
             .into(),
     );
-    footer.push(crate::appearance::selector(s, cx));
+    footer.push(appearance::selector(s, cx, &palette));
     let platform = StackPanel::new().spacing(8.).children(footer);
     let navigation = Grid::new()
         .min_height((s.sidebar_height - 20.).max(0.))
@@ -187,20 +195,16 @@ fn nav(s: &Console, cx: &ViewContext<Console>) -> Border {
         ));
     // Stretch the footer to the bottom at ordinary sizes. Allow the entire navigation pane
     // to scroll when text scaling, the update button or long certificate names need more room.
-    Border::new()
-        .background(ThemeBrush::SolidBackground)
-        .border_brush(ThemeBrush::CardStroke)
-        .border_thickness(Thickness::new(0., 0., 1., 0.))
-        .content(
-            ScrollViewer::new()
-                .automation_id("sidebar-scroll")
-                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                .content(
-                    Border::new()
-                        .padding(Thickness::xy(10., 10.))
-                        .content(navigation),
-                ),
-        )
+    Border::new().background(palette.background).content(
+        ScrollViewer::new()
+            .automation_id("sidebar-scroll")
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+            .content(
+                Border::new()
+                    .padding(Thickness::xy(10., 10.))
+                    .content(navigation),
+            ),
+    )
 }
 fn queue_card(s: &Console, queue: &str, r: &Release, cx: &ViewContext<Console>) -> Border {
     let active_queue = crate::waiting_queues::is_active(s, queue);

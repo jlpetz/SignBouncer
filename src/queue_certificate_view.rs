@@ -1,4 +1,5 @@
 use super::*;
+use crate::appearance::SidebarPalette;
 use crate::progress::Phase;
 use crate::views::{bold, button, card, muted, txt};
 use chrono::DateTime;
@@ -213,17 +214,6 @@ fn short(value: &str) -> String {
 pub(super) fn action(label: &str, msg: Message, cx: &ViewContext<Console>) -> Button {
     button(label, Msg::Certificate(msg), cx)
 }
-fn side_text(text: impl AsRef<str>) -> TextBlock {
-    txt(text, 12.).opacity(0.82)
-}
-fn side_link(label: &str, msg: Message, cx: &ViewContext<Console>) -> Button {
-    action(label, msg, cx)
-        .content(txt(label, 13.).foreground(ThemeBrush::AccentText))
-        .style(ButtonStyle::TextLink)
-        .padding(Thickness::xy(0., 0.))
-        .min_height(18.)
-        .horizontal_alignment(HorizontalAlignment::Left)
-}
 
 // A current reader observation chooses the sidebar leaf. The queue can supply a separate
 // expectation even when Windows could not read a certificate from any key.
@@ -242,15 +232,25 @@ fn sidebar_certificates(state: &State, in_use: bool) -> (Option<&CardCert>, Opti
     (detected, other_expected)
 }
 
-pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
+pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>, palette: &SidebarPalette) -> View {
+    let side_text = |text: &str| txt(text, 12.).foreground(palette.detail);
+    let side_link = |label: &str, msg| {
+        action(label, msg, cx)
+            .content(txt(label, 13.).foreground(palette.accent))
+            .style(ButtonStyle::TextLink)
+            .padding(Thickness::xy(0., 0.))
+            .min_height(18.)
+            .horizontal_alignment(HorizontalAlignment::Left)
+    };
     let state = &s.certificate;
     let status = key_status(s);
     let mut rows: Vec<View> = vec![
-        side_link("Signing Key/Cert", Message::Details, cx)
+        side_link("Signing Key/Cert", Message::Details)
             .automation_name("Open queue certificate details")
             .automation_id("queue-certificate-details")
             .into(),
         bold(status.text(), 13.)
+            .foreground(palette.text)
             .automation_id("signing-key-status")
             .into(),
     ];
@@ -265,7 +265,7 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
         status,
         Readiness::UnreadableCertificate | Readiness::ReaderError | Readiness::Partial
     ) {
-        rows.push(side_link("View reader diagnostic", Message::Details, cx).into());
+        rows.push(side_link("View reader diagnostic", Message::Details).into());
     }
     let (detected, expected) = sidebar_certificates(state, status.checks_paused());
     if let Some(c) = detected {
@@ -275,21 +275,20 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
         rows.push(side_text(&c.holder).into());
         if matches!(status, Readiness::Mismatch | Readiness::Partial) {
             rows.push(
-                side_link(&short(&c.sha256), Message::Ask(c.sha256.clone()), cx)
+                side_link(&short(&c.sha256), Message::Ask(c.sha256.clone()))
                     .is_enabled(editable(s))
                     .automation_name(format!("Review unknown certificate for {}", c.holder))
                     .into(),
             );
         } else {
-            rows.push(side_text(short(&c.sha256)).into());
+            rows.push(side_text(&short(&c.sha256)).into());
         }
-        rows.push(side_text(format!("Expires {}", c.not_after.format("%d %b %Y"))).into());
+        rows.push(side_text(&format!("Expires {}", c.not_after.format("%d %b %Y"))).into());
         if state.cards().len() > 1 {
             rows.push(
                 side_link(
                     &format!("View all {} certificates", state.cards().len()),
                     Message::Details,
-                    cx,
                 )
                 .into(),
             );
@@ -307,11 +306,11 @@ pub(crate) fn sidebar(s: &Console, cx: &ViewContext<Console>) -> View {
         if detected.is_none() && !p.holder.is_empty() {
             rows.push(side_text(&p.holder).into());
         }
-        rows.push(side_text(short(&p.certificate_sha256)).into());
+        rows.push(side_text(&short(&p.certificate_sha256)).into());
         if detected.is_none()
             && let Some(end) = p.not_after
         {
-            rows.push(side_text(format!("Expires {}", end.format("%d %b %Y"))).into());
+            rows.push(side_text(&format!("Expires {}", end.format("%d %b %Y"))).into());
         }
     }
     StackPanel::new().spacing(2.).children(rows).into()
